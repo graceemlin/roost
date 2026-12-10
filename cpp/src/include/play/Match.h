@@ -1,24 +1,53 @@
 #ifndef ROOST_PLAY_MATCH_H_
 #define ROOST_PLAY_MATCH_H_
 
+#include <array>
 #include <memory>
 #include <random>
+#include <string>
 
+#include "game/game_defs.h"
 #include "player/AbstractPlayer.h"
 
 inline constexpr float kResignThreshold = 0.05f;
 inline constexpr float kNoResignPct = 0.25f;
 inline constexpr int kResignConsecutiveMoves = 8;
+inline constexpr float kDefaultMatchKomi = 7.5f;
+
+// Configuration for a single or randomized Environmental Go match.
+struct MatchConfig {
+  float komi = kDefaultMatchKomi;
+  game::CouponConfig coupon_config{};
+  // When true, each Match::run() samples komi and a descending coupon stack
+  // across the configured ranges for self-play diversity.
+  bool randomize_environment = false;
+  float min_komi = -12.5f;
+  float max_komi = 12.5f;
+  float min_top_coupon = 0.0f;
+  float max_top_coupon = 15.0f;
+  float coupon_step = 0.5f;
+  float empty_stack_prob = 0.2f;
+  // Resignation defaults to disabled so self-play records exact numeric scores
+  // for training the score-margin head.
+  bool resign_enabled = false;
+  float no_resign_pct = kNoResignPct;
+  // Directory where "<game_id>.sgf" is written.
+  std::string output_dir = ".";
+};
 
 class Match {
  public:
   Match(std::shared_ptr<AbstractPlayer> black,
-        std::shared_ptr<AbstractPlayer> white);
-  // Runs one game and returns the final score from Black's perspective.
+        std::shared_ptr<AbstractPlayer> white, MatchConfig config = {});
+  // Runs one game, writes "<output_dir>/<game_id>.sgf", and returns the final
+  // score from Black's perspective (or +1.0f/-1.0f matching winner on resign).
   float run(int game_id);
 
  private:
-  std::shared_ptr<AbstractPlayer> players_[2];
+  void SampleEnvironment(float* komi, game::CouponConfig* coupon_config);
+
+  std::array<std::shared_ptr<AbstractPlayer>, 2> players_;
+  MatchConfig config_;
   std::random_device rd_;
   std::mt19937 gen_;
 };

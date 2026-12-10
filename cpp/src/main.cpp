@@ -18,38 +18,48 @@ namespace {
 
 namespace fs = std::filesystem;
 
+MatchConfig BuildSelfPlayConfig(const std::string& save_dir,
+                                bool randomize_env) {
+  MatchConfig cfg;
+  cfg.randomize_environment = randomize_env;
+  cfg.resign_enabled = false;
+  cfg.output_dir = save_dir;
+  return cfg;
+}
+
 void GenerateData(int num_threads, int games, int playouts,
-                  const std::string& model_file, const std::string& save_dir) {
+                  const std::string& model_file, const std::string& save_dir,
+                  bool randomize_env) {
   std::shared_ptr<Evaluator> eval =
       std::make_shared<NNEvaluator<32>>(model_file);
   auto win_counter = std::make_shared<std::atomic<int>>(0);
   auto game_counter = std::make_shared<std::atomic<int>>(0);
   const auto start = std::chrono::system_clock::now();
-  auto task = [&, eval, num_threads, playouts, win_counter, game_counter](
-                  int tid, int total_games) {
+  const MatchConfig match_cfg = BuildSelfPlayConfig(save_dir, randomize_env);
+  fs::create_directories(save_dir);
+
+  auto task = [eval, num_threads, playouts, match_cfg, win_counter,
+               game_counter, start](int tid, int total_games) {
     std::shared_ptr<AbstractPlayer> black =
         std::make_shared<MCTSPlayer>(eval, playouts);
     std::shared_ptr<AbstractPlayer> white =
         std::make_shared<MCTSPlayer>(eval, playouts);
-    Match m(black, white);
+    Match m(black, white, match_cfg);
 
     for (int i = tid; i < total_games; i += num_threads) {
       const float res = m.run(i);
-      game_counter->fetch_add(1);
-      if (res > 0) {
+      const int done_games = game_counter->fetch_add(1) + 1;
+      if (res > 0.0f) {
         win_counter->fetch_add(1);
       }
       const auto end = std::chrono::system_clock::now();
       const std::chrono::duration<double> elapsed_seconds = end - start;
-      std::cout << black->get_eval_time() + white->get_eval_time();
-      std::cout << "Game " << i << ": " << res << "; " << *win_counter << "/"
-                << *game_counter << "; "
-                << (elapsed_seconds.count() / *game_counter) << std::endl;
+      std::cout << black->get_eval_time() + white->get_eval_time() << " Game "
+                << i << ": " << res << "; " << win_counter->load() << "/"
+                << done_games << "; " << (elapsed_seconds.count() / done_games)
+                << std::endl;
     }
   };
-  const auto starting_path = fs::current_path();
-  fs::create_directory(save_dir);
-  fs::current_path(save_dir);
   std::vector<std::thread> threads;
   threads.reserve(num_threads);
   for (int i = 0; i < num_threads; ++i) {
@@ -58,45 +68,43 @@ void GenerateData(int num_threads, int games, int playouts,
   for (auto& worker : threads) {
     worker.join();
   }
-  fs::current_path(starting_path);
 }
 
 void GenerateDataPcr(int num_threads, int games, int small, int big,
-                     const std::string& model_file,
-                     const std::string& save_dir) {
+                     const std::string& model_file, const std::string& save_dir,
+                     bool randomize_env) {
   std::shared_ptr<Evaluator> eval =
       std::make_shared<NNEvaluator<96>>(model_file);
   auto win_counter = std::make_shared<std::atomic<int>>(0);
   auto game_counter = std::make_shared<std::atomic<int>>(0);
   const auto start = std::chrono::system_clock::now();
+  const MatchConfig match_cfg = BuildSelfPlayConfig(save_dir, randomize_env);
+  fs::create_directories(save_dir);
 
-  auto task = [&, eval, num_threads, small, big, win_counter, game_counter](
-                  int tid, int total_games) {
+  auto task = [eval, num_threads, small, big, match_cfg, win_counter,
+               game_counter, start](int tid, int total_games) {
     std::shared_ptr<AbstractPlayer> black =
         std::make_shared<MCTSPlayer>(eval, -1, false, true, small, big);
     std::shared_ptr<AbstractPlayer> white =
         std::make_shared<MCTSPlayer>(eval, -1, false, true, small, big);
-    Match m(black, white);
+    Match m(black, white, match_cfg);
 
     for (int i = tid; i < total_games; i += num_threads) {
       const float res = m.run(i);
-      game_counter->fetch_add(1);
-      if (res > 0) {
+      const int done_games = game_counter->fetch_add(1) + 1;
+      if (res > 0.0f) {
         win_counter->fetch_add(1);
       }
       const auto end = std::chrono::system_clock::now();
       const std::chrono::duration<double> elapsed_seconds = end - start;
       std::cout << black->get_eval_time() + white->get_eval_time() << " "
-                << elapsed_seconds.count() << std::endl;
-      std::cout << "Game " << i << ": " << res << "; " << *win_counter << "/"
-                << *game_counter << "; "
-                << (elapsed_seconds.count() / *game_counter) << std::endl;
+                << elapsed_seconds.count() << "\n"
+                << "Game " << i << ": " << res << "; " << win_counter->load()
+                << "/" << done_games << "; "
+                << (elapsed_seconds.count() / done_games) << std::endl;
     }
   };
 
-  const auto starting_path = fs::current_path();
-  fs::create_directory(save_dir);
-  fs::current_path(save_dir);
   std::vector<std::thread> threads;
   threads.reserve(num_threads);
   for (int i = 0; i < num_threads; ++i) {
@@ -105,7 +113,6 @@ void GenerateDataPcr(int num_threads, int games, int small, int big,
   for (auto& worker : threads) {
     worker.join();
   }
-  fs::current_path(starting_path);
 }
 
 int TestStrength(const std::string& model1_file, const std::string& model2_file,
@@ -118,31 +125,33 @@ int TestStrength(const std::string& model1_file, const std::string& model2_file,
   auto win_counter = std::make_shared<std::atomic<int>>(0);
   auto game_counter = std::make_shared<std::atomic<int>>(0);
   const auto start = std::chrono::system_clock::now();
+  MatchConfig match_cfg;
+  match_cfg.resign_enabled = false;
+  match_cfg.output_dir = save_dir;
+  fs::create_directories(save_dir);
 
-  auto task = [&, model1_eval, model2_eval, num_threads, win_counter,
-               game_counter](int tid, int total_games, int num_playouts) {
+  auto task = [model1_eval, model2_eval, num_threads, match_cfg, win_counter,
+               game_counter,
+               start](int tid, int total_games, int num_playouts) {
     std::shared_ptr<AbstractPlayer> player1 =
         std::make_shared<MCTSPlayer>(model1_eval, num_playouts, true);
     std::shared_ptr<AbstractPlayer> player2 =
         std::make_shared<MCTSPlayer>(model2_eval, num_playouts, true);
-    Match m(player1, player2);
-    Match m2(player2, player1);
+    Match m(player1, player2, match_cfg);
+    Match m2(player2, player1, match_cfg);
     for (int i = tid; i < total_games; i += num_threads) {
       const float res = (i % 2 == 0) ? m.run(i) : m2.run(i);
-      game_counter->fetch_add(1);
-      if ((i % 2 == 0 && res > 0) || (i % 2 == 1 && res < 0)) {
+      const int done_games = game_counter->fetch_add(1) + 1;
+      if ((i % 2 == 0 && res > 0.0f) || (i % 2 == 1 && res < 0.0f)) {
         win_counter->fetch_add(1);
       }
       const auto end = std::chrono::system_clock::now();
       const std::chrono::duration<double> elapsed_seconds = end - start;
-      std::cout << res << "; " << *win_counter << "/" << *game_counter << "; "
-                << (elapsed_seconds.count() / *game_counter) << std::endl;
+      std::cout << res << "; " << win_counter->load() << "/" << done_games
+                << "; " << (elapsed_seconds.count() / done_games) << std::endl;
     }
   };
 
-  const auto starting_path = fs::current_path();
-  fs::create_directory(save_dir);
-  fs::current_path(save_dir);
   std::vector<std::thread> threads;
   threads.reserve(num_threads);
   for (int i = 0; i < num_threads; ++i) {
@@ -151,8 +160,7 @@ int TestStrength(const std::string& model1_file, const std::string& model2_file,
   for (auto& worker : threads) {
     worker.join();
   }
-  fs::current_path(starting_path);
-  return *win_counter;
+  return win_counter->load();
 }
 
 void RunGtp(const std::string& model_file, int playouts) {
@@ -173,24 +181,41 @@ int main(int argc, char* argv[]) {
   }
   const std::string command = argv[1];
   if (command == "generate_data") {
-    if (argc < 7) {
+    if (argc < 7 || argc > 8) {
       std::cout << "generate_data usage: ./roost generate_data <model_file> "
-                   "<num_games> <num_threads> <playouts> <save_directory>\n";
+                   "<num_games> <num_threads> <playouts> <save_directory> "
+                   "[--no-randomize]\n";
       return -1;
     }
+    bool randomize = true;
+    if (argc == 8) {
+      if (std::string(argv[7]) != "--no-randomize") {
+        std::cout << "Unknown flag: " << argv[7] << "\n";
+        return -1;
+      }
+      randomize = false;
+    }
     GenerateData(std::stoi(argv[4]), std::stoi(argv[3]), std::stoi(argv[5]),
-                 argv[2], argv[6]);
+                 argv[2], argv[6], randomize);
     return 0;
   }
   if (command == "generate_data_pcr") {
-    if (argc < 8) {
+    if (argc < 8 || argc > 9) {
       std::cout << "generate_data_pcr usage: ./roost generate_data_pcr "
                    "<model_file> <num_games> <num_threads> <n> <N> "
-                   "<save_directory>\n";
+                   "<save_directory> [--no-randomize]\n";
       return -1;
     }
+    bool randomize = true;
+    if (argc == 9) {
+      if (std::string(argv[8]) != "--no-randomize") {
+        std::cout << "Unknown flag: " << argv[8] << "\n";
+        return -1;
+      }
+      randomize = false;
+    }
     GenerateDataPcr(std::stoi(argv[4]), std::stoi(argv[3]), std::stoi(argv[5]),
-                    std::stoi(argv[6]), argv[2], argv[7]);
+                    std::stoi(argv[6]), argv[2], argv[7], randomize);
     return 0;
   }
   if (command == "test_strength") {

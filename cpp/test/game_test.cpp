@@ -2,19 +2,27 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <memory>
+#include <sstream>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "game/Action.h"
 #include "game/GameState.h"
 #include "game/game_defs.h"
+#include "play/Match.h"
+#include "player/AbstractPlayer.h"
 #include "player/Evaluator.h"
 #include "player/MCTSPlayer.h"
+#include "player/RandomPlayer.h"
 #include "utils/Zobrist.h"
 
 namespace {
@@ -872,6 +880,225 @@ TEST(GameTest, MctsHandlesNonFinitePolicyAndRejectsNonFiniteValues) {
       std::make_shared<ConfigurableEvaluator>(ok_policy, 0.0f, kInf),
       /*playouts=*/5, /*eval_mode=*/true);
   EXPECT_THROW(inf_score.get_move(root), std::invalid_argument);
+}
+
+TEST(GameTest, MatchWritesEnvGoSgfHeaderCouponsCommentsAndExactScore) {
+  class CouponThenPassEvaluator : public Evaluator {
+   public:
+    Evaluation Evaluate(const game::GameState& state) override {
+      std::vector<float> policy(game::kNumActions, 0.0f);
+      if (state.get_remaining_coupons() > 0) {
+        policy[game::kCouponActionIndex] = 1.0f;
+      } else {
+        policy[game::kPassActionIndex] = 1.0f;
+      }
+      return {policy, 0.0f, 0.0f};
+    }
+  };
+
+  const auto stamp =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path() /
+      ("roost_match_test_" + std::to_string(stamp));
+  std::filesystem::create_directories(tmp_dir);
+
+  auto eval = std::make_shared<CouponThenPassEvaluator>();
+  auto black = std::make_shared<MCTSPlayer>(eval, /*playouts=*/10,
+                                            /*eval_mode=*/true);
+  auto white = std::make_shared<MCTSPlayer>(eval, /*playouts=*/10,
+                                            /*eval_mode=*/true);
+
+  MatchConfig cfg;
+  cfg.komi = 5.5f;
+  cfg.coupon_config = game::CouponConfig{6.0f, 0.5f, 4};
+  cfg.resign_enabled = false;
+  cfg.output_dir = tmp_dir.string();
+
+  Match match(black, white, cfg);
+  // Coupons taken alternately: +6.0 - 5.5 + 5.0 - 4.5 = +1.0; komi = 5.5
+  // -> exact score = 1.0 - 5.5 = -4.5 (White wins by 4.5).
+  const float score = match.run(7);
+  EXPECT_NEAR(score, -4.5f, 1e-4f);
+
+  std::ifstream sgf_in(tmp_dir / "7.sgf");
+  ASSERT_TRUE(sgf_in.is_open());
+  std::ostringstream buffer;
+  buffer << sgf_in.rdbuf();
+  const std::string sgf = buffer.str();
+  std::filesystem::remove_all(tmp_dir);
+
+  EXPECT_NE(sgf.find("SZ[9]KM[5.5]CT[6]CD[0.5]CN[4]"), std::string::npos);
+  EXPECT_NE(sgf.find(";B[zz]C["), std::string::npos);
+  EXPECT_NE(sgf.find(";W[zz]C["), std::string::npos);
+  EXPECT_NE(sgf.find(";B[]C["), std::string::npos);
+  EXPECT_NE(sgf.find(";W[]C["), std::string::npos);
+  EXPECT_NE(sgf.find("RE[W+4.5])"), std::string::npos);
+}
+
+TEST(GameTest, MatchResignationTurnBugFixedAndExactDrawFormatting) {
+  class FixedMovePlayer : public AbstractPlayer {
+   public:
+    FixedMovePlayer(float reported_wr, bool pass_immediately)
+        : reported_wr_(reported_wr), pass_immediately_(pass_immediately) {}
+
+    game::Action get_move(game::GameState state,
+                          std::string* playout_log) override {
+      if (playout_log != nullptr) {
+        playout_log->clear();
+      }
+      if (pass_immediately_) {
+        return {state.get_turn(), game::ActionType::kPass};
+      }
+      for (const int idx : *state.get_legal_action_indexes()) {
+        if (idx < game::kNumBoardPoints) {
+          return {state.get_turn(), idx};
+        }
+      }
+      return {state.get_turn(), game::ActionType::kPass};
+    }
+
+    game::Action get_move(game::GameState state) override {
+      return get_move(std::move(state), nullptr);
+    }
+
+    float get_wr(game::GameState /*state*/) override { return reported_wr_; }
+
+   private:
+    float reported_wr_;
+    bool pass_immediately_;
+  };
+
+  const auto stamp =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path() /
+      ("roost_match_resign_" + std::to_string(stamp));
+  std::filesystem::create_directories(tmp_dir);
+
+  // 1. Exact draw (komi 0.0, empty board pass-pass) must format as RE[0].
+  MatchConfig draw_cfg;
+  draw_cfg.komi = 0.0f;
+  draw_cfg.resign_enabled = false;
+  draw_cfg.output_dir = tmp_dir.string();
+  Match draw_match(std::make_shared<FixedMovePlayer>(0.5f, true),
+                   std::make_shared<FixedMovePlayer>(0.5f, true), draw_cfg);
+  EXPECT_NEAR(draw_match.run(1), 0.0f, 1e-4f);
+  {
+    const std::ifstream sgf_in(tmp_dir / "1.sgf");
+    std::ostringstream buf;
+    buf << sgf_in.rdbuf();
+    EXPECT_NE(buf.str().find("RE[0])"), std::string::npos);
+  }
+
+  // 2. Black resignation even with negative komi (-7.5f) must return < 0 and
+  // write RE[W+R] (White wins by resignation).
+  MatchConfig black_resign_cfg;
+  black_resign_cfg.komi = -7.5f;
+  black_resign_cfg.resign_enabled = true;
+  black_resign_cfg.no_resign_pct = 0.0f;
+  black_resign_cfg.output_dir = tmp_dir.string();
+  Match black_resign_match(std::make_shared<FixedMovePlayer>(0.01f, false),
+                           std::make_shared<FixedMovePlayer>(0.01f, false),
+                           black_resign_cfg);
+  EXPECT_LT(black_resign_match.run(2), 0.0f);
+  {
+    const std::ifstream sgf_in(tmp_dir / "2.sgf");
+    std::ostringstream buf;
+    buf << sgf_in.rdbuf();
+    EXPECT_NE(buf.str().find("RE[W+R])"), std::string::npos);
+  }
+
+  // 3. White resignation even with positive komi (+7.5f) must return > 0 and
+  // write RE[B+R] (Black wins by resignation).
+  MatchConfig white_resign_cfg;
+  white_resign_cfg.komi = 7.5f;
+  white_resign_cfg.resign_enabled = true;
+  white_resign_cfg.no_resign_pct = 0.0f;
+  white_resign_cfg.output_dir = tmp_dir.string();
+  Match white_resign_match(std::make_shared<FixedMovePlayer>(0.99f, false),
+                           std::make_shared<FixedMovePlayer>(0.99f, false),
+                           white_resign_cfg);
+  EXPECT_GT(white_resign_match.run(3), 0.0f);
+  {
+    const std::ifstream sgf_in(tmp_dir / "3.sgf");
+    std::ostringstream buf;
+    buf << sgf_in.rdbuf();
+    EXPECT_NE(buf.str().find("RE[B+R])"), std::string::npos);
+  }
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(GameTest, MatchRandomizedEnvironmentStaysWithinConfiguredBounds) {
+  auto extract_tag = [](const std::string& sgf,
+                        const std::string& tag) -> std::string {
+    const std::string prefix = tag + "[";
+    const std::size_t pos = sgf.find(prefix);
+    if (pos == std::string::npos) {
+      return {};
+    }
+    const std::size_t start = pos + prefix.size();
+    const std::size_t end = sgf.find(']', start);
+    if (end == std::string::npos) {
+      return {};
+    }
+    return sgf.substr(start, end - start);
+  };
+
+  // Impossible step range [2.1, 2.4] with step 0.5 must be rejected.
+  MatchConfig impossible_cfg;
+  impossible_cfg.randomize_environment = true;
+  impossible_cfg.min_top_coupon = 2.1f;
+  impossible_cfg.max_top_coupon = 2.4f;
+  impossible_cfg.coupon_step = 0.5f;
+  impossible_cfg.empty_stack_prob = 0.0f;
+  EXPECT_THROW(Match(std::make_shared<RandomPlayer>(),
+                     std::make_shared<RandomPlayer>(), impossible_cfg),
+               std::invalid_argument);
+
+  const auto stamp =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path() /
+      ("roost_match_rand_" + std::to_string(stamp));
+  std::filesystem::create_directories(tmp_dir);
+
+  MatchConfig cfg;
+  cfg.randomize_environment = true;
+  cfg.min_komi = -4.5f;
+  cfg.max_komi = 4.5f;
+  cfg.min_top_coupon = 2.0f;
+  cfg.max_top_coupon = 6.0f;
+  cfg.coupon_step = 0.5f;
+  cfg.empty_stack_prob = 0.0f;
+  cfg.resign_enabled = false;
+  cfg.output_dir = tmp_dir.string();
+
+  Match match(std::make_shared<RandomPlayer>(),
+              std::make_shared<RandomPlayer>(), cfg);
+  for (int i = 0; i < 4; ++i) {
+    match.run(i);
+    const std::ifstream sgf_in(tmp_dir / (std::to_string(i) + ".sgf"));
+    ASSERT_TRUE(sgf_in.is_open());
+    std::ostringstream buf;
+    buf << sgf_in.rdbuf();
+    const std::string sgf = buf.str();
+
+    const float km = std::stof(extract_tag(sgf, "KM"));
+    const float ct = std::stof(extract_tag(sgf, "CT"));
+    const float cd = std::stof(extract_tag(sgf, "CD"));
+    const int cn = std::stoi(extract_tag(sgf, "CN"));
+    EXPECT_GE(km, -4.5f);
+    EXPECT_LE(km, 4.5f);
+    EXPECT_GE(ct, 2.0f);
+    EXPECT_LE(ct, 6.0f);
+    EXPECT_FLOAT_EQ(cd, 0.5f);
+    EXPECT_GE(cn, 4);
+    EXPECT_LE(cn, 12);
+    EXPECT_NEAR(ct, static_cast<float>(cn) * cd, 1e-4f);
+    EXPECT_EQ(sgf.find("+R]"), std::string::npos);
+  }
+  std::filesystem::remove_all(tmp_dir);
 }
 
 }  // namespace

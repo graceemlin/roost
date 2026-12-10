@@ -1,8 +1,17 @@
 #include "play/Match.h"
 
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
 #include <fstream>
+#include <iomanip>
+#include <ios>
+#include <limits>
+#include <locale>
 #include <memory>
 #include <random>
+#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
@@ -11,29 +20,220 @@
 #include "game/game_defs.h"
 #include "player/AbstractPlayer.h"
 
+namespace {
+
+constexpr float kScoreDrawEps = 1e-4f;
+constexpr float kSgfPrecisionScale = 10000.0f;
+
+float SnapForSgf(float value) {
+  const float rounded =
+      std::round(value * kSgfPrecisionScale) / kSgfPrecisionScale;
+  return std::abs(rounded) < 1e-6f ? 0.0f : rounded;
+}
+
+std::string FormatSgfFloat(float value) {
+  if (std::abs(value) < 1e-6f) {
+    return "0";
+  }
+  std::ostringstream oss;
+  oss.imbue(std::locale::classic());
+  oss << std::fixed << std::setprecision(4) << value;
+  std::string str = oss.str();
+  while (!str.empty() && str.back() == '0') {
+    str.pop_back();
+  }
+  if (!str.empty() && str.back() == '.') {
+    str.pop_back();
+  }
+  if (str == "-0" || str.empty()) {
+    return "0";
+  }
+  return str;
+}
+
+std::string FormatSgfResult(const game::GameState& state, bool resigned) {
+  if (resigned) {
+    return state.winner() == game::Color::kBlack ? "RE[B+R]" : "RE[W+R]";
+  }
+  const float score = state.score();
+  if (state.winner() == game::Color::kEmpty ||
+      std::abs(score) <= kScoreDrawEps) {
+    return "RE[0]";
+  }
+  if (state.winner() == game::Color::kBlack) {
+    return "RE[B+" + FormatSgfFloat(std::abs(score)) + "]";
+  }
+  return "RE[W+" + FormatSgfFloat(std::abs(score)) + "]";
+}
+
+void ValidateMatchConfig(const MatchConfig& cfg) {
+  if (!std::isfinite(cfg.komi)) {
+    throw std::invalid_argument("MatchConfig komi must be finite");
+  }
+  if (!std::isfinite(cfg.coupon_config.top_coupon) ||
+      cfg.coupon_config.top_coupon < 0.0f ||
+      !std::isfinite(cfg.coupon_config.coupon_step) ||
+      cfg.coupon_config.coupon_step < 0.0f ||
+      cfg.coupon_config.num_coupons < 0 ||
+      cfg.coupon_config.num_coupons > game::kMaxCoupons) {
+    throw std::invalid_argument("MatchConfig has invalid CouponConfig");
+  }
+  if (!std::isfinite(cfg.no_resign_pct) || cfg.no_resign_pct < 0.0f ||
+      cfg.no_resign_pct > 1.0f) {
+    throw std::invalid_argument("MatchConfig no_resign_pct must be in [0, 1]");
+  }
+  if (cfg.randomize_environment) {
+    if (!std::isfinite(cfg.min_komi) || !std::isfinite(cfg.max_komi) ||
+        cfg.min_komi > cfg.max_komi) {
+      throw std::invalid_argument("MatchConfig komi range is invalid");
+    }
+    if (!std::isfinite(cfg.min_top_coupon) ||
+        !std::isfinite(cfg.max_top_coupon) || cfg.min_top_coupon < 0.0f ||
+        cfg.min_top_coupon > cfg.max_top_coupon) {
+      throw std::invalid_argument("MatchConfig top_coupon range is invalid");
+    }
+    if (!std::isfinite(cfg.coupon_step) || cfg.coupon_step < 0.0f) {
+      throw std::invalid_argument("MatchConfig coupon_step must be >= 0");
+    }
+    if (!std::isfinite(cfg.empty_stack_prob) || cfg.empty_stack_prob < 0.0f ||
+        cfg.empty_stack_prob > 1.0f) {
+      throw std::invalid_argument(
+          "MatchConfig empty_stack_prob must be in [0, 1]");
+    }
+    if (cfg.empty_stack_prob < 1.0f && cfg.max_top_coupon > 0.0f &&
+        cfg.coupon_step > 0.0f) {
+      const auto d_step = static_cast<double>(cfg.coupon_step);
+      const double lo_d = std::max(
+          1.0,
+          std::ceil(static_cast<double>(cfg.min_top_coupon) / d_step - 1e-9));
+      const double hi_d = std::min(
+          static_cast<double>(game::kMaxCoupons),
+          std::floor(static_cast<double>(cfg.max_top_coupon) / d_step + 1e-9));
+      if (lo_d > hi_d) {
+        throw std::invalid_argument(
+            "MatchConfig has no valid coupon stack multiple in "
+            "[min_top_coupon, max_top_coupon]");
+      }
+    }
+  }
+}
+
+}  // namespace
+
 Match::Match(std::shared_ptr<AbstractPlayer> black,
-             std::shared_ptr<AbstractPlayer> white)
-    : players_{std::move(white), std::move(black)}, gen_(rd_()) {}
+             std::shared_ptr<AbstractPlayer> white, MatchConfig config)
+    : players_{std::move(white), std::move(black)},
+      config_(std::move(config)),
+      gen_(rd_()) {
+  if (players_[0] == nullptr || players_[1] == nullptr) {
+    throw std::invalid_argument("Match requires non-null black and white");
+  }
+  ValidateMatchConfig(config_);
+}
+
+void Match::SampleEnvironment(float* komi, game::CouponConfig* coupon_config) {
+  if (!config_.randomize_environment) {
+    *komi = SnapForSgf(config_.komi);
+    *coupon_config =
+        game::CouponConfig{SnapForSgf(config_.coupon_config.top_coupon),
+                           SnapForSgf(config_.coupon_config.coupon_step),
+                           config_.coupon_config.num_coupons};
+    return;
+  }
+
+  // Sample komi on half-point increments within [min_komi, max_komi] when safe.
+  const double min_half_d =
+      std::ceil(static_cast<double>(config_.min_komi) * 2.0);
+  const double max_half_d =
+      std::floor(static_cast<double>(config_.max_komi) * 2.0);
+  const auto int_min_d = static_cast<double>(std::numeric_limits<int>::min());
+  const auto int_max_d = static_cast<double>(std::numeric_limits<int>::max());
+  if (min_half_d <= max_half_d && min_half_d >= int_min_d &&
+      max_half_d <= int_max_d) {
+    std::uniform_int_distribution<int> komi_dist(static_cast<int>(min_half_d),
+                                                 static_cast<int>(max_half_d));
+    *komi = SnapForSgf(static_cast<float>(komi_dist(gen_)) * 0.5f);
+  } else {
+    std::uniform_real_distribution<float> komi_dist(config_.min_komi,
+                                                    config_.max_komi);
+    *komi = SnapForSgf(komi_dist(gen_));
+  }
+
+  std::uniform_real_distribution<float> unit_dist(0.0f, 1.0f);
+  if (unit_dist(gen_) < config_.empty_stack_prob ||
+      config_.max_top_coupon <= 0.0f) {
+    *coupon_config =
+        game::CouponConfig{0.0f, SnapForSgf(config_.coupon_step), 0};
+    return;
+  }
+
+  const float step = SnapForSgf(config_.coupon_step);
+  float top = 0.0f;
+  int count = 0;
+  if (step > 0.0f) {
+    const auto d_step = static_cast<double>(step);
+    const auto max_c = static_cast<double>(game::kMaxCoupons);
+    const double lo_d = std::max(
+        1.0,
+        std::ceil(static_cast<double>(config_.min_top_coupon) / d_step - 1e-9));
+    const double hi_d = std::min(
+        max_c, std::floor(static_cast<double>(config_.max_top_coupon) / d_step +
+                          1e-9));
+    std::uniform_int_distribution<int> step_dist(static_cast<int>(lo_d),
+                                                 static_cast<int>(hi_d));
+    count = step_dist(gen_);
+    top = SnapForSgf(static_cast<float>(count) * step);
+  } else {
+    std::uniform_real_distribution<float> top_dist(config_.min_top_coupon,
+                                                   config_.max_top_coupon);
+    std::uniform_int_distribution<int> count_dist(1, game::kMaxCoupons);
+    top = SnapForSgf(top_dist(gen_));
+    count = count_dist(gen_);
+  }
+  *coupon_config = game::CouponConfig{top, step, count};
+}
 
 float Match::run(int game_id) {
   std::uniform_real_distribution<float> dist(0.0f, 1.0f);
   const float random_pct = dist(gen_);
-  std::string sgf_string =
-      "(;GM[1]FF[4]CA[UTF-8]AP[CGoban:3]ST[2]\nRU[AGA]"
-      "SZ[9]KM[7.50]\nPW[White]PB[Black]\n";
-  game::GameState state;
+
+  float game_komi = config_.komi;
+  game::CouponConfig game_coupons = config_.coupon_config;
+  SampleEnvironment(&game_komi, &game_coupons);
+
+  // Construct GameState before serializing SGF metadata so header values match
+  // GameState's internal zero-snapping and precision bit-for-bit on replay.
+  game::GameState state(game_komi, game_coupons);
+
+  std::string sgf_string = "(;GM[1]FF[4]CA[UTF-8]AP[Roost:EnvGo]ST[2]\n";
+  sgf_string += "RU[Chinese]SZ[" + std::to_string(game::kBoardSize) + "]KM[" +
+                FormatSgfFloat(state.get_komi()) + "]CT[" +
+                FormatSgfFloat(state.get_top_coupon()) + "]CD[" +
+                FormatSgfFloat(state.get_coupon_step()) + "]CN[" +
+                std::to_string(state.get_remaining_coupons()) + "]\n";
+  sgf_string += "PW[White]PB[Black]\n";
+
   std::string temp_string;
   int black_resign_moves = 0;
   int white_resign_moves = 0;
+  bool resigned = false;
+
   while (!state.done()) {
     const game::Color turn = state.get_turn();
     const int turn_index = (turn == game::Color::kBlack) ? 1 : 0;
 
-    if ((black_resign_moves >= kResignConsecutiveMoves ||
-         white_resign_moves >= kResignConsecutiveMoves) &&
-        random_pct > kNoResignPct) {
+    const bool should_resign =
+        config_.resign_enabled && random_pct > config_.no_resign_pct &&
+        ((turn == game::Color::kBlack &&
+          black_resign_moves >= kResignConsecutiveMoves) ||
+         (turn == game::Color::kWhite &&
+          white_resign_moves >= kResignConsecutiveMoves));
+
+    if (should_resign) {
       state.move(game::Action(turn, game::ActionType::kResign));
+      resigned = true;
     } else {
+      temp_string.clear();
       const game::Action move =
           players_[turn_index]->get_move(state, &temp_string);
       const float winrate = players_[turn_index]->get_wr(state);
@@ -47,20 +247,43 @@ float Match::run(int game_id) {
       } else {
         black_resign_moves = 0;
       }
+      if (move.get_type() == game::ActionType::kResign) {
+        resigned = true;
+      }
       state.move(move);
-      sgf_string += move.to_sgf_string() + temp_string;
+      if (!resigned) {
+        sgf_string += move.to_sgf_string() + temp_string;
+        if (sgf_string.back() != '\n') {
+          sgf_string.push_back('\n');
+        }
+      }
     }
   }
-  if (state.winner() == game::Color::kBlack) {
-    sgf_string += "RE[B+R])";
-  } else {
-    sgf_string += "RE[W+R])";
-  }
+
+  sgf_string += FormatSgfResult(state, resigned) + ")\n";
   players_[0]->reset();
   players_[1]->reset();
-  std::ofstream outfile(std::to_string(game_id) + ".sgf");
+
+  const std::filesystem::path out_dir =
+      config_.output_dir.empty() ? std::filesystem::path(".")
+                                 : std::filesystem::path(config_.output_dir);
+  std::filesystem::create_directories(out_dir);
+  const std::filesystem::path out_path =
+      out_dir / (std::to_string(game_id) + ".sgf");
+  std::ofstream outfile(out_path);
+  if (!outfile) {
+    throw std::runtime_error("Failed to open SGF output file: " +
+                             out_path.string());
+  }
   outfile << sgf_string;
+  if (!outfile) {
+    throw std::runtime_error("Failed to write SGF output file: " +
+                             out_path.string());
+  }
   outfile.close();
 
+  if (resigned) {
+    return state.winner() == game::Color::kBlack ? 1.0f : -1.0f;
+  }
   return state.score();
 }

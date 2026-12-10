@@ -1,3 +1,4 @@
+#include <array>
 #include <cstddef>
 #include <exception>
 #include <iomanip>
@@ -10,6 +11,7 @@
 #include "game/Action.h"
 #include "game/GameState.h"
 #include "game/game_defs.h"
+#include "player/Evaluator.h"
 
 namespace {
 
@@ -47,6 +49,22 @@ void PrintStateJson(const game::GameState& state) {
   std::cout << "]}\n" << std::flush;
 }
 
+void PrintFeaturesJson(const game::GameState& state) {
+  constexpr std::size_t kTotalFloats =
+      static_cast<std::size_t>(game::kInputChannels) *
+      static_cast<std::size_t>(game::kNumBoardPoints);
+  std::array<float, kTotalFloats> buf{};
+  EncodeFeatures(state, buf.data());
+  std::cout << std::setprecision(9) << "{\"features\":[";
+  for (std::size_t i = 0; i < kTotalFloats; ++i) {
+    if (i > 0) {
+      std::cout << ',';
+    }
+    std::cout << buf[i];
+  }
+  std::cout << "]}\n" << std::flush;
+}
+
 }  // namespace
 
 int main() {
@@ -78,13 +96,15 @@ int main() {
         }
         state.move(game::Action(state.get_turn(), idx));
         PrintStateJson(state);
+      } else if (cmd == "ENCODE") {
+        PrintFeaturesJson(state);
       } else if (cmd == "QUIT") {
         break;
       } else {
         std::cout << "{\"error\":\"unknown command\"}\n" << std::flush;
       }
     } catch (const std::exception& e) {
-      std::cout << "{\"error\":\"" << e.what() << "\"}\n" << std::flush;
+      std::cout << R"({"error":")" << e.what() << "\"}\n" << std::flush;
     }
   }
   return 0;

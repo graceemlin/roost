@@ -20,6 +20,7 @@ inline constexpr int kMaxGameLength = 2 * kNumBoardPoints + kMaxCoupons + 1;
 inline constexpr int kInputChannels = 9;
 inline constexpr float kCouponScale = 15.0f;
 inline constexpr float kScoreScale = 20.0f;
+inline constexpr float kScoreClipLimit = 3.0f;
 
 // Cardinal neighbor offsets for grid traversal.
 inline constexpr int kNeighbors[4][2] = {{-1, 0}, {1, 0}, {0, 1}, {0, -1}};

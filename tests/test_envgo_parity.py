@@ -82,6 +82,12 @@ class CppOracle:
         """Applies an action index to the C++ GameState and returns snapshot."""
         return self._send(f"MOVE {action_idx}")
 
+    def encode(self) -> list[float]:
+        """Returns flattened 9x9x9 float32 features from C++ EncodeFeatures."""
+        resp = self._send("ENCODE")
+        features: list[float] = resp["features"]
+        return features
+
     def close(self) -> None:
         """Cleanly shuts down the oracle subprocess."""
         if self._proc is None:

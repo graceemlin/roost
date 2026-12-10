@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include <array>
+#include <cstddef>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -376,6 +378,77 @@ TEST(GameTest, Float32DriftExactDrawAndZeroCouponPassUnlock) {
   EXPECT_FLOAT_EQ(drift_state.get_top_coupon(), 0.0f);
   EXPECT_TRUE(drift_state.is_legal_action(
       game::Action(drift_state.get_turn(), game::ActionType::kPass)));
+}
+
+TEST(GameTest, EncodeFeaturesNineChannelsPerspectiveAndClipping) {
+  constexpr std::size_t kArea = static_cast<std::size_t>(game::kNumBoardPoints);
+  constexpr std::size_t kTotal =
+      static_cast<std::size_t>(game::kInputChannels) * kArea;
+  std::array<float, kTotal> buf{};
+
+  // Active coupon stack, Black plays (1, 2), now White to move.
+  game::GameState state(/*komi=*/5.0f, game::CouponConfig{7.5f, 1.5f, 3});
+  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 1, 2));
+  EncodeFeatures(state, buf.data());
+
+  const std::size_t idx_1_2 = 1 * game::kBoardSize + 2;
+  // White to move: Black's stone at (1, 2) is opponent (channel 1), not ch 0.
+  EXPECT_FLOAT_EQ(buf[0 * kArea + idx_1_2], 0.0f);
+  EXPECT_FLOAT_EQ(buf[1 * kArea + idx_1_2], 1.0f);
+  // Previous board (t - 1) was empty.
+  EXPECT_FLOAT_EQ(buf[2 * kArea + idx_1_2], 0.0f);
+  EXPECT_FLOAT_EQ(buf[3 * kArea + idx_1_2], 0.0f);
+  // Channel 4: White to move -> 0.0f.
+  EXPECT_FLOAT_EQ(buf[4 * kArea], 0.0f);
+  // Channels 5-7: top=7.5/15=0.5, step=1.5/15=0.1, active=1.0.
+  EXPECT_FLOAT_EQ(buf[5 * kArea], 0.5f);
+  EXPECT_FLOAT_EQ(buf[6 * kArea], 0.1f);
+  EXPECT_FLOAT_EQ(buf[7 * kArea], 1.0f);
+  // Channel 8: (0 - 5.0) / 20.0 = -0.25.
+  EXPECT_FLOAT_EQ(buf[8 * kArea], -0.25f);
+
+  // White takes a 7.5 coupon -> now Black to move, prev_board has Black (1, 2).
+  state.move(game::Action(game::Color::kWhite, game::ActionType::kCoupon));
+  EncodeFeatures(state, buf.data());
+  EXPECT_FLOAT_EQ(buf[0 * kArea + idx_1_2], 1.0f);
+  EXPECT_FLOAT_EQ(buf[2 * kArea + idx_1_2], 1.0f);
+  EXPECT_FLOAT_EQ(buf[4 * kArea], 1.0f);
+  EXPECT_FLOAT_EQ(buf[5 * kArea], 6.0f / game::kCouponScale);
+  EXPECT_FLOAT_EQ(buf[6 * kArea], 1.5f / game::kCouponScale);
+  EXPECT_FLOAT_EQ(buf[7 * kArea], 1.0f);
+  EXPECT_FLOAT_EQ(buf[8 * kArea], (-7.5f - 5.0f) / game::kScoreScale);
+
+  // Black plays (3, 4) -> White to move: Black (1, 2) was on prev_board
+  // (t - 1), so Channel 3 (opponent stones at t - 1) must be 1.0 at (1, 2).
+  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 3, 4));
+  EncodeFeatures(state, buf.data());
+  EXPECT_FLOAT_EQ(buf[1 * kArea + idx_1_2], 1.0f);
+  EXPECT_FLOAT_EQ(buf[3 * kArea + idx_1_2], 1.0f);
+  EXPECT_FLOAT_EQ(buf[3 * kArea + (3 * game::kBoardSize + 4)], 0.0f);
+
+  // Exhaust remaining 2 coupons -> channels 5, 6, 7 become 0.0f.
+  state.move(game::Action(game::Color::kWhite, game::ActionType::kCoupon));
+  state.move(game::Action(game::Color::kBlack, game::ActionType::kCoupon));
+  EncodeFeatures(state, buf.data());
+  EXPECT_FLOAT_EQ(buf[5 * kArea], 0.0f);
+  EXPECT_FLOAT_EQ(buf[6 * kArea], 0.0f);
+  EXPECT_FLOAT_EQ(buf[7 * kArea], 0.0f);
+
+  // Extreme off-board lead clips to [-3.0, 3.0].
+  const game::GameState high_komi(/*komi=*/200.0f);
+  EncodeFeatures(high_komi, buf.data());
+  EXPECT_FLOAT_EQ(buf[8 * kArea], -3.0f);
+
+  const game::GameState neg_komi(/*komi=*/-200.0f);
+  EncodeFeatures(neg_komi, buf.data());
+  EXPECT_FLOAT_EQ(buf[8 * kArea], 3.0f);
+
+  // Invalid inputs throw.
+  EXPECT_THROW(EncodeFeatures(neg_komi, nullptr), std::invalid_argument);
+  game::GameState finished(0.0f);
+  finished.move(game::Action(game::Color::kBlack, game::ActionType::kPass));
+  finished.move(game::Action(game::Color::kWhite, game::ActionType::kPass));
+  EXPECT_THROW(EncodeFeatures(finished, buf.data()), std::invalid_argument);
 }
 
 }  // namespace

@@ -117,9 +117,10 @@ def evaluate(state: game.Game, model: Any) -> tuple[Any, float, float]:
         if first_param is not None:
             input_tensor = input_tensor.to(first_param.device)
     with torch.no_grad():
-        policy, win_value, score_mean = model(input_tensor)
+        policy_logits, win_value, score_mean = model(input_tensor)
+        policy_probs = torch.softmax(policy_logits, dim=1)
     return (
-        policy[0].detach().cpu().numpy(),
+        policy_probs[0].detach().cpu().numpy(),
         float(win_value[0][0].item()),
         float(score_mean[0][0].item()),
     )
@@ -133,6 +134,8 @@ class NNPlayer(mcts_player.MCTSPlayer):
         board_size: int,
         color: int,
         playouts: int = 50,
+        c_score: float = mcts_player.DEFAULT_C_SCORE,
+        eval_mode: bool = False,
     ) -> None:
         if net is None:
             raise ImportError("PyTorch is required to instantiate NNPlayer.")
@@ -141,6 +144,8 @@ class NNPlayer(mcts_player.MCTSPlayer):
         super().__init__(
             board_size,
             color,
-            lambda state: evaluate(state, self.model)[:2],
-            playouts,
+            lambda state: evaluate(state, self.model),
+            playouts=playouts,
+            c_score=c_score,
+            eval_mode=eval_mode,
         )

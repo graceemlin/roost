@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <functional>
@@ -449,6 +450,428 @@ TEST(GameTest, EncodeFeaturesNineChannelsPerspectiveAndClipping) {
   finished.move(game::Action(game::Color::kBlack, game::ActionType::kPass));
   finished.move(game::Action(game::Color::kWhite, game::ActionType::kPass));
   EXPECT_THROW(EncodeFeatures(finished, buf.data()), std::invalid_argument);
+}
+
+// Exact alternating-sum value (Black perspective) of remaining arithmetic
+// coupon stack when the current player to move takes the first coupon.
+float RemainingCouponStackValue(const game::GameState& state) {
+  const int rem = state.get_remaining_coupons();
+  float top = state.get_top_coupon();
+  const float step = state.get_coupon_step();
+  float sign = (state.get_turn() == game::Color::kBlack) ? 1.0f : -1.0f;
+  float total = 0.0f;
+  for (int i = 0; i < rem; ++i) {
+    total += sign * top;
+    top = std::max(0.0f, top - step);
+    sign = -sign;
+  }
+  return total;
+}
+
+TEST(GameTest, MctsMasksCouponWhenStackEmptyAndExploresWhenActive) {
+  class CouponBiasedEvaluator : public Evaluator {
+   public:
+    Evaluation Evaluate(const game::GameState& /*state*/) override {
+      std::vector<float> policy(game::kNumActions,
+                                0.01f / static_cast<float>(game::kNumActions));
+      policy[game::kCouponActionIndex] = 0.99f;
+      return {policy, 0.0f, 0.0f};
+    }
+  };
+
+  auto eval = std::make_shared<CouponBiasedEvaluator>();
+
+  // Empty stack: COUPON must be masked out and never visited or played.
+  const game::GameState empty_stack(0.0f, game::CouponConfig{0.0f, 0.5f, 0});
+  MCTSPlayer empty_player(eval, /*playouts=*/30, /*eval_mode=*/true);
+  std::string empty_log;
+  const game::Action empty_action =
+      empty_player.get_move(empty_stack, &empty_log);
+  EXPECT_NE(empty_action.get_type(), game::ActionType::kCoupon);
+  EXPECT_EQ(empty_log.find("82 "), std::string::npos);
+
+  // Active stack: COUPON is explored & chosen; PASS is masked out.
+  const game::GameState active_stack(0.0f, game::CouponConfig{8.0f, 0.5f, 4});
+  MCTSPlayer active_player(eval, /*playouts=*/30, /*eval_mode=*/true);
+  std::string active_log;
+  const game::Action active_action =
+      active_player.get_move(active_stack, &active_log);
+  EXPECT_EQ(active_action.get_type(), game::ActionType::kCoupon);
+  EXPECT_NE(active_log.find("82 "), std::string::npos);
+  EXPECT_EQ(active_log.find("81 "), std::string::npos);
+}
+
+// Assigns uniform prior to empty non-reserved board points (excluding PASS) so
+// synthetic mock-evaluator tests do not hit real empty-board Go +81 scoring
+// after coupons exhaust.
+void AssignNeutralBoardPolicy(const game::GameState& state,
+                              std::vector<float>* policy, int reserved_a,
+                              int reserved_b) {
+  const game::Color* board = state.get_board(0);
+  int count = 0;
+  for (int i = 0; i < game::kNumBoardPoints; ++i) {
+    if (i != reserved_a && i != reserved_b && board[i] == game::Color::kEmpty) {
+      ++count;
+    }
+  }
+  if (count == 0) {
+    (*policy)[game::kPassActionIndex] = 1.0f;
+    return;
+  }
+  const float p = 1.0f / static_cast<float>(count);
+  for (int i = 0; i < game::kNumBoardPoints; ++i) {
+    if (i != reserved_a && i != reserved_b && board[i] == game::Color::kEmpty) {
+      (*policy)[i] = p;
+    }
+  }
+}
+
+TEST(GameTest, MctsScoreUtilityWeightAndWhiteSignFlip) {
+  constexpr int kMoveA = 1 * game::kBoardSize + 1;
+  constexpr int kMoveB = 7 * game::kBoardSize + 7;
+
+  // Evaluator that differentiates move A and move B by score margin on
+  // equal win values, and verifies c_score == 0 recovers pure win/loss.
+  class TwoMoveScoreEvaluator : public Evaluator {
+   public:
+    TwoMoveScoreEvaluator(game::Color root_color, float win_a, float score_a,
+                          float win_b, float score_b)
+        : root_color_(root_color),
+          win_a_(win_a),
+          score_a_(score_a),
+          win_b_(win_b),
+          score_b_(score_b) {}
+
+    Evaluation Evaluate(const game::GameState& state) override {
+      std::vector<float> policy(game::kNumActions, 0.0f);
+      const game::Color* board = state.get_board(0);
+      if (board[kMoveA] == root_color_) {
+        AssignNeutralBoardPolicy(state, &policy, kMoveA, kMoveB);
+        return {policy, win_a_, score_a_ / game::kScoreScale};
+      }
+      if (board[kMoveB] == root_color_) {
+        AssignNeutralBoardPolicy(state, &policy, kMoveA, kMoveB);
+        return {policy, win_b_, score_b_ / game::kScoreScale};
+      }
+      policy[kMoveA] = 0.5f;
+      policy[kMoveB] = 0.5f;
+      return {policy, 0.0f, 0.0f};
+    }
+
+   private:
+    game::Color root_color_;
+    float win_a_;
+    float score_a_;
+    float win_b_;
+    float score_b_;
+  };
+
+  // Black win tie (+1.0 vs +1.0): c_score > 0 breaks tie toward +12 vs +2.
+  const game::GameState black_root(0.0f);
+  auto black_tie_eval = std::make_shared<TwoMoveScoreEvaluator>(
+      game::Color::kBlack, 1.0f, 2.0f, 1.0f, 12.0f);
+  MCTSPlayer black_score_player(black_tie_eval, /*playouts=*/60,
+                                /*eval_mode=*/true, false, 0, 0,
+                                /*c_score=*/0.25f);
+  const game::Action black_pick = black_score_player.get_move(black_root);
+  EXPECT_EQ(black_pick.get_index(), kMoveB);
+  EXPECT_GT(black_score_player.get_score_mean(black_root), 5.0f);
+
+  // White win tie (-1.0 vs -1.0): White flips sign on both win and score, so
+  // White must pick move B (-12 points) over move A (-2 points).
+  game::GameState white_root(0.0f);
+  white_root.move(game::Action(game::Color::kBlack, game::ActionType::kPass));
+  auto white_tie_eval = std::make_shared<TwoMoveScoreEvaluator>(
+      game::Color::kWhite, -1.0f, -2.0f, -1.0f, -12.0f);
+  MCTSPlayer white_score_player(white_tie_eval, /*playouts=*/60,
+                                /*eval_mode=*/true, false, 0, 0,
+                                /*c_score=*/0.25f);
+  const game::Action white_pick = white_score_player.get_move(white_root);
+  EXPECT_EQ(white_pick.get_index(), kMoveB);
+  EXPECT_LT(white_score_player.get_score_mean(white_root), -5.0f);
+
+  // c_score == 0.0f recovers pure AlphaZero win/loss: move A (+0.6 win, -15
+  // score) must beat move B (+0.4 win, +15 score).
+  auto pure_win_eval = std::make_shared<TwoMoveScoreEvaluator>(
+      game::Color::kBlack, 0.6f, -15.0f, 0.4f, 15.0f);
+  MCTSPlayer pure_win_player(pure_win_eval, /*playouts=*/80,
+                             /*eval_mode=*/true, false, 0, 0,
+                             /*c_score=*/0.0f);
+  EXPECT_EQ(pure_win_player.get_move(black_root).get_index(), kMoveA);
+
+  // Verify root stats remain queryable after turn >= 20 (regression check for
+  // upstream early-prune bug).
+  game::GameState late_state(0.0f);
+  for (int row = 2; row <= 4 && late_state.get_num_turns() < 22; ++row) {
+    for (int col = 0; col < game::kBoardSize && late_state.get_num_turns() < 22;
+         ++col) {
+      const game::Action play(late_state.get_turn(), game::ActionType::kPlay,
+                              row, col);
+      ASSERT_TRUE(late_state.is_legal_action(play));
+      late_state.move(play);
+    }
+  }
+  ASSERT_EQ(late_state.get_num_turns(), 22);
+  ASSERT_EQ(late_state.get_turn(), game::Color::kBlack);
+  MCTSPlayer late_player(black_tie_eval, /*playouts=*/30, /*eval_mode=*/true,
+                         false, 0, 0, /*c_score=*/0.25f);
+  late_player.get_move(late_state);
+  EXPECT_GT(late_player.get_wr(late_state), 0.7f);
+}
+
+TEST(GameTest, MctsCgtMiaiGoteTemperatureThreshold) {
+  // Local game {+5 | -5} (10-pt miai gote, temperature T = 5.0): first stone
+  // played on either miai point M1=(2,2) or M2=(6,6) settles the 10-pt fight.
+  constexpr int kMiai1 = 2 * game::kBoardSize + 2;
+  constexpr int kMiai2 = 6 * game::kBoardSize + 6;
+
+  class MiaiGoteEvaluator : public Evaluator {
+   public:
+    Evaluation Evaluate(const game::GameState& state) override {
+      const game::Color* board = state.get_board(0);
+      float local_val = 0.0f;
+      bool settled = false;
+      if (board[kMiai1] == game::Color::kBlack ||
+          board[kMiai2] == game::Color::kBlack) {
+        local_val = 5.0f;
+        settled = true;
+      } else if (board[kMiai1] == game::Color::kWhite ||
+                 board[kMiai2] == game::Color::kWhite) {
+        local_val = -5.0f;
+        settled = true;
+      }
+      std::vector<float> policy(game::kNumActions, 0.0f);
+      if (!settled) {
+        policy[kMiai1] = 1.0f / 3.0f;
+        policy[kMiai2] = 1.0f / 3.0f;
+        if (state.get_remaining_coupons() > 0) {
+          policy[game::kCouponActionIndex] = 1.0f / 3.0f;
+        }
+      } else if (state.get_remaining_coupons() > 0) {
+        policy[game::kCouponActionIndex] = 1.0f;
+      } else {
+        AssignNeutralBoardPolicy(state, &policy, kMiai1, kMiai2);
+      }
+      const float rem_score = local_val + RemainingCouponStackValue(state);
+      return {policy, 0.0f, rem_score / game::kScoreScale};
+    }
+  };
+
+  auto eval = std::make_shared<MiaiGoteEvaluator>();
+
+  // Above temperature (T = 6.0 > 5.0, full descending stack): choose COUPON.
+  const game::GameState hot_stack(0.0f, game::CouponConfig{6.0f, 0.5f, 12});
+  MCTSPlayer hot_player(eval, /*playouts=*/250, /*eval_mode=*/true, false, 0, 0,
+                        /*c_score=*/1.0f);
+  EXPECT_EQ(hot_player.get_move(hot_stack).get_type(),
+            game::ActionType::kCoupon);
+
+  // Below temperature (T = 4.0 < 5.0, full descending stack): choose M1 or M2.
+  const game::GameState cool_stack(0.0f, game::CouponConfig{4.0f, 0.5f, 8});
+  MCTSPlayer cool_player(eval, /*playouts=*/250, /*eval_mode=*/true, false, 0,
+                         0, /*c_score=*/1.0f);
+  const game::Action cool_move = cool_player.get_move(cool_stack);
+  EXPECT_TRUE(cool_move.get_index() == kMiai1 ||
+              cool_move.get_index() == kMiai2);
+}
+
+TEST(GameTest, MctsCgtBlackSenteTemperatureThresholdForBothPlayers) {
+  // 6-point Black sente at S=(3,3) with forced White answer at R=(3,4):
+  // - If Black plays S and White answers R -> +6, Black keeps sente.
+  // - If Black plays S and White tenukis -> Black plays R for +20.
+  // - If White plays reverse-sente S first -> 0, Black to move.
+  // Exact CGT game G = {{+20 | +6} | 0} has temperature T = 6.0 for BOTH
+  // Black and White.
+  constexpr int kSente = 3 * game::kBoardSize + 3;
+  constexpr int kReply = 3 * game::kBoardSize + 4;
+
+  class BlackSenteEvaluator : public Evaluator {
+   public:
+    Evaluation Evaluate(const game::GameState& state) override {
+      const game::Color* board = state.get_board(0);
+      const game::Color s_stone = board[kSente];
+      const game::Color r_stone = board[kReply];
+
+      std::vector<float> policy(game::kNumActions, 0.0f);
+      float local_val = 3.0f;
+      if (s_stone == game::Color::kEmpty) {
+        // Local sente fight unsettled.
+        policy[kSente] = 0.5f;
+        if (state.get_remaining_coupons() > 0) {
+          policy[game::kCouponActionIndex] = 0.5f;
+        }
+      } else if (s_stone == game::Color::kWhite) {
+        // White played reverse sente: settled at 0.
+        local_val = 0.0f;
+        if (state.get_remaining_coupons() > 0) {
+          policy[game::kCouponActionIndex] = 1.0f;
+        } else {
+          AssignNeutralBoardPolicy(state, &policy, kSente, kReply);
+        }
+      } else if (r_stone == game::Color::kWhite) {
+        // Black played S, White answered R: settled at +6 in Black sente.
+        local_val = 6.0f;
+        if (state.get_remaining_coupons() > 0) {
+          policy[game::kCouponActionIndex] = 1.0f;
+        } else {
+          AssignNeutralBoardPolicy(state, &policy, kSente, kReply);
+        }
+      } else if (r_stone == game::Color::kBlack) {
+        // Black played S and followed up at R: +20 breakthrough.
+        local_val = 20.0f;
+        if (state.get_remaining_coupons() > 0) {
+          policy[game::kCouponActionIndex] = 1.0f;
+        } else {
+          AssignNeutralBoardPolicy(state, &policy, kSente, kReply);
+        }
+      } else {
+        // Black played S, R still open (White must answer R or suffer +20).
+        local_val = 6.0f;
+        policy[kReply] = 0.5f;
+        if (state.get_remaining_coupons() > 0) {
+          policy[game::kCouponActionIndex] = 0.5f;
+        }
+      }
+      const float rem_score = local_val + RemainingCouponStackValue(state);
+      return {policy, 0.0f, rem_score / game::kScoreScale};
+    }
+  };
+
+  auto eval = std::make_shared<BlackSenteEvaluator>();
+
+  // Black to move: T = 8.0 > 6.0 -> COUPON; T = 4.0 < 6.0 -> S=(3,3).
+  const game::GameState black_hot(0.0f, game::CouponConfig{8.0f, 0.5f, 16});
+  MCTSPlayer black_hot_player(eval, /*playouts=*/350, /*eval_mode=*/true, false,
+                              0, 0, /*c_score=*/1.0f);
+  EXPECT_EQ(black_hot_player.get_move(black_hot).get_type(),
+            game::ActionType::kCoupon);
+
+  const game::GameState black_cool(0.0f, game::CouponConfig{4.0f, 0.5f, 8});
+  MCTSPlayer black_cool_player(eval, /*playouts=*/350, /*eval_mode=*/true,
+                               false, 0, 0, /*c_score=*/1.0f);
+  EXPECT_EQ(black_cool_player.get_move(black_cool).get_index(), kSente);
+
+  // White to move (after neutral Black stone at (0,0)):
+  // T = 8.0 > 6.0 -> COUPON; T = 4.0 < 6.0 -> reverse-sente S=(3,3).
+  game::GameState white_hot(0.0f, game::CouponConfig{8.0f, 0.5f, 16});
+  white_hot.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 0));
+  MCTSPlayer white_hot_player(eval, /*playouts=*/350, /*eval_mode=*/true, false,
+                              0, 0, /*c_score=*/1.0f);
+  EXPECT_EQ(white_hot_player.get_move(white_hot).get_type(),
+            game::ActionType::kCoupon);
+
+  game::GameState white_cool(0.0f, game::CouponConfig{4.0f, 0.5f, 8});
+  white_cool.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 0));
+  MCTSPlayer white_cool_player(eval, /*playouts=*/350, /*eval_mode=*/true,
+                               false, 0, 0, /*c_score=*/1.0f);
+  EXPECT_EQ(white_cool_player.get_move(white_cool).get_index(), kSente);
+}
+
+TEST(GameTest, MctsPreservesRootOnEarlierTurnTransposition) {
+  // Reproduces a legal 6-move transposition where turn-0 search inserts a
+  // cached node at turn 4, and the real game later reaches the identical board
+  // position at turn 6. Pruning must never erase the active root.
+  constexpr int kM0 = 3 * game::kBoardSize + 3;
+  constexpr int kM1 = 4 * game::kBoardSize + 4;
+  constexpr int kM2 = 5 * game::kBoardSize + 5;
+  constexpr int kM3 = 6 * game::kBoardSize + 6;
+
+  class ScriptedLineEvaluator : public Evaluator {
+   public:
+    Evaluation Evaluate(const game::GameState& state) override {
+      std::vector<float> policy(game::kNumActions, 0.0f);
+      const game::Color* board = state.get_board(0);
+      if (board[kM0] == game::Color::kEmpty) {
+        policy[kM0] = 1.0f;
+      } else if (board[kM1] == game::Color::kEmpty) {
+        policy[kM1] = 1.0f;
+      } else if (board[kM2] == game::Color::kEmpty) {
+        policy[kM2] = 1.0f;
+      } else if (board[kM3] == game::Color::kEmpty) {
+        policy[kM3] = 1.0f;
+      } else {
+        AssignNeutralBoardPolicy(state, &policy, kM0, kM1);
+      }
+      return {policy, 0.5f, 4.0f / game::kScoreScale};
+    }
+  };
+
+  auto eval = std::make_shared<ScriptedLineEvaluator>();
+  MCTSPlayer player(eval, /*playouts=*/12, /*eval_mode=*/true);
+
+  // Turn 0 search expands depth 4: (3,3) -> (4,4) -> (5,5) -> (6,6).
+  const game::GameState s0(0.0f);
+  player.get_move(s0);
+
+  // Reach the exact same board state at turn 6 via two passes.
+  game::GameState s6(0.0f);
+  s6.move(game::Action(game::Color::kBlack, game::ActionType::kPass));
+  s6.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 4, 4));
+  s6.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 3, 3));
+  s6.move(game::Action(game::Color::kWhite, game::ActionType::kPass));
+  s6.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 5, 5));
+  s6.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 6, 6));
+  ASSERT_EQ(s6.get_num_turns(), 6);
+
+  EXPECT_NO_THROW({
+    const game::Action act = player.get_move(s6);
+    EXPECT_TRUE(s6.is_legal_action(act));
+  });
+  EXPECT_NEAR(player.get_wr(s6), 0.75f, 1e-4f);
+  EXPECT_NEAR(player.get_score_mean(s6), 4.0f, 1e-4f);
+}
+
+TEST(GameTest, MctsHandlesNonFinitePolicyAndRejectsNonFiniteValues) {
+  class ConfigurableEvaluator : public Evaluator {
+   public:
+    ConfigurableEvaluator(std::vector<float> policy, float val, float score)
+        : policy_(std::move(policy)), val_(val), score_(score) {}
+
+    Evaluation Evaluate(const game::GameState& /*state*/) override {
+      return {policy_, val_, score_};
+    }
+
+   private:
+    std::vector<float> policy_;
+    float val_;
+    float score_;
+  };
+
+  const game::GameState root(0.0f);
+  constexpr float kInf = std::numeric_limits<float>::infinity();
+  constexpr float kNan = std::numeric_limits<float>::quiet_NaN();
+
+  // +Inf and NaN policy slots are zeroed so valid finite legal prior (index 10)
+  // wins cleanly even with playouts == 1 (0-visit prior tie-break).
+  std::vector<float> mixed_policy(game::kNumActions, 0.0f);
+  mixed_policy[0] = kInf;
+  mixed_policy[1] = kNan;
+  mixed_policy[10] = 0.7f;
+  MCTSPlayer mixed_player(
+      std::make_shared<ConfigurableEvaluator>(mixed_policy, 0.2f, 0.1f),
+      /*playouts=*/1, /*eval_mode=*/true);
+  EXPECT_EQ(mixed_player.get_move(root).get_index(), 10);
+
+  // All non-finite legal policy falls back safely to uniform without NaN crash.
+  const std::vector<float> bad_policy(game::kNumActions, kInf);
+  MCTSPlayer fallback_player(
+      std::make_shared<ConfigurableEvaluator>(bad_policy, 0.0f, 0.0f),
+      /*playouts=*/10, /*eval_mode=*/true);
+  EXPECT_TRUE(root.is_legal_action(fallback_player.get_move(root)));
+
+  // Non-finite win_value or score_mean must throw std::invalid_argument.
+  const std::vector<float> ok_policy(game::kNumActions, 1.0f);
+  MCTSPlayer nan_win(
+      std::make_shared<ConfigurableEvaluator>(ok_policy, kNan, 0.0f),
+      /*playouts=*/5, /*eval_mode=*/true);
+  EXPECT_THROW(nan_win.get_move(root), std::invalid_argument);
+
+  MCTSPlayer inf_score(
+      std::make_shared<ConfigurableEvaluator>(ok_policy, 0.0f, kInf),
+      /*playouts=*/5, /*eval_mode=*/true);
+  EXPECT_THROW(inf_score.get_move(root), std::invalid_argument);
 }
 
 }  // namespace

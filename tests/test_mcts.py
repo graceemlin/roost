@@ -1,0 +1,436 @@
+"""Phase 3 Python MCTS dual-utility and CGT mock-evaluator tests."""
+
+import contextlib
+from typing import Any
+
+import numpy as np
+import pytest
+
+import game
+import macros
+import mcts_player
+import nn_player
+
+
+def _remaining_coupon_stack_value(state: game.Game) -> float:
+    """Computes exact alternating-sum value of remaining stack (Black view)."""
+    top = state.top_coupon
+    step = state.coupon_step
+    sign = 1.0 if state.turn == macros.BLACK else -1.0
+    total = 0.0
+    for _ in range(state.remaining_coupons):
+        total += sign * top
+        top = max(0.0, top - step)
+        sign = -sign
+    return total
+
+
+def test_python_mcts_masks_coupon_on_empty_stack_and_explores_active() -> None:
+    def coupon_biased_eval(
+        unused_state: game.Game,
+    ) -> tuple[Any, float, float]:
+        del unused_state
+        priors = np.full(
+            (macros.NUM_ACTIONS,),
+            0.01 / macros.NUM_ACTIONS,
+            dtype=np.float32,
+        )
+        priors[macros.COUPON_ACTION_INDEX] = 0.99
+        return priors, 0.0, 0.0
+
+    empty_state = game.Game(
+        board_size=9, komi=0.0, gui=False, coupon_config=game.CouponConfig()
+    )
+    empty_player = mcts_player.MCTSPlayer(
+        9, macros.BLACK, coupon_biased_eval, playouts=30, eval_mode=True
+    )
+    empty_move = empty_player.get_move(empty_state)
+    assert empty_move.type != macros.COUPON
+    assert empty_player.last_root is not None
+    assert (
+        empty_player.last_root.child_number_visits[macros.COUPON_ACTION_INDEX]
+        == 0.0
+    )
+
+    active_state = game.Game(
+        board_size=9,
+        komi=0.0,
+        gui=False,
+        coupon_config=game.CouponConfig(8.0, 0.5, 4),
+    )
+    active_player = mcts_player.MCTSPlayer(
+        9, macros.BLACK, coupon_biased_eval, playouts=30, eval_mode=True
+    )
+    active_move = active_player.get_move(active_state)
+    assert active_move.type == macros.COUPON
+    assert active_player.last_root is not None
+    assert (
+        active_player.last_root.child_number_visits[macros.PASS_ACTION_INDEX]
+        == 0.0
+    )
+
+
+def _assign_neutral_board_policy(
+    state: game.Game, priors: Any, reserved_a: int, reserved_b: int
+) -> None:
+    """Assigns uniform prior over empty non-reserved board intersections."""
+    neutral = []
+    for idx in range(macros.NUM_BOARD_POINTS):
+        if idx in {reserved_a, reserved_b}:
+            continue
+        row, col = divmod(idx, macros.BOARD_SIZE)
+        if state.board[row][col] == macros.EMPTY:
+            neutral.append(idx)
+    if not neutral:
+        priors[macros.PASS_ACTION_INDEX] = 1.0
+        return
+    prob = 1.0 / float(len(neutral))
+    for idx in neutral:
+        priors[idx] = prob
+
+
+def test_python_mcts_c_score_tiebreak_pure_win_and_white_flip() -> None:
+    move_a = 1 * macros.BOARD_SIZE + 1
+    move_b = 7 * macros.BOARD_SIZE + 7
+
+    def make_eval(
+        root_color: int,
+        win_a: float,
+        score_a: float,
+        win_b: float,
+        score_b: float,
+    ) -> Any:
+        def _eval(state: game.Game) -> tuple[Any, float, float]:
+            priors = np.zeros((macros.NUM_ACTIONS,), dtype=np.float32)
+            if state.board[1][1] == root_color:
+                _assign_neutral_board_policy(state, priors, move_a, move_b)
+                return priors, win_a, score_a / macros.SCORE_SCALE
+            if state.board[7][7] == root_color:
+                _assign_neutral_board_policy(state, priors, move_a, move_b)
+                return priors, win_b, score_b / macros.SCORE_SCALE
+            priors[move_a] = 0.5
+            priors[move_b] = 0.5
+            return priors, 0.0, 0.0
+
+        return _eval
+
+    black_root = game.Game(board_size=9, komi=0.0, gui=False)
+    black_player = mcts_player.MCTSPlayer(
+        9,
+        macros.BLACK,
+        make_eval(macros.BLACK, 1.0, 2.0, 1.0, 12.0),
+        playouts=60,
+        c_score=0.25,
+        eval_mode=True,
+    )
+    assert black_player.get_move(black_root).to_index() == move_b
+    assert black_player.last_root is not None
+    assert black_player.last_root.mean_score() > 5.0
+
+    # White flips sign of both win and score utility.
+    white_root = game.Game(board_size=9, komi=0.0, gui=False)
+    white_root.move(game.Action(macros.BLACK, macros.PASS))
+    white_player = mcts_player.MCTSPlayer(
+        9,
+        macros.WHITE,
+        make_eval(macros.WHITE, -1.0, -2.0, -1.0, -12.0),
+        playouts=60,
+        c_score=0.25,
+        eval_mode=True,
+    )
+    assert white_player.get_move(white_root).to_index() == move_b
+    assert white_player.last_root is not None
+    assert white_player.last_root.mean_score() < -5.0
+
+    # c_score == 0.0 recovers pure win/loss AlphaZero backup.
+    pure_win_player = mcts_player.MCTSPlayer(
+        9,
+        macros.BLACK,
+        make_eval(macros.BLACK, 0.6, -15.0, 0.4, 15.0),
+        playouts=80,
+        c_score=0.0,
+        eval_mode=True,
+    )
+    assert pure_win_player.get_move(black_root).to_index() == move_a
+
+
+def _assign_settled_policy(
+    state: game.Game, priors: Any, reserved_a: int, reserved_b: int
+) -> None:
+    """Assigns COUPON if available, otherwise uniform neutral board policy."""
+    if state.remaining_coupons > 0:
+        priors[macros.COUPON_ACTION_INDEX] = 1.0
+    else:
+        _assign_neutral_board_policy(state, priors, reserved_a, reserved_b)
+
+
+def test_python_mcts_cgt_miai_gote_threshold() -> None:
+    miai_1 = 2 * macros.BOARD_SIZE + 2
+    miai_2 = 6 * macros.BOARD_SIZE + 6
+
+    def miai_eval(state: game.Game) -> tuple[Any, float, float]:
+        local_val = 0.0
+        settled = False
+        miai_stones = {state.board[2][2], state.board[6][6]}
+        if macros.BLACK in miai_stones:
+            local_val = 5.0
+            settled = True
+        elif macros.WHITE in miai_stones:
+            local_val = -5.0
+            settled = True
+        priors = np.zeros((macros.NUM_ACTIONS,), dtype=np.float32)
+        if not settled:
+            priors[miai_1] = 1.0 / 3.0
+            priors[miai_2] = 1.0 / 3.0
+            if state.remaining_coupons > 0:
+                priors[macros.COUPON_ACTION_INDEX] = 1.0 / 3.0
+        else:
+            _assign_settled_policy(state, priors, miai_1, miai_2)
+        rem_score = local_val + _remaining_coupon_stack_value(state)
+        return priors, 0.0, rem_score / macros.SCORE_SCALE
+
+    hot_state = game.Game(
+        board_size=9,
+        komi=0.0,
+        gui=False,
+        coupon_config=game.CouponConfig(6.0, 0.5, 12),
+    )
+    hot_player = mcts_player.MCTSPlayer(
+        9, macros.BLACK, miai_eval, playouts=250, c_score=1.0, eval_mode=True
+    )
+    assert hot_player.get_move(hot_state).type == macros.COUPON
+
+    cool_state = game.Game(
+        board_size=9,
+        komi=0.0,
+        gui=False,
+        coupon_config=game.CouponConfig(4.0, 0.5, 8),
+    )
+    cool_player = mcts_player.MCTSPlayer(
+        9, macros.BLACK, miai_eval, playouts=250, c_score=1.0, eval_mode=True
+    )
+    assert cool_player.get_move(cool_state).to_index() in {miai_1, miai_2}
+
+
+def test_python_mcts_cgt_black_sente_threshold() -> None:
+    sente_idx = 3 * macros.BOARD_SIZE + 3
+    reply_idx = 3 * macros.BOARD_SIZE + 4
+
+    def sente_eval(state: game.Game) -> tuple[Any, float, float]:
+        s_stone = state.board[3][3]
+        r_stone = state.board[3][4]
+        priors = np.zeros((macros.NUM_ACTIONS,), dtype=np.float32)
+        if s_stone == macros.EMPTY:
+            local_val = 3.0
+            priors[sente_idx] = 0.5
+            if state.remaining_coupons > 0:
+                priors[macros.COUPON_ACTION_INDEX] = 0.5
+        elif s_stone == macros.WHITE:
+            local_val = 0.0
+            _assign_settled_policy(state, priors, sente_idx, reply_idx)
+        elif r_stone != macros.EMPTY:
+            local_val = 6.0 if r_stone == macros.WHITE else 20.0
+            _assign_settled_policy(state, priors, sente_idx, reply_idx)
+        else:
+            local_val = 6.0
+            priors[reply_idx] = 0.5
+            if state.remaining_coupons > 0:
+                priors[macros.COUPON_ACTION_INDEX] = 0.5
+        rem_score = local_val + _remaining_coupon_stack_value(state)
+        return priors, 0.0, rem_score / macros.SCORE_SCALE
+
+    black_hot = game.Game(
+        board_size=9,
+        komi=0.0,
+        gui=False,
+        coupon_config=game.CouponConfig(8.0, 0.5, 16),
+    )
+    bh_player = mcts_player.MCTSPlayer(
+        9, macros.BLACK, sente_eval, playouts=350, c_score=1.0, eval_mode=True
+    )
+    assert bh_player.get_move(black_hot).type == macros.COUPON
+
+    black_cool = game.Game(
+        board_size=9,
+        komi=0.0,
+        gui=False,
+        coupon_config=game.CouponConfig(4.0, 0.5, 8),
+    )
+    bc_player = mcts_player.MCTSPlayer(
+        9, macros.BLACK, sente_eval, playouts=350, c_score=1.0, eval_mode=True
+    )
+    assert bc_player.get_move(black_cool).to_index() == sente_idx
+
+    white_hot = game.Game(
+        board_size=9,
+        komi=0.0,
+        gui=False,
+        coupon_config=game.CouponConfig(8.0, 0.5, 16),
+    )
+    white_hot.move(game.Action(macros.BLACK, macros.PLAY, 0, 0))
+    wh_player = mcts_player.MCTSPlayer(
+        9, macros.WHITE, sente_eval, playouts=350, c_score=1.0, eval_mode=True
+    )
+    assert wh_player.get_move(white_hot).type == macros.COUPON
+
+    white_cool = game.Game(
+        board_size=9,
+        komi=0.0,
+        gui=False,
+        coupon_config=game.CouponConfig(4.0, 0.5, 8),
+    )
+    white_cool.move(game.Action(macros.BLACK, macros.PLAY, 0, 0))
+    wc_player = mcts_player.MCTSPlayer(
+        9, macros.WHITE, sente_eval, playouts=350, c_score=1.0, eval_mode=True
+    )
+    assert wc_player.get_move(white_cool).to_index() == sente_idx
+
+
+def test_nn_player_evaluate_applies_softmax_to_logits(
+    monkeypatch: Any,
+) -> None:
+    """Verifies nn_player.evaluate applies softmax(dim=1) to raw logits."""
+
+    class _FakeTensor:
+        """Minimal tensor double supporting torch ops used by evaluate()."""
+
+        def __init__(self, arr: Any) -> None:
+            self._arr = np.asarray(arr, dtype=np.float32)
+
+        def unsqueeze(self, dim: int) -> "_FakeTensor":
+            return _FakeTensor(np.expand_dims(self._arr, axis=dim))
+
+        def detach(self) -> "_FakeTensor":
+            return self
+
+        def cpu(self) -> "_FakeTensor":
+            return self
+
+        def numpy(self) -> Any:
+            return self._arr
+
+        def item(self) -> float:
+            return float(self._arr.item())
+
+        def __getitem__(self, idx: Any) -> "_FakeTensor":
+            return _FakeTensor(self._arr[idx])
+
+    class _FakeTorch:
+        """Minimal torch namespace double for testing nn_player.evaluate."""
+
+        @staticmethod
+        def from_numpy(arr: Any) -> _FakeTensor:
+            return _FakeTensor(arr)
+
+        @staticmethod
+        def no_grad() -> Any:
+            return contextlib.nullcontext()
+
+        @staticmethod
+        def softmax(tensor: _FakeTensor, dim: int) -> _FakeTensor:
+            assert dim == 1
+            shifted = tensor.numpy() - np.max(
+                tensor.numpy(), axis=dim, keepdims=True
+            )
+            exps = np.exp(shifted)
+            return _FakeTensor(exps / np.sum(exps, axis=dim, keepdims=True))
+
+    # All logits negative (highest is index 12 at -1.0 vs others at -5.0).
+    raw_logits = np.full((1, macros.NUM_ACTIONS), -5.0, dtype=np.float32)
+    raw_logits[0, 12] = -1.0
+
+    def fake_model(
+        inp: _FakeTensor,
+    ) -> tuple[_FakeTensor, _FakeTensor, _FakeTensor]:
+        assert inp.numpy().shape == (1, macros.INPUT_CHANNELS, 9, 9)
+        return (
+            _FakeTensor(raw_logits),
+            _FakeTensor([[0.25]]),
+            _FakeTensor([[0.5]]),
+        )
+
+    monkeypatch.setattr(nn_player, "torch", _FakeTorch)
+    state = game.Game(board_size=9, komi=0.0, gui=False)
+    policy, win_val, score_mean = nn_player.evaluate(state, fake_model)
+
+    assert policy.shape == (macros.NUM_ACTIONS,)
+    assert np.all(policy > 0.0)
+    assert float(np.sum(policy)) == pytest.approx(1.0, abs=1e-5)
+    assert int(np.argmax(policy)) == 12
+    assert win_val == pytest.approx(0.25, abs=1e-6)
+    assert score_mean == pytest.approx(0.5, abs=1e-6)
+
+
+def test_python_mcts_non_finite_outputs_and_shape_validation() -> None:
+    """Verifies non-finite policy/value handling and policy shape checks."""
+    root = game.Game(board_size=9, komi=0.0, gui=False)
+
+    def make_const_eval(policy: Any, win_val: float, score_mean: float) -> Any:
+        def _eval(unused_state: game.Game) -> tuple[Any, float, float]:
+            del unused_state
+            return policy, win_val, score_mean
+
+        return _eval
+
+    # Mixed +Inf, NaN, and finite prior: finite prior (index 10) wins at
+    # playouts=1 via 0-visit prior tie-break (matching C++ MCTSPlayer).
+    mixed_policy = np.zeros((macros.NUM_ACTIONS,), dtype=np.float32)
+    mixed_policy[0] = np.float32(np.inf)
+    mixed_policy[1] = np.float32(np.nan)
+    mixed_policy[10] = np.float32(0.7)
+    mixed_player = mcts_player.MCTSPlayer(
+        9,
+        macros.BLACK,
+        make_const_eval(mixed_policy, 0.2, 0.1),
+        playouts=1,
+        eval_mode=True,
+    )
+    assert mixed_player.get_move(root).to_index() == 10
+
+    # All +Inf policy falls back cleanly to uniform over legal actions.
+    inf_policy = np.full((macros.NUM_ACTIONS,), np.inf, dtype=np.float32)
+    fallback_player = mcts_player.MCTSPlayer(
+        9,
+        macros.BLACK,
+        make_const_eval(inf_policy, 0.0, 0.0),
+        playouts=10,
+        eval_mode=True,
+    )
+    assert root.is_legal_action(fallback_player.get_move(root))
+
+    # Non-finite win_value or score_mean raises ValueError.
+    ok_policy = np.ones((macros.NUM_ACTIONS,), dtype=np.float32)
+    nan_win_player = mcts_player.MCTSPlayer(
+        9,
+        macros.BLACK,
+        make_const_eval(ok_policy, float("nan"), 0.0),
+        playouts=5,
+        eval_mode=True,
+    )
+    with pytest.raises(ValueError, match="non-finite"):
+        nan_win_player.get_move(root)
+
+    inf_score_player = mcts_player.MCTSPlayer(
+        9,
+        macros.BLACK,
+        make_const_eval(ok_policy, 0.0, float("inf")),
+        playouts=5,
+        eval_mode=True,
+    )
+    with pytest.raises(ValueError, match="non-finite"):
+        inf_score_player.get_move(root)
+
+    # Wrong rank shapes (0-D scalar and 2-D (83, 1)) raise ValueError.
+    for bad_shape in (
+        np.float32(1.0),
+        np.ones((macros.NUM_ACTIONS, 1), dtype=np.float32),
+    ):
+        bad_shape_player = mcts_player.MCTSPlayer(
+            9,
+            macros.BLACK,
+            make_const_eval(bad_shape, 0.0, 0.0),
+            playouts=2,
+            eval_mode=True,
+        )
+        with pytest.raises(ValueError, match="Expected policy of shape"):
+            bad_shape_player.get_move(root)

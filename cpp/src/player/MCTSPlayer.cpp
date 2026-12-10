@@ -69,7 +69,7 @@ game::Action MCTSPlayer::get_move(game::GameState state,
     *playout_log += "]\n";
   }
 
-  constexpr int kMaxPolicyIdx = game::kBoardSize * game::kBoardSize;
+  constexpr int kMaxPolicyIdx = game::kNumActions - 1;
   if ((!eval_mode_ || state.get_num_turns() < kTemp0MoveNumVal) &&
       state.get_num_turns() < kTemp0MoveNumTrain) {
     const int total_visits = std::accumulate(map_[state].visit_counts.begin(),
@@ -127,7 +127,8 @@ float MCTSPlayer::visit(const game::GameState& state) {
     }
     return 0.0f;
   }
-  constexpr std::size_t kPolicySize = game::kBoardSize * game::kBoardSize + 1;
+  constexpr std::size_t kPolicySize =
+      static_cast<std::size_t>(game::kNumActions);
   if (!map_.contains(state)) {
     map_[state].visit_counts.assign(kPolicySize, 0);
     map_[state].q_values.assign(kPolicySize, 0.0f);

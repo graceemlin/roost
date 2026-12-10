@@ -1,7 +1,10 @@
-"""Python reference Go game engine mirroring C++ GameState."""
+"""Python reference Environmental Go game engine mirroring C++ GameState."""
 
 import copy
+import dataclasses
+import math
 import random
+import struct
 import time
 
 import display
@@ -10,8 +13,32 @@ import macros
 _NEIGHBORS: tuple[tuple[int, int], ...] = ((-1, 0), (1, 0), (0, -1), (0, 1))
 
 
+def _to_f32(value: float) -> float:
+    """Rounds a Python float to IEEE-754 float32 for exact C++ parity."""
+    return float(struct.unpack("f", struct.pack("f", value))[0])
+
+
+_ZERO_SNAP_EPS: float = _to_f32(1e-4)
+_SCORE_WIN_EPS: float = _to_f32(1e-4)
+
+
+@dataclasses.dataclass(frozen=True)
+class CouponConfig:
+    """Parameterized arithmetic coupon stack configuration.
+
+    Attributes:
+        top_coupon: Face value of the top coupon (must be >= 0).
+        coupon_step: Decrement applied after each coupon is taken (>= 0).
+        num_coupons: Initial coupon count in ``[0, macros.MAX_COUPONS]``.
+    """
+
+    top_coupon: float = 0.0
+    coupon_step: float = 0.5
+    num_coupons: int = 0
+
+
 class Action:
-    """Represents a player action (play, pass, or resign)."""
+    """Represents a player action (play, pass, coupon, or resign)."""
 
     def __init__(
         self,
@@ -29,9 +56,72 @@ class Action:
         """Returns the action fields as a tuple."""
         return self.color, self.type, self.x, self.y
 
+    def to_index(self, board_size: int = macros.BOARD_SIZE) -> int:
+        """Converts this action into its canonical integer action index.
+
+        Args:
+            board_size: Side length of the square Go board.
+
+        Returns:
+            Action index (0..board_size^2-1 play, board_size^2 pass,
+            board_size^2+1 coupon, board_size^2+2 resign).
+
+        Raises:
+            ValueError: If action type is unknown or play coords are missing.
+        """
+        num_points = board_size * board_size
+        if self.type == macros.PASS:
+            return num_points
+        if self.type == macros.COUPON:
+            return num_points + 1
+        if self.type == macros.RESIGN:
+            return num_points + 2
+        if (
+            self.type == macros.PLAY
+            and self.x is not None
+            and self.y is not None
+        ):
+            return self.x * board_size + self.y
+        raise ValueError(f"Invalid action for indexing: {self}")
+
+    @classmethod
+    def from_index(
+        cls,
+        color: int,
+        index: int,
+        board_size: int = macros.BOARD_SIZE,
+    ) -> "Action":
+        """Constructs an Action from a canonical integer action index.
+
+        Args:
+            color: Player color (macros.BLACK or macros.WHITE).
+            index: Action index in ``[0, board_size^2 + 2]``.
+            board_size: Side length of the square Go board.
+
+        Returns:
+            Corresponding Action instance.
+
+        Raises:
+            ValueError: If ``index`` is out of bounds.
+        """
+        num_points = board_size * board_size
+        if 0 <= index < num_points:
+            return cls(
+                color, macros.PLAY, index // board_size, index % board_size
+            )
+        if index == num_points:
+            return cls(color, macros.PASS)
+        if index == num_points + 1:
+            return cls(color, macros.COUPON)
+        if index == num_points + 2:
+            return cls(color, macros.RESIGN)
+        raise ValueError(f"Action index out of range: {index}")
+
     def __str__(self) -> str:
         if self.type == macros.PASS:
             return "PASS"
+        if self.type == macros.COUPON:
+            return "COUPON"
         if self.type == macros.RESIGN:
             return "RESIGN"
         return f"PLAY ({self.x}, {self.y})"
@@ -62,7 +152,7 @@ class GameState:
 
 
 class Game:
-    """Mutable Go board state and rules engine."""
+    """Mutable Environmental Go board state and rules engine."""
 
     def __init__(
         self,
@@ -70,19 +160,52 @@ class Game:
         handi: int = 0,
         komi: float = 0.0,
         gui: bool = False,
+        coupon_config: CouponConfig | None = None,
     ) -> None:
+        config = CouponConfig() if coupon_config is None else coupon_config
+        if not (
+            math.isfinite(komi)
+            and math.isfinite(config.top_coupon)
+            and math.isfinite(config.coupon_step)
+        ):
+            raise ValueError("komi and coupon values must be finite.")
+        if not 0 <= config.num_coupons <= macros.MAX_COUPONS:
+            raise ValueError(
+                f"num_coupons out of range [0, {macros.MAX_COUPONS}]: "
+                f"{config.num_coupons}"
+            )
+        if config.top_coupon < 0.0 or config.coupon_step < 0.0:
+            raise ValueError("coupon values must be non-negative.")
+
         self.board_size = board_size
-        self.komi = komi
+        self.komi = _to_f32(komi)
         self.handi = handi
+        self.top_coupon = 0.0
+        self.coupon_step = 0.0
+        self.remaining_coupons = 0
+        self.coupon_score_diff = 0.0
+        if config.num_coupons > 0:
+            top_f32 = _to_f32(config.top_coupon)
+            self.top_coupon = 0.0 if top_f32 < _ZERO_SNAP_EPS else top_f32
+            self.coupon_step = _to_f32(config.coupon_step)
+            self.remaining_coupons = config.num_coupons
+
         self.board: list[list[int]] = [
+            [macros.EMPTY for _ in range(board_size)] for _ in range(board_size)
+        ]
+        self.prev_board: list[list[int]] = [
             [macros.EMPTY for _ in range(board_size)] for _ in range(board_size)
         ]
         self.done = False
         self.winner = macros.EMPTY
         self.turn = macros.BLACK
         self.turns = 0
+        self.passes = 0
+        self.ko_point: tuple[int, int] = (-1, -1)
         self.most_recent_action: Action | None = None
-        self.prev_game_state = self.get_game_state()
+        self.prev_game_state = GameState(
+            copy.deepcopy(self.prev_board), self.turn, None
+        )
         self.gui = gui
         self.viewer: display.GameViewer | None = None
         if self.gui:
@@ -167,8 +290,13 @@ class Game:
         self._chain = set()
         self._dfs(x1, y1, color)
 
-    def _remove_neighbor_dead(self, x1: int, y1: int, color: int) -> None:
-        """Removes captured opposing chains adjacent to (x1, y1)."""
+    def _remove_neighbor_dead(self, x1: int, y1: int, color: int) -> bool:
+        """Removes captured opposing chains adjacent to (x1, y1).
+
+        Returns:
+            True if at least one opposing stone was captured.
+        """
+        captured = False
         for dx, dy in _NEIGHBORS:
             nx, ny = x1 + dx, y1 + dy
             if (
@@ -178,8 +306,10 @@ class Game:
             ):
                 self._start_dfs(nx, ny, -color)
                 if self._liberties == 0:
+                    captured = True
                     for stone_x, stone_y in self._chain:
                         self.board[stone_x][stone_y] = macros.EMPTY
+        return captured
 
     def _is_legal_move(
         self,
@@ -190,27 +320,59 @@ class Game:
         """Checks whether playing a stone at (x1, y1) is legal."""
         if color is None:
             color = self.turn
+        if not (0 <= x1 < self.board_size and 0 <= y1 < self.board_size):
+            return False
         if self.board[x1][y1] != macros.EMPTY:
             return False
-        original_board = copy.deepcopy(self.board)
+        original_board = [row[:] for row in self.board]
         self.board[x1][y1] = color
-        self._remove_neighbor_dead(x1, y1, color)
+        captured = self._remove_neighbor_dead(x1, y1, color)
         self._start_dfs(x1, y1, color)
-        # Upstream Tetris Go rule (removed in Phase 1).
-        if self._liberties == 0 or len(self._chain) == 4:
+        if self._liberties == 0:
             self.board = original_board
             return False
-        self.turn = -self.turn
-        repeats_prev = self.get_game_state() == self.prev_game_state
-        self.turn = -self.turn
+        repeats_prev = captured and self.board == self.prev_board
         self.board = original_board
         return not repeats_prev
 
+    def _update_ko_point(self) -> None:
+        """Recomputes the simple-ko forbidden point for the current player."""
+        self.ko_point = (-1, -1)
+        if self.done:
+            return
+        original_board = [row[:] for row in self.board]
+        for x in range(self.board_size):
+            for y in range(self.board_size):
+                if self.board[x][y] != macros.EMPTY:
+                    continue
+                self.board[x][y] = self.turn
+                captured = self._remove_neighbor_dead(x, y, self.turn)
+                is_ko = captured and self.board == self.prev_board
+                self.board = [row[:] for row in original_board]
+                if is_ko:
+                    self.ko_point = (x, y)
+                    return
+
+    def _set_winner_from_score(self) -> None:
+        """Sets ``self.winner`` from the current exact score."""
+        final_score = self.score()
+        if final_score > _SCORE_WIN_EPS:
+            self.winner = macros.BLACK
+        elif final_score < -_SCORE_WIN_EPS:
+            self.winner = macros.WHITE
+        else:
+            self.winner = macros.EMPTY
+
+    def _pass_is_legal(self) -> bool:
+        """Returns True iff PASS is legal under Environmental Go rules."""
+        return not (self.remaining_coupons > 0 and self.top_coupon > 0.0)
+
     def score(self) -> float:
-        """Scores the board using Tromp-Taylor area scoring.
+        """Scores the position using Tromp-Taylor area plus coupon points.
 
         Returns:
-            Signed score from Black's perspective (``black - white - komi``).
+            Signed score from Black's perspective:
+            ``area_diff + coupon_score_diff - komi``.
         """
         self._white_reachable = [
             [False for _ in range(self.board_size)]
@@ -226,35 +388,40 @@ class Game:
                     self._dfs_score(x, y, macros.WHITE)
                 elif self.board[x][y] == macros.BLACK:
                     self._dfs_score(x, y, macros.BLACK)
-        white_score = 0
-        black_score = 0
+        area_diff = 0
         for x in range(self.board_size):
             for y in range(self.board_size):
-                if self._white_reachable[x][y]:
-                    if not self._black_reachable[x][y]:
-                        white_score += 1
-                elif self._black_reachable[x][y]:
-                    black_score += 1
-        if white_score + self.komi > black_score:
-            self.winner = macros.WHITE
-        elif white_score + self.komi < black_score:
-            self.winner = macros.BLACK
-        else:
-            self.winner = macros.EMPTY
-        return float(black_score - white_score) - self.komi
+                if (
+                    self._white_reachable[x][y]
+                    and not self._black_reachable[x][y]
+                ):
+                    area_diff -= 1
+                elif (
+                    self._black_reachable[x][y]
+                    and not self._white_reachable[x][y]
+                ):
+                    area_diff += 1
+        return _to_f32(
+            _to_f32(float(area_diff) + self.coupon_score_diff) - self.komi
+        )
 
     def is_legal_action(self, action: Action) -> bool:
         """Returns True if ``action`` is legal in the current state."""
-        if self.done:
-            return False
         color, action_type, x, y = action.get_info()
-        if color != self.turn:
+        if self.done or color != self.turn:
             return False
-        if action_type in (macros.PASS, macros.RESIGN):
+        if action_type == macros.RESIGN:
             return True
-        if action_type != macros.PLAY or x is None or y is None:
-            return False
-        return self._is_legal_move(x, y, color)
+        if action_type == macros.PASS:
+            return self._pass_is_legal()
+        if action_type == macros.COUPON:
+            return self.remaining_coupons > 0
+        return (
+            action_type == macros.PLAY
+            and x is not None
+            and y is not None
+            and self._is_legal_move(x, y, color)
+        )
 
     def action_idxs(self) -> list[int]:
         """Returns sorted legal policy indices (excluding RESIGN)."""
@@ -263,9 +430,13 @@ class Game:
         ret: list[int] = []
         for x in range(self.board_size):
             for y in range(self.board_size):
-                if self.is_legal_action(Action(self.turn, macros.PLAY, x, y)):
+                if self._is_legal_move(x, y, self.turn):
                     ret.append(x * self.board_size + y)
-        ret.append(self.board_size * self.board_size)
+        num_points = self.board_size * self.board_size
+        if self._pass_is_legal():
+            ret.append(num_points)
+        if self.remaining_coupons > 0:
+            ret.append(num_points + 1)
         return ret
 
     def get_game_state(self) -> GameState:
@@ -273,13 +444,15 @@ class Game:
         return GameState(self.board, self.turn, self.most_recent_action)
 
     def get_legal_moves(self) -> list[Action]:
-        """Returns all legal Action objects including PASS and RESIGN."""
+        """Returns all legal Action objects including PASS/COUPON/RESIGN."""
         if self.done:
             return []
-        legals = [
-            Action(self.turn, macros.PASS),
-            Action(self.turn, macros.RESIGN),
-        ]
+        legals: list[Action] = []
+        if self._pass_is_legal():
+            legals.append(Action(self.turn, macros.PASS))
+        if self.remaining_coupons > 0:
+            legals.append(Action(self.turn, macros.COUPON))
+        legals.append(Action(self.turn, macros.RESIGN))
         for x in range(self.board_size):
             for y in range(self.board_size):
                 if self._is_legal_move(x, y):
@@ -297,34 +470,58 @@ class Game:
         """
         if not self.is_legal_action(action):
             raise ValueError(f"Illegal action played: {action}")
-        self.prev_game_state = copy.deepcopy(self.get_game_state())
         color, action_type, x1, y1 = action.get_info()
+        self.turns += 1
+        self.turn = -self.turn
         if action_type == macros.RESIGN:
             self.done = True
-            self.winner = -color
-            return
-        if action_type == macros.PASS:
-            self.turn = -self.turn
-            if (
-                self.most_recent_action is not None
-                and self.most_recent_action.type == macros.PASS
-            ):
-                self.done = True
-                self.score()
+            self.winner = self.turn
+            self.ko_point = (-1, -1)
             self.most_recent_action = action
             return
-        if x1 is None or y1 is None:
-            raise ValueError("PLAY action requires non-None coordinates.")
+
+        self.prev_board = [row[:] for row in self.board]
+        self.prev_game_state = GameState(
+            [row[:] for row in self.prev_board], color, self.most_recent_action
+        )
         self.most_recent_action = action
-        self.board[x1][y1] = color
-        self.turn = -self.turn
-        self._remove_neighbor_dead(x1, y1, color)
+
+        if action_type == macros.PASS:
+            self.passes += 1
+            if self.passes >= 2:
+                self.done = True
+                self._set_winner_from_score()
+                self.ko_point = (-1, -1)
+                return
+            self.ko_point = (-1, -1)
+        elif action_type == macros.COUPON:
+            delta = (
+                self.top_coupon if color == macros.BLACK else -self.top_coupon
+            )
+            self.coupon_score_diff = _to_f32(self.coupon_score_diff + delta)
+            self.remaining_coupons -= 1
+            if self.remaining_coupons > 0:
+                next_top = _to_f32(self.top_coupon - self.coupon_step)
+                self.top_coupon = 0.0 if next_top < _ZERO_SNAP_EPS else next_top
+            else:
+                self.top_coupon = 0.0
+                self.coupon_step = 0.0
+            self.passes = 0
+            self.ko_point = (-1, -1)
+        else:
+            if x1 is None or y1 is None:
+                raise ValueError("PLAY action requires non-None coordinates.")
+            self.passes = 0
+            self.board[x1][y1] = color
+            self._remove_neighbor_dead(x1, y1, color)
+            self._update_ko_point()
+
         if self.gui and self.viewer is not None:
             self.viewer.update_from_state(self.get_game_state())
-        self.turns += 1
         if self.turns >= macros.MAX_GAME_LENGTH:
             self.done = True
-            self.score()
+            self._set_winner_from_score()
+            self.ko_point = (-1, -1)
 
 
 def main() -> None:

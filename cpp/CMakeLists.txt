@@ -78,6 +78,10 @@ add_executable(core_unit_tests test/game_test.cpp)
 target_link_libraries(core_unit_tests PRIVATE roost_core GTest::gtest_main)
 add_test(NAME core_unit_tests COMMAND core_unit_tests)
 
+add_executable(roost_oracle test/envgo_oracle.cpp)
+target_link_libraries(roost_oracle PRIVATE roost_core)
+add_dependencies(core_unit_tests roost_oracle)
+
 if(Torch_FOUND)
   add_executable(nn_unit_tests test/player_test.cpp)
   target_link_libraries(nn_unit_tests PRIVATE roost_core GTest::gtest_main "${TORCH_LIBRARIES}")

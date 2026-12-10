@@ -1,19 +1,38 @@
 #ifndef ROOST_GAME_GAME_DEFS_H_
 #define ROOST_GAME_GAME_DEFS_H_
 
+#include <cstdint>
 #include <stdexcept>
 
 namespace game {
 
 inline constexpr int kBoardSize = 9;
+inline constexpr int kNumBoardPoints = kBoardSize * kBoardSize;
+inline constexpr int kPassActionIndex = kNumBoardPoints;
+inline constexpr int kCouponActionIndex = kNumBoardPoints + 1;
+inline constexpr int kNumActions = kNumBoardPoints + 2;
+inline constexpr int kResignActionIndex = kNumBoardPoints + 2;
+
 inline constexpr int kGameHistoryLen = 8;
-inline constexpr int kMaxGameLength = 2 * kBoardSize * kBoardSize + 1;
+inline constexpr int kMaxCoupons = 64;
+inline constexpr int kMaxGameLength = 2 * kNumBoardPoints + kMaxCoupons + 1;
+
+inline constexpr int kInputChannels = 9;
+inline constexpr float kCouponScale = 15.0f;
+inline constexpr float kScoreScale = 20.0f;
 
 // Cardinal neighbor offsets for grid traversal.
 inline constexpr int kNeighbors[4][2] = {{-1, 0}, {1, 0}, {0, 1}, {0, -1}};
 
 // Values allow quick zero-initialization of empty boards via memset/fill.
-enum class Color { kEmpty = 0, kBlack = 1, kWhite = -1 };
+enum class Color : std::int8_t { kEmpty = 0, kBlack = 1, kWhite = -1 };
+
+// Parameterized arithmetic coupon stack for Environmental Go.
+struct CouponConfig {
+  float top_coupon = 0.0f;   // Face value of top coupon (>= 0).
+  float coupon_step = 0.5f;  // Decrement per taken coupon (>= 0).
+  int num_coupons = 0;       // Initial count in [0, kMaxCoupons].
+};
 
 inline Color opposite(Color c) {
   if (c == Color::kBlack) {

@@ -16,14 +16,16 @@ def to_action(move: int, turn: int) -> game.Action:
     """Converts a policy index into a Game Action.
 
     Args:
-        move: Policy index in ``[0, BOARD_SIZE^2]``.
+        move: Policy index in ``[0, macros.NUM_ACTIONS - 1]``.
         turn: Color of the player making the move.
 
     Returns:
         Corresponding Action object.
     """
-    if move == macros.BOARD_SIZE * macros.BOARD_SIZE:
+    if move == macros.PASS_ACTION_INDEX:
         return game.Action(turn, macros.PASS)
+    if move == macros.COUPON_ACTION_INDEX:
+        return game.Action(turn, macros.COUPON)
     return game.Action(
         turn,
         macros.PLAY,
@@ -36,16 +38,18 @@ def from_action(action: game.Action) -> int:
     """Converts a non-resign Action into its integer policy index.
 
     Args:
-        action: PLAY or PASS Action.
+        action: PLAY, PASS, or COUPON Action.
 
     Returns:
         Integer policy index.
 
     Raises:
-        ValueError: If ``action`` is not a PLAY or PASS action.
+        ValueError: If ``action`` is not a PLAY, PASS, or COUPON action.
     """
     if action.type == macros.PASS:
-        return macros.BOARD_SIZE * macros.BOARD_SIZE
+        return macros.PASS_ACTION_INDEX
+    if action.type == macros.COUPON:
+        return macros.COUPON_ACTION_INDEX
     if action.type != macros.PLAY or action.x is None or action.y is None:
         raise ValueError(f"Unsupported action for policy index: {action}")
     return action.x * macros.BOARD_SIZE + action.y

@@ -1,24 +1,22 @@
-//
-// Created by Jeremy on 12/24/2021.
-//
+#ifndef ROOST_UTILS_ZOBRIST_H_
+#define ROOST_UTILS_ZOBRIST_H_
 
-#ifndef ROOST_ZOBRIST_H
-#define ROOST_ZOBRIST_H
+#include <cstddef>
 #include <vector>
 
-/* Zobrist for GameState uses BOARD_SIZE * BOARD_SIZE * 2 + 1 features. These
- * correspond to black stones on the current board, white stones, and whether
- * black is to move */
-
+// Zobrist for GameState uses kBoardSize * kBoardSize * 2 + 1 features. These
+// correspond to black stones on the current board, white stones, and whether
+// black is to move.
 class Zobrist {
-public:
+ public:
   explicit Zobrist(int features);
-  size_t size() const;
-  size_t get_value(size_t index) const;
-  [[nodiscard]] std::vector<size_t> get_values() const;
 
-private:
-  std::vector<size_t> values_;
+  [[nodiscard]] std::size_t size() const;
+  [[nodiscard]] std::size_t get_value(std::size_t index) const;
+  [[nodiscard]] std::vector<std::size_t> get_values() const;
+
+ private:
+  std::vector<std::size_t> values_;
 };
 
-#endif // ROOST_ZOBRIST_H
+#endif  // ROOST_UTILS_ZOBRIST_H_

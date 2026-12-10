@@ -1,155 +1,231 @@
-from display import GameViewer
-from macros import *
-from random import choice
-from copy import deepcopy
+"""Python reference Go game engine mirroring C++ GameState."""
+
+import copy
+import random
 import time
+
+import display
+import macros
+
+_NEIGHBORS: tuple[tuple[int, int], ...] = ((-1, 0), (1, 0), (0, -1), (0, 1))
 
 
 class Action:
-    def __init__(self, color, type, x=None, y=None):
+    """Represents a player action (play, pass, or resign)."""
+
+    def __init__(
+        self,
+        color: int,
+        action_type: int,
+        x: int | None = None,
+        y: int | None = None,
+    ) -> None:
         self.color = color
-        self.type = type
+        self.type = action_type
         self.x = x
         self.y = y
 
-    def get_info(self):
+    def get_info(self) -> tuple[int, int, int | None, int | None]:
+        """Returns the action fields as a tuple."""
         return self.color, self.type, self.x, self.y
 
-    def __str__(self):
-        if self.type == PASS:
+    def __str__(self) -> str:
+        if self.type == macros.PASS:
             return "PASS"
-        elif self.type == RESIGN:
+        if self.type == macros.RESIGN:
             return "RESIGN"
-        return "PLAY ({}, {})".format(self.x, self.y)
+        return f"PLAY ({self.x}, {self.y})"
 
 
 class GameState:
-    def __init__(self, board, turn, most_recent_action):
+    """Immutable-style snapshot of board, turn, and most recent action."""
+
+    def __init__(
+        self,
+        board: list[list[int]],
+        turn: int,
+        most_recent_action: Action | None,
+    ) -> None:
         self.board = board
         self.turn = turn
         self.most_recent_action = most_recent_action
 
-    def __str__(self):
-        return str(self.board) + str(self.turn)
+    def __str__(self) -> str:
+        return f"{self.board}{self.turn}"
 
-    def __eq__(self, other):
-        return str(self) == str(other)
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, GameState):
+            return NotImplemented
+        return self.board == other.board and self.turn == other.turn
+
+    __hash__ = None  # type: ignore[assignment]
 
 
 class Game:
-    # TODO: implement handicap
-    def __init__(self, board_size=BOARD_SIZE, handi=0, komi=0, gui=False):
+    """Mutable Go board state and rules engine."""
+
+    def __init__(
+        self,
+        board_size: int = macros.BOARD_SIZE,
+        handi: int = 0,
+        komi: float = 0.0,
+        gui: bool = False,
+    ) -> None:
         self.board_size = board_size
         self.komi = komi
         self.handi = handi
-        self.board = [[EMPTY for _ in range(board_size)] for _ in range(board_size)]
+        self.board: list[list[int]] = [
+            [macros.EMPTY for _ in range(board_size)] for _ in range(board_size)
+        ]
         self.done = False
-        self.winner = EMPTY
-        self.turn = BLACK
+        self.winner = macros.EMPTY
+        self.turn = macros.BLACK
         self.turns = 0
-        self.most_recent_action = None
-        # TODO: fix the edge case where black and white both pass first -- this should be legal but isn't here
+        self.most_recent_action: Action | None = None
         self.prev_game_state = self.get_game_state()
         self.gui = gui
+        self.viewer: display.GameViewer | None = None
         if self.gui:
-            self.viewer = GameViewer(self.board_size)
+            self.viewer = display.GameViewer(self.board_size)
             self.viewer.start()
-        # internal variables for dfs
         self._liberties = 0
-        self._chain = set()
-        self._visited = set()
-        self._white_reachable = [[False for _ in range(board_size)] for _ in range(board_size)]
-        self._black_reachable = [[False for _ in range(board_size)] for _ in range(board_size)]
+        self._chain: set[tuple[int, int]] = set()
+        self._visited: set[tuple[int, int]] = set()
+        self._white_reachable: list[list[bool]] = [
+            [False for _ in range(board_size)] for _ in range(board_size)
+        ]
+        self._black_reachable: list[list[bool]] = [
+            [False for _ in range(board_size)] for _ in range(board_size)
+        ]
 
-    # TODO: make a nicer version of copying
     @classmethod
-    def from_other(cls, other):
-        return_copy = Game(other.board_size, other.handi, other.komi, False)
-        for (k, v) in other.__dict__.items():
-            if k not in ["gui", "viewer"]:
-                setattr(return_copy, k, deepcopy(v))
+    def from_other(cls, other: "Game") -> "Game":
+        """Creates a headless deep copy of another Game instance.
+
+        Args:
+            other: Source game to clone.
+
+        Returns:
+            Independent copy of ``other`` with GUI disabled.
+        """
+        return_copy = cls(other.board_size, other.handi, other.komi, gui=False)
+        for key, value in other.__dict__.items():
+            if key not in {"gui", "viewer"}:
+                setattr(return_copy, key, copy.deepcopy(value))
         return return_copy
 
-    # only called on reachable states
-    def _dfs_score(self, x1, y1, color):
-        if color == WHITE:
+    def _dfs_score(self, x1: int, y1: int, color: int) -> None:
+        """Flood-fills points reachable by ``color`` for Tromp-Taylor score."""
+        if color == macros.WHITE:
             if self._white_reachable[x1][y1]:
                 return
             self._white_reachable[x1][y1] = True
-            for (i, j) in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
-                if 0 <= x1 + i < self.board_size and 0 <= y1 + j < self.board_size and self.board[x1 + i][y1 + j] != BLACK:
-                    self._dfs_score(x1 + i, y1 + j, WHITE)
+            for dx, dy in _NEIGHBORS:
+                nx, ny = x1 + dx, y1 + dy
+                if (
+                    0 <= nx < self.board_size
+                    and 0 <= ny < self.board_size
+                    and self.board[nx][ny] != macros.BLACK
+                ):
+                    self._dfs_score(nx, ny, macros.WHITE)
             return
-        assert(color == BLACK)
+
+        if color != macros.BLACK:
+            raise ValueError(f"Expected BLACK or WHITE color, got {color}")
         if self._black_reachable[x1][y1]:
             return
         self._black_reachable[x1][y1] = True
-        for (i, j) in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
-            if 0 <= x1 + i < self.board_size and 0 <= y1 + j < self.board_size and self.board[x1 + i][y1 + j] != WHITE:
-                self._dfs_score(x1 + i, y1 + j, BLACK)
+        for dx, dy in _NEIGHBORS:
+            nx, ny = x1 + dx, y1 + dy
+            if (
+                0 <= nx < self.board_size
+                and 0 <= ny < self.board_size
+                and self.board[nx][ny] != macros.WHITE
+            ):
+                self._dfs_score(nx, ny, macros.BLACK)
 
-    def _dfs(self, x1, y1, color):
+    def _dfs(self, x1: int, y1: int, color: int) -> None:
+        """Collects connected stones and counts unique liberties."""
         if (x1, y1) in self._visited:
             return
         self._visited.add((x1, y1))
-        if self.board[x1][y1] == EMPTY:
+        if self.board[x1][y1] == macros.EMPTY:
             self._liberties += 1
             return
-        elif self.board[x1][y1] != color:
+        if self.board[x1][y1] != color:
             return
         self._chain.add((x1, y1))
-        for (i, j) in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
-            if 0 <= x1 + i < self.board_size and 0 <= y1 + j < self.board_size:
-                self._dfs(x1 + i, y1 + j, color)
-        return
+        for dx, dy in _NEIGHBORS:
+            nx, ny = x1 + dx, y1 + dy
+            if 0 <= nx < self.board_size and 0 <= ny < self.board_size:
+                self._dfs(nx, ny, color)
 
-    def _start_dfs(self, x1, y1, color):
+    def _start_dfs(self, x1: int, y1: int, color: int) -> None:
+        """Resets DFS scratch fields and traverses from (x1, y1)."""
         self._liberties = 0
         self._visited = set()
         self._chain = set()
         self._dfs(x1, y1, color)
 
-    def _remove_neighbor_dead(self, x1, y1, color):
-        for (i, j) in [(-1, 0), (1, 0), (0, -1), (0, 1)]:
-            if 0 <= x1 + i < self.board_size and 0 <= y1 + j < self.board_size and self.board[x1 + i][y1 + j] == -color:
-                self._start_dfs(x1 + i, y1 + j, -color)
+    def _remove_neighbor_dead(self, x1: int, y1: int, color: int) -> None:
+        """Removes captured opposing chains adjacent to (x1, y1)."""
+        for dx, dy in _NEIGHBORS:
+            nx, ny = x1 + dx, y1 + dy
+            if (
+                0 <= nx < self.board_size
+                and 0 <= ny < self.board_size
+                and self.board[nx][ny] == -color
+            ):
+                self._start_dfs(nx, ny, -color)
                 if self._liberties == 0:
-                    for (x_loc, y_loc) in self._chain:
-                        self.board[x_loc][y_loc] = EMPTY
+                    for stone_x, stone_y in self._chain:
+                        self.board[stone_x][stone_y] = macros.EMPTY
 
-    def _is_legal_move(self, x1, y1, color=None):
-        # empty at square
+    def _is_legal_move(
+        self,
+        x1: int,
+        y1: int,
+        color: int | None = None,
+    ) -> bool:
+        """Checks whether playing a stone at (x1, y1) is legal."""
         if color is None:
             color = self.turn
-        if self.board[x1][y1] != EMPTY:
+        if self.board[x1][y1] != macros.EMPTY:
             return False
-        # TODO: optimize ko detection so that we don't need to make deep copies of game state
-        # TODO: add superko detection
-        original_board = deepcopy(self.board)
+        original_board = copy.deepcopy(self.board)
         self.board[x1][y1] = color
         self._remove_neighbor_dead(x1, y1, color)
         self._start_dfs(x1, y1, color)
+        # Upstream Tetris Go rule (removed in Phase 1).
         if self._liberties == 0 or len(self._chain) == 4:
             self.board = original_board
             return False
         self.turn = -self.turn
-        if self.get_game_state() == self.prev_game_state:
-            self.board = original_board
-            self.turn = -self.turn
-
-            return False
+        repeats_prev = self.get_game_state() == self.prev_game_state
         self.turn = -self.turn
         self.board = original_board
-        return True
+        return not repeats_prev
 
-    # scores the board according to TT rules.
-    def score(self):
+    def score(self) -> float:
+        """Scores the board using Tromp-Taylor area scoring.
+
+        Returns:
+            Signed score from Black's perspective (``black - white - komi``).
+        """
+        self._white_reachable = [
+            [False for _ in range(self.board_size)]
+            for _ in range(self.board_size)
+        ]
+        self._black_reachable = [
+            [False for _ in range(self.board_size)]
+            for _ in range(self.board_size)
+        ]
         for x in range(self.board_size):
             for y in range(self.board_size):
-                if self.board[x][y] == WHITE:
-                    self._dfs_score(x, y, WHITE)
-                if self.board[x][y] == BLACK:
-                    self._dfs_score(x, y, BLACK)
+                if self.board[x][y] == macros.WHITE:
+                    self._dfs_score(x, y, macros.WHITE)
+                elif self.board[x][y] == macros.BLACK:
+                    self._dfs_score(x, y, macros.BLACK)
         white_score = 0
         black_score = 0
         for x in range(self.board_size):
@@ -160,77 +236,105 @@ class Game:
                 elif self._black_reachable[x][y]:
                     black_score += 1
         if white_score + self.komi > black_score:
-            self.winner = WHITE
+            self.winner = macros.WHITE
         elif white_score + self.komi < black_score:
-            self.winner = BLACK
-        return black_score - white_score - self.komi
+            self.winner = macros.BLACK
+        else:
+            self.winner = macros.EMPTY
+        return float(black_score - white_score) - self.komi
 
-    def is_legal_action(self, action):
-        # no more legal actions
+    def is_legal_action(self, action: Action) -> bool:
+        """Returns True if ``action`` is legal in the current state."""
         if self.done:
             return False
-        color, type, x, y = action.get_info()
-        if type in [PASS, RESIGN]:
+        color, action_type, x, y = action.get_info()
+        if color != self.turn:
+            return False
+        if action_type in (macros.PASS, macros.RESIGN):
             return True
-        assert(type == PLAY)
+        if action_type != macros.PLAY or x is None or y is None:
+            return False
         return self._is_legal_move(x, y, color)
 
-    def action_idxs(self):
-        # returns a list of length (board_size * board_size + 1) of 0's and 1's corresponding to whether action is legal
-        # last action corresponds to pass; we don't feed resign as an option
-        # ret = [0] * (self.board_size * self.board_size)
-        ret = []
+    def action_idxs(self) -> list[int]:
+        """Returns sorted legal policy indices (excluding RESIGN)."""
+        if self.done:
+            return []
+        ret: list[int] = []
         for x in range(self.board_size):
             for y in range(self.board_size):
-                if self.is_legal_action(Action(self.turn, PLAY, x, y)):
-                    # ret[x * self.board_size + y] = 1
+                if self.is_legal_action(Action(self.turn, macros.PLAY, x, y)):
                     ret.append(x * self.board_size + y)
         ret.append(self.board_size * self.board_size)
         return ret
 
-    def get_game_state(self):
+    def get_game_state(self) -> GameState:
+        """Returns a GameState view of the current position."""
         return GameState(self.board, self.turn, self.most_recent_action)
 
-    def get_legal_moves(self):
-        legals = [Action(self.turn, PASS), Action(self.turn, RESIGN)]
+    def get_legal_moves(self) -> list[Action]:
+        """Returns all legal Action objects including PASS and RESIGN."""
+        if self.done:
+            return []
+        legals = [
+            Action(self.turn, macros.PASS),
+            Action(self.turn, macros.RESIGN),
+        ]
         for x in range(self.board_size):
             for y in range(self.board_size):
                 if self._is_legal_move(x, y):
-                    legals.append(Action(self.turn, PLAY, x, y))
+                    legals.append(Action(self.turn, macros.PLAY, x, y))
         return legals
 
-    def move(self, action):
-        assert(self.is_legal_action(action))
-        self.prev_game_state = deepcopy(self.get_game_state())
-        color, type, x1, y1 = action.get_info()
-        if type == RESIGN:
+    def move(self, action: Action) -> None:
+        """Applies a legal action to the game state.
+
+        Args:
+            action: Legal action for the current player.
+
+        Raises:
+            ValueError: If ``action`` is illegal.
+        """
+        if not self.is_legal_action(action):
+            raise ValueError(f"Illegal action played: {action}")
+        self.prev_game_state = copy.deepcopy(self.get_game_state())
+        color, action_type, x1, y1 = action.get_info()
+        if action_type == macros.RESIGN:
             self.done = True
             self.winner = -color
             return
-        if type == PASS:
+        if action_type == macros.PASS:
             self.turn = -self.turn
-            if self.most_recent_action is not None and self.most_recent_action.type == PASS:
+            if (
+                self.most_recent_action is not None
+                and self.most_recent_action.type == macros.PASS
+            ):
                 self.done = True
                 self.score()
             self.most_recent_action = action
             return
+        if x1 is None or y1 is None:
+            raise ValueError("PLAY action requires non-None coordinates.")
         self.most_recent_action = action
         self.board[x1][y1] = color
         self.turn = -self.turn
-        # remove dead stones
         self._remove_neighbor_dead(x1, y1, color)
-        if self.gui:
+        if self.gui and self.viewer is not None:
             self.viewer.update_from_state(self.get_game_state())
         self.turns += 1
-        if self.turns >= MAX_GAME_LENGTH:
+        if self.turns >= macros.MAX_GAME_LENGTH:
             self.done = True
             self.score()
 
 
-if __name__ == "__main__":
-    game = Game(7, gui=True)
-    while not game.done:
-        d = game.get_legal_moves()
-        random_move = choice(d)
-        game.move(random_move)
+def main() -> None:
+    """Plays a random visual game on a 7x7 board."""
+    demo_game = Game(board_size=7, gui=True)
+    while not demo_game.done:
+        legal_moves = demo_game.get_legal_moves()
+        demo_game.move(random.choice(legal_moves))
         time.sleep(0.25)
+
+
+if __name__ == "__main__":
+    main()

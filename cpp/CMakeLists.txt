@@ -1,78 +1,86 @@
 cmake_minimum_required(VERSION 3.16)
-project(roost)
+project(roost LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON) # Require C++20
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
 
-find_package(PythonInterp) # suppresses some warning while building; not required though
-find_package(Torch REQUIRED)
+# Torch is optional so pure C++ core + MCTS unit tests can build and run in
+# CPU-only or CI environments without LibTorch installed.
+find_package(Torch QUIET)
 
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${TORCH_CXX_FLAGS}")
-set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fPIC -Wall -Wextra")
-set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3 -march=native -mtune=native")
-set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -O0 -ggdb -fsanitize=address -fno-omit-frame-pointer -fno-optimize-sibling-calls")
-include_directories(src/include)
+set(ROOST_WARNING_FLAGS -fPIC -Wall -Wextra -Werror)
+set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3")
+set(
+  CMAKE_CXX_FLAGS_DEBUG
+  "${CMAKE_CXX_FLAGS_DEBUG} -O0 -ggdb -fsanitize=address,undefined -fno-omit-frame-pointer -fno-optimize-sibling-calls"
+)
 
-# add_subdirectory(src)
-# file(GLOB SOURCES "src/*.cpp")
-set(SOURCES
-        src/game/Action.cpp
-        src/game/GameState.cpp
-        src/play/Match.cpp
-        src/player/RandomPlayer.cpp
-        src/player/MCTSPlayer.cpp
-        src/utils/Zobrist.cpp
-        src/play/GTP.cpp)
-add_executable(roost ${SOURCES}
-        src/main.cpp)
-target_link_libraries(roost "${TORCH_LIBRARIES}")
-# add_executable(roost src/main.cpp src/game/Action.cpp src/game/Action.h src/game/Game.cpp src/game/Game.h src/game/game_defs.h)
+set(CORE_SOURCES
+  src/game/Action.cpp
+  src/game/GameState.cpp
+  src/play/GTP.cpp
+  src/play/Match.cpp
+  src/player/MCTSPlayer.cpp
+  src/player/RandomPlayer.cpp
+  src/utils/Zobrist.cpp
+)
 
-# locations to search for clang-format, clang-tidy
-set(BUILD_SUPPORT_DIR "${CMAKE_SOURCE_DIR}/build_support")
-set(CLANG_SEARCH_PATH "/usr/local/bin" "/usr/bin" "/usr/local/opt/llvm/bin" "/usr/local/opt/llvm@8/bin"
-        "/usr/local/Cellar/llvm/8.0.1/bin")
-
-if (NOT DEFINED CLANG_FORMAT_BIN)
-    # attempt to find the binary if user did not specify
-    find_program(CLANG_FORMAT_BIN
-            NAMES clang-format clang-format-8
-            HINTS ${CLANG_SEARCH_PATH})
+add_library(roost_core STATIC ${CORE_SOURCES})
+target_include_directories(roost_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/include)
+target_compile_options(roost_core PUBLIC ${ROOST_WARNING_FLAGS})
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+  target_link_options(roost_core PUBLIC -fsanitize=address,undefined)
 endif()
-if ("${CLANG_FORMAT_BIN}" STREQUAL "CLANG_FORMAT_BIN-NOTFOUND")
-    message(WARNING "Couldn't find clang-format.")
+
+if(Torch_FOUND)
+  message(STATUS "Found LibTorch: building roost executable and NN tests.")
+  separate_arguments(ROOST_TORCH_CXX_FLAGS NATIVE_COMMAND "${TORCH_CXX_FLAGS}")
+  add_executable(roost src/main.cpp)
+  target_link_libraries(roost PRIVATE roost_core "${TORCH_LIBRARIES}")
+  target_compile_options(roost PRIVATE ${ROOST_TORCH_CXX_FLAGS})
 else()
-    message(STATUS "Found clang-format at ${CLANG_FORMAT_BIN}")
+  message(STATUS "LibTorch not found: skipping roost executable and NN tests; building roost_core and core_unit_tests.")
 endif()
 
-# add clang format
-add_custom_target(format ${BUILD_SUPPORT_DIR}/run_clang_format.py
-        ${CLANG_FORMAT_BIN}
-        ${BUILD_SUPPORT_DIR}/clang_format_exclusions.txt
-        --source_dirs
-        "${CMAKE_CURRENT_SOURCE_DIR}/src,"
-        --fix
-        --quiet
-        )
+# Format helper target.
+set(BUILD_SUPPORT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/build_support")
+find_program(CLANG_FORMAT_BIN NAMES clang-format clang-format-18 clang-format-17)
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(CLANG_FORMAT_BIN AND Python3_FOUND)
+  add_custom_target(
+    format
+    ${Python3_EXECUTABLE}
+    ${BUILD_SUPPORT_DIR}/run_clang_format.py
+    ${CLANG_FORMAT_BIN}
+    ${BUILD_SUPPORT_DIR}/clang_format_exclusions.txt
+    --source_dirs
+    "${CMAKE_CURRENT_SOURCE_DIR}/src,${CMAKE_CURRENT_SOURCE_DIR}/test"
+    --fix
+    --quiet
+  )
+endif()
 
-# add gtest
+# GoogleTest: prefer system package, fallback to FetchContent.
 enable_testing()
-include(FetchContent)
-FetchContent_Declare(
-        googletest
-        # Specify the commit you depend on and update it regularly.
-        URL https://github.com/google/googletest/archive/609281088cfefc76f9d0ce82e1ff6c30cc3591e5.zip
-)
-# For Windows: Prevent overriding the parent project's compiler/linker settings
-set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(googletest)
+find_package(GTest QUIET)
+if(NOT GTest_FOUND)
+  include(FetchContent)
+  FetchContent_Declare(
+    googletest
+    URL https://github.com/google/googletest/archive/609281088cfefc76f9d0ce82e1ff6c30cc3591e5.zip
+  )
+  set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+  FetchContent_MakeAvailable(googletest)
+endif()
 
-add_executable(
-        unit_tests ${SOURCES}
-        test/game_test.cpp
-        test/player_test.cpp)
-target_link_libraries(
-        unit_tests
-        gtest_main
-)
-target_link_libraries(unit_tests "${TORCH_LIBRARIES}")
+add_executable(core_unit_tests test/game_test.cpp)
+target_link_libraries(core_unit_tests PRIVATE roost_core GTest::gtest_main)
+add_test(NAME core_unit_tests COMMAND core_unit_tests)
+
+if(Torch_FOUND)
+  add_executable(nn_unit_tests test/player_test.cpp)
+  target_link_libraries(nn_unit_tests PRIVATE roost_core GTest::gtest_main "${TORCH_LIBRARIES}")
+  target_compile_options(nn_unit_tests PRIVATE ${ROOST_TORCH_CXX_FLAGS})
+  add_test(NAME nn_unit_tests COMMAND nn_unit_tests)
+endif()

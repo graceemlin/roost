@@ -1,78 +1,113 @@
-from player import Player
-from game import Game
-from copy import deepcopy
-from macros import *
+"""Alpha-beta minimax baseline player for Python Roost."""
+
+from collections.abc import Callable
 import random
 
+import game
+import macros
+import player
 
-# vanilla minimax player; requires an evaluator function that evaluates game objects
-# really, REALLY slow because we make a copy of a game object for each node expanded
-class MinimaxPlayer(Player):
-    def __init__(self, board_size, color, evaluator, depth=2):
+
+class MinimaxPlayer(player.Player):
+    """Depth-limited alpha-beta minimax player."""
+
+    def __init__(
+        self,
+        board_size: int,
+        color: int,
+        evaluator: Callable[[game.Game], float],
+        depth: int = 2,
+    ) -> None:
         super().__init__(board_size, color)
         self.evaluator = evaluator
         self.depth = depth
 
-    def _max(self, game, depth, goal, alpha, beta):
-        if depth == goal or game.done:
-            return self.evaluator(game), None
-        legal_moves = game.get_legal_moves()
+    def _max(
+        self,
+        state: game.Game,
+        depth: int,
+        goal: int,
+        alpha: float,
+        beta: float,
+    ) -> tuple[float, game.Action | None]:
+        """Maximizing search node (Black)."""
+        if depth == goal or state.done:
+            return self.evaluator(state), None
+        legal_moves = state.get_legal_moves()
         random.shuffle(legal_moves)
         if not legal_moves:
-            return self.evaluator(game), None
-        ret_value = NEGINF - 1
-        ret_move = None
+            return self.evaluator(state), None
+        ret_value = macros.NEGINF - 1.0
+        ret_move: game.Action | None = None
         for candidate in legal_moves:
-            game_copy = Game.from_other(game)
+            game_copy = game.Game.from_other(state)
             game_copy.move(candidate)
-            (val, move) = self._min(game_copy, depth + 1, goal, alpha, beta)
+            val, _ = self._min(game_copy, depth + 1, goal, alpha, beta)
             if val > ret_value:
                 ret_value = val
                 ret_move = candidate
             if ret_value >= beta:
                 return ret_value, ret_move
-            if ret_value > alpha:
-                alpha = ret_value
+            alpha = max(alpha, ret_value)
         return ret_value, ret_move
 
-    def _min(self, game, depth, goal, alpha, beta):
-        if depth == goal or game.done:
-            return self.evaluator(game), None
-        legal_moves = game.get_legal_moves()
+    def _min(
+        self,
+        state: game.Game,
+        depth: int,
+        goal: int,
+        alpha: float,
+        beta: float,
+    ) -> tuple[float, game.Action | None]:
+        """Minimizing search node (White)."""
+        if depth == goal or state.done:
+            return self.evaluator(state), None
+        legal_moves = state.get_legal_moves()
         random.shuffle(legal_moves)
         if not legal_moves:
-            return self.evaluator(game), None
-        ret_value = INF + 1
-        ret_move = None
+            return self.evaluator(state), None
+        ret_value = macros.INF + 1.0
+        ret_move: game.Action | None = None
         for candidate in legal_moves:
-            game_copy = Game.from_other(game)
+            game_copy = game.Game.from_other(state)
             game_copy.move(candidate)
-            (val, move) = self._max(game_copy, depth + 1, goal, alpha, beta)
+            val, _ = self._max(game_copy, depth + 1, goal, alpha, beta)
             if val < ret_value:
                 ret_value = val
                 ret_move = candidate
             if ret_value <= alpha:
                 return ret_value, ret_move
-            if ret_value < beta:
-                beta = ret_value
+            beta = min(beta, ret_value)
         return ret_value, ret_move
 
-    def _minimax(self, game, depth=1):
-        if self.color == BLACK:
-            (val, move) = self._max(game, 0, depth, NEGINF, INF)
+    def _minimax(self, state: game.Game, depth: int = 1) -> game.Action:
+        """Runs alpha-beta search from the current player's perspective."""
+        if self.color == macros.BLACK:
+            _, move = self._max(state, 0, depth, macros.NEGINF, macros.INF)
         else:
-            (val, move) = self._min(game, 0, depth, NEGINF, INF)
+            _, move = self._min(state, 0, depth, macros.NEGINF, macros.INF)
+        if move is None:
+            return game.Action(self.color, macros.PASS)
         return move
 
-    def get_move(self, game):
-        return self._minimax(game, self.depth)
+    def get_move(self, state: game.Game) -> game.Action:
+        """Returns the best action found by minimax search."""
+        return self._minimax(state, self.depth)
 
 
-def simple_evaluation(game):
-    if game.done:
-        if game.winner == BLACK:
-            return INF
-        elif game.winner == WHITE:
-            return NEGINF
-        return 0
-    return game.score()
+def simple_evaluation(state: game.Game) -> float:
+    """Evaluates a game state using terminal win/loss or current score.
+
+    Args:
+        state: Game state to evaluate.
+
+    Returns:
+        Heuristic score from Black's perspective.
+    """
+    if state.done:
+        if state.winner == macros.BLACK:
+            return macros.INF
+        if state.winner == macros.WHITE:
+            return macros.NEGINF
+        return 0.0
+    return state.score()

@@ -1,12 +1,17 @@
-# definitions allow for BLACK = -WHITE and vice versa.
-BLACK = 1
-WHITE = -1
-EMPTY = 0
-PLAY = 0
-PASS = 1
-RESIGN = 2
-NEGINF = -1e9
-INF = 1e9
-BOARD_SIZE = 9
-INPUT = (BOARD_SIZE * BOARD_SIZE + 1)
-MAX_GAME_LENGTH = (2 * BOARD_SIZE * BOARD_SIZE) + 1
+"""Shared constants for the Python Roost Go engine and training scripts."""
+
+# Definitions allow BLACK == -WHITE and vice versa.
+BLACK: int = 1
+WHITE: int = -1
+EMPTY: int = 0
+
+PLAY: int = 0
+PASS: int = 1
+RESIGN: int = 2
+
+NEGINF: float = -1e9
+INF: float = 1e9
+
+BOARD_SIZE: int = 9
+INPUT: int = BOARD_SIZE * BOARD_SIZE + 1
+MAX_GAME_LENGTH: int = 2 * BOARD_SIZE * BOARD_SIZE + 1

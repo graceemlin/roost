@@ -1,97 +1,142 @@
-from game import Action, Game
-from match import Match
-from mcts_player import from_action
-from nn_player import get_nn_input, NNPlayer
-from macros import *
-import numpy as np
-from fire import Fire
-from tqdm import tqdm
-import re
-import random
-import sys
-import os
+"""Training dataset generation from SGF logs or Python self-play."""
+
 import concurrent.futures
+import os
+import random
+import re
+from typing import Any
 
-SAMPLE_PLAYOUT_NUM = 599
+import fire
+import numpy as np
+import tqdm
 
-# TODO: make this less hacky
-# ONLY WORKS FOR BOARD_SIZE <= 9
-def read_from_sgf(game_dir, save_file):
-    fout = open(save_file, "ab+")
-    for root, dirs, files in os.walk(game_dir, topdown=False):
-        with concurrent.futures.ProcessPoolExecutor() as executor:
-            results = []
-            for name in tqdm(files):
-                filename = os.path.join(root, name)
-                results.append(executor.submit(save, filename))
+import game
+import macros
+import match
+import nn_player
 
-            for f in tqdm(concurrent.futures.as_completed(results)):
-                states, actions, winner = f.result()
-                np.save(fout, states)
-                np.save(fout, actions)
-                np.save(fout, winner)
+SAMPLE_PLAYOUT_NUM: int = 599
 
-    fout.close()
 
-def save(filename):
-    with open(filename, 'r') as file_object:
-        game = Game(BOARD_SIZE, handi=0, komi=7.5, gui=False)
-        states = []
-        actions = []
-        while True:
-            try:
-                line = file_object.readline()
-                if len(line) <= 0:
-                    # end of file
-                    break
-                if line[0] == ';':
-                    color = BLACK if line[1] == 'B' else WHITE
-                    if line[3] == ']':
-                        action = Action(color, PASS)
-                    else:
-                        action = Action(color, PLAY, x=(ord(line[3]) - ord('a')), y=(ord(line[4]) - ord('a')))
-                    if not game.done:
-                        action_dist = [0] * (BOARD_SIZE * BOARD_SIZE + 1)
-                        nums = re.findall(r'\d+', line)
-                        num_playouts = 0
-                        assert (len(nums) % 2 == 0)
-                        for i in range(len(nums) // 2):
-                            action_dist[int(nums[i * 2])] = int(nums[i * 2 + 1])
-                            num_playouts += int(nums[i * 2 + 1])
-                        if num_playouts > SAMPLE_PLAYOUT_NUM:
-                            states.append(get_nn_input(game))
-                            action_dist = [i / num_playouts for i in action_dist]
-                            actions.append(action_dist)
-                        game.move(action)
-                elif line.find("RE[") != -1:
-                    winner = WHITE if line.find("RE[W") != -1 else BLACK
-            except EOFError:
+def save(filename: str) -> tuple[list[Any], list[list[float]], int]:
+    """Parses one C++-generated SGF file into training arrays.
+
+    Args:
+        filename: Path to the SGF file.
+
+    Returns:
+        Tuple of ``(states, policy_distributions, winner_color)``.
+    """
+    with open(filename, encoding="utf-8") as file_object:
+        state = game.Game(macros.BOARD_SIZE, handi=0, komi=7.5, gui=False)
+        states: list[Any] = []
+        actions: list[list[float]] = []
+        winner = macros.EMPTY
+        for line in file_object:
+            if not line:
                 break
-        return(states, actions, winner)
+            if line[0] == ";":
+                color = macros.BLACK if line[1] == "B" else macros.WHITE
+                if line[3] == "]":
+                    action = game.Action(color, macros.PASS)
+                else:
+                    action = game.Action(
+                        color,
+                        macros.PLAY,
+                        x=ord(line[3]) - ord("a"),
+                        y=ord(line[4]) - ord("a"),
+                    )
+                if not state.done:
+                    action_dist = [0.0] * (
+                        macros.BOARD_SIZE * macros.BOARD_SIZE + 1
+                    )
+                    nums = re.findall(r"\d+", line)
+                    num_playouts = 0
+                    if len(nums) % 2 != 0:
+                        raise ValueError(
+                            f"Malformed playout comment in {filename}: {line}"
+                        )
+                    for idx in range(len(nums) // 2):
+                        move_idx = int(nums[idx * 2])
+                        visits = int(nums[idx * 2 + 1])
+                        action_dist[move_idx] = float(visits)
+                        num_playouts += visits
+                    if num_playouts > SAMPLE_PLAYOUT_NUM:
+                        states.append(nn_player.get_nn_input(state))
+                        action_dist = [
+                            val / num_playouts for val in action_dist
+                        ]
+                        actions.append(action_dist)
+                    state.move(action)
+            elif "RE[" in line:
+                winner = macros.WHITE if "RE[W" in line else macros.BLACK
+    return states, actions, winner
 
 
-def generate_training_data(num_games, save_train_file, save_val_file, train_split=0.8, playouts=50):
-    black = NNPlayer(BOARD_SIZE, BLACK, playouts)
-    white = NNPlayer(BOARD_SIZE, WHITE, playouts)
-    train = open(save_train_file, "ab+")
-    val = open(save_val_file, "ab+")
-    for _ in tqdm(range(num_games)):
-        match = Match(black, white, gui=False, save_data=True)
-        match.play()
-        # w = 1 for black win and -1 for white win
-        s, a, w = match.get_train_data()
-        assert(w in [-1, 1])
-        if random.random() < train_split:
-            np.save(train, s)
-            np.save(train, a)
-            np.save(train, w)
-        else:
-            np.save(val, s)
-            np.save(val, a)
-            np.save(val, w)
-    train.close()
-    val.close()
+def read_from_sgf(game_dir: str, save_file: str) -> None:
+    """Converts a directory of SGF files into appended NumPy training shards.
+
+    Args:
+        game_dir: Root directory containing SGF files.
+        save_file: Output binary file path.
+    """
+    with open(save_file, "ab+") as fout:
+        for root, _, files in os.walk(game_dir, topdown=False):
+            with concurrent.futures.ProcessPoolExecutor() as executor:
+                futures = [
+                    executor.submit(save, os.path.join(root, name))
+                    for name in tqdm.tqdm(files)
+                ]
+                for future in tqdm.tqdm(
+                    concurrent.futures.as_completed(futures)
+                ):
+                    states, actions, winner = future.result()
+                    np.save(fout, states)
+                    np.save(fout, actions)
+                    np.save(fout, winner)
+
+
+def generate_training_data(
+    num_games: int,
+    save_train_file: str,
+    save_val_file: str,
+    train_split: float = 0.8,
+    playouts: int = 50,
+) -> None:
+    """Runs Python NN self-play games and writes train/val NumPy files.
+
+    Args:
+        num_games: Number of self-play games to generate.
+        save_train_file: Output path for training shard.
+        save_val_file: Output path for validation shard.
+        train_split: Probability of assigning a game to the training split.
+        playouts: MCTS simulations per move.
+    """
+    black = nn_player.NNPlayer(macros.BOARD_SIZE, macros.BLACK, playouts)
+    white = nn_player.NNPlayer(macros.BOARD_SIZE, macros.WHITE, playouts)
+    with (
+        open(save_train_file, "ab+") as train_file,
+        open(save_val_file, "ab+") as val_file,
+    ):
+        for _ in tqdm.tqdm(range(num_games)):
+            current_match = match.Match(black, white, gui=False, save_data=True)
+            current_match.play()
+            states, actions, winner = current_match.get_train_data()
+            target = train_file if random.random() < train_split else val_file
+            np.save(target, states)
+            np.save(target, actions)
+            np.save(target, winner)
+
+
+def main() -> None:
+    """Dispatches CLI subcommands via Python Fire."""
+    fire.Fire(
+        {
+            "read_from_sgf": read_from_sgf,
+            "generate_training_data": generate_training_data,
+        }
+    )
 
 
 if __name__ == "__main__":
-    Fire()
+    main()

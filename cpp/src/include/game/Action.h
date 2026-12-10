@@ -1,40 +1,39 @@
-//
-// Created by Jeremy on 11/23/2021.
-//
+#ifndef ROOST_GAME_ACTION_H_
+#define ROOST_GAME_ACTION_H_
 
-#ifndef ROOST_ACTION_H
-#define ROOST_ACTION_H
-#include "game_defs.h"
 #include <string>
+
+#include "game/game_defs.h"
 
 namespace game {
 
-enum ActionType { PLAY, PASS, RESIGN };
+enum class ActionType { kPlay, kPass, kResign };
 
 class Action {
-public:
-  // action indexes go from 0 to BOARD_SIZE * BOARD_SIZE + 1
+ public:
+  // Action indexes go from 0 to kBoardSize * kBoardSize + 1.
   Action(Color color, int index);
   Action(Color color, ActionType action_type, int x = 0, int y = 0);
+
   [[nodiscard]] Color get_color() const;
   [[nodiscard]] ActionType get_type() const;
   [[nodiscard]] int get_x() const;
   [[nodiscard]] int get_y() const;
   [[nodiscard]] int get_index() const;
-  [[maybe_unused]] [[nodiscard]] std::string to_string() const;
+  [[nodiscard]] std::string to_string() const;
   [[nodiscard]] std::string to_gtp_string() const;
   [[nodiscard]] std::string to_sgf_string() const;
-  // create action from GTP command
-  static Action from_action(const std::string &s);
 
-private:
-  /* Each action is internally represented by a single integer from 1 to
-   * BOARD_SIZE^2 + 2, plus positive for Black and negative for White moves.
-   * Moves 1 to BOARD_SIZE^2 represent playing; BOARD_SIZE^2 + 1 is passing;
-   * BOARD_SIZE^2 + 2 is resigning. */
+  // Creates an action from a GTP play command.
+  static Action from_action(const std::string& s);
+
+ private:
+  // Internally represented by a signed integer from 1 to kBoardSize^2 + 2
+  // (positive for Black, negative for White). Moves 1..kBoardSize^2 are plays;
+  // kBoardSize^2 + 1 is pass; kBoardSize^2 + 2 is resign.
   int value_;
 };
 
-} // namespace game
+}  // namespace game
 
-#endif // ROOST_ACTION_H
+#endif  // ROOST_GAME_ACTION_H_

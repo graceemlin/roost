@@ -1,17 +1,13 @@
-//
-// Created by jchiu342 on 12/30/21.
-//
+#ifndef ROOST_PLAYER_MCTS_DEFS_H_
+#define ROOST_PLAYER_MCTS_DEFS_H_
 
-#ifndef ROOST_MCTS_DEFS_H
-#define ROOST_MCTS_DEFS_H
+inline constexpr float kDirichletUnscaledAlpha = 0.03f * 19.0f * 19.0f;
+inline constexpr float kDirichletEpsilonTrain = 0.25f;
+inline constexpr float kDirichletEpsilonVal = 0.1f;
+inline constexpr float kMctsCpuct = 1.1f;
+inline constexpr float kMctsCfpu = 0.2f;
+inline constexpr float kPcrProbability = 0.25f;
+inline constexpr int kTemp0MoveNumTrain = 20;
+inline constexpr int kTemp0MoveNumVal = 16;
 
-#define DIRICHLET_UNSCALED_ALPHA (0.03 * 19 * 19)
-#define DIRICHLET_EPSILON_TRAIN 0.25
-#define DIRICHLET_EPSILON_VAL 0.1
-#define MCTS_CPUCT 1.1
-#define MCTS_CFPU 0.2
-#define PCR_P 0.25
-#define TEMP_0_MOVE_NUM_TRAIN 20
-#define TEMP_0_MOVE_NUM_VAL 16
-
-#endif // ROOST_MCTS_DEFS_H
+#endif  // ROOST_PLAYER_MCTS_DEFS_H_

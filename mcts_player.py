@@ -1,75 +1,126 @@
-from player import Player
-from game import Game, Action
-from math import sqrt
+"""Monte Carlo Tree Search player implementation in Python."""
+
+import collections
+from collections.abc import Callable
+import math
+from typing import Any
+
 import numpy as np
-from macros import *
-from collections import defaultdict
-import time
-import random
-import torch
-from net import Net
-# TODO: implement N(s, a), etc. as dictionaries to save on transpositions
+
+import game
+import macros
+import player
 
 
-def to_action(move, turn):
-    if move == BOARD_SIZE * BOARD_SIZE:
-        return Action(turn, PASS)
-    return Action(turn, PLAY, move // BOARD_SIZE, move % BOARD_SIZE)
+def to_action(move: int, turn: int) -> game.Action:
+    """Converts a policy index into a Game Action.
+
+    Args:
+        move: Policy index in ``[0, BOARD_SIZE^2]``.
+        turn: Color of the player making the move.
+
+    Returns:
+        Corresponding Action object.
+    """
+    if move == macros.BOARD_SIZE * macros.BOARD_SIZE:
+        return game.Action(turn, macros.PASS)
+    return game.Action(
+        turn,
+        macros.PLAY,
+        move // macros.BOARD_SIZE,
+        move % macros.BOARD_SIZE,
+    )
 
 
-def from_action(action):
-    if action.type == PASS:
-        return BOARD_SIZE * BOARD_SIZE
-    assert(action.type == PLAY)
-    return action.x * BOARD_SIZE + action.y
+def from_action(action: game.Action) -> int:
+    """Converts a non-resign Action into its integer policy index.
+
+    Args:
+        action: PLAY or PASS Action.
+
+    Returns:
+        Integer policy index.
+
+    Raises:
+        ValueError: If ``action`` is not a PLAY or PASS action.
+    """
+    if action.type == macros.PASS:
+        return macros.BOARD_SIZE * macros.BOARD_SIZE
+    if action.type != macros.PLAY or action.x is None or action.y is None:
+        raise ValueError(f"Unsupported action for policy index: {action}")
+    return action.x * macros.BOARD_SIZE + action.y
 
 
-# credit for general MCTS code goes to
-# https://github.com/plkmo/AlphaZero_Connect4/blob/master/src/MCTS_c4.py
+class DummyNode:
+    """Sentinel parent node for the MCTS root."""
+
+    def __init__(self) -> None:
+        self.parent: Any = None
+        self.child_total_value: dict[int, float] = collections.defaultdict(
+            float
+        )
+        self.child_number_visits: dict[int, float] = collections.defaultdict(
+            float
+        )
+
+
 class UCTNode:
-    def __init__(self, game, move, parent=None):
-        self.game = game
+    """Single node in the Python PUCT search tree."""
+
+    def __init__(
+        self,
+        state: game.Game,
+        move: int | None,
+        parent: Any = None,
+    ) -> None:
+        self.game = state
         self.move = move
         self.is_expanded = False
         self.parent = parent
-        self.children = {}
-        self.child_priors = np.zeros([INPUT], dtype=np.float32)
-        self.child_total_value = np.zeros([INPUT], dtype=np.float32)
-        self.child_number_visits = np.zeros([INPUT], dtype=np.float32)
+        self.children: dict[int, UCTNode] = {}
+        self.child_priors = np.zeros([macros.INPUT], dtype=np.float32)
+        self.child_total_value = np.zeros([macros.INPUT], dtype=np.float32)
+        self.child_number_visits = np.zeros([macros.INPUT], dtype=np.float32)
         self.action_idxes = self.game.action_idxs()
 
     @property
-    def number_visits(self):
-        return self.parent.child_number_visits[self.move]
+    def number_visits(self) -> float:
+        """Returns visit count stored on the parent edge."""
+        return float(self.parent.child_number_visits[self.move])
 
     @number_visits.setter
-    def number_visits(self, value):
+    def number_visits(self, value: float) -> None:
         self.parent.child_number_visits[self.move] = value
 
     @property
-    def total_value(self):
-        return self.parent.child_total_value[self.move]
+    def total_value(self) -> float:
+        """Returns accumulated value stored on the parent edge."""
+        return float(self.parent.child_total_value[self.move])
 
     @total_value.setter
-    def total_value(self, value):
+    def total_value(self, value: float) -> None:
         self.parent.child_total_value[self.move] = value
 
-    def child_Q(self):
-        return self.child_total_value / (1 + self.child_number_visits)
+    def child_q(self) -> Any:
+        """Returns mean Q-value array for all children."""
+        return self.child_total_value / (1.0 + self.child_number_visits)
 
-    def child_U(self):
-        return sqrt(self.number_visits) * (abs(self.child_priors) / (1 + self.child_number_visits))
+    def child_u(self) -> Any:
+        """Returns PUCT exploration bonus array for all children."""
+        return math.sqrt(self.number_visits) * (
+            np.abs(self.child_priors) / (1.0 + self.child_number_visits)
+        )
 
-    def best_child(self):
-        # if no legal actions, we're in a terminal state and we should return
-        if self.action_idxes:
-            bestmove = self.child_Q() + self.child_U()
-            bestmove = self.action_idxes[np.argmax(bestmove[self.action_idxes])]
-        else:
-            bestmove = None
-        return bestmove
+    def best_child(self) -> int | None:
+        """Selects the legal child index maximizing Q + U."""
+        if not self.action_idxes:
+            return None
+        scores = self.child_q() + self.child_u()
+        best_offset = int(np.argmax(scores[self.action_idxes]))
+        return self.action_idxes[best_offset]
 
-    def select_leaf(self):
+    def select_leaf(self) -> "UCTNode":
+        """Traverses down the tree until reaching an unexpanded leaf."""
         current = self
         while current.is_expanded:
             best_move = current.best_child()
@@ -78,94 +129,105 @@ class UCTNode:
             current = current.maybe_add_child(best_move)
         return current
 
-    def add_dirichlet_noise(self, action_idxs, child_priors):
-        # # TODO: understand what is going on here
-        valid_child_priors = child_priors[action_idxs]  # select only legal moves entries in child_priors array
-        valid_child_priors = 0.75 * valid_child_priors + 0.25 * np.random.dirichlet(np.zeros([len(valid_child_priors)],
-                                                                                             dtype=np.float32) + 192)
-        child_priors[action_idxs] = valid_child_priors
+    def add_dirichlet_noise(
+        self,
+        action_idxs: list[int],
+        child_priors: Any,
+    ) -> Any:
+        """Mixes Dirichlet exploration noise into root legal priors."""
+        valid_priors = child_priors[action_idxs]
+        alpha = np.full([len(valid_priors)], 192.0, dtype=np.float32)
+        noise = np.random.default_rng().dirichlet(alpha)
+        child_priors[action_idxs] = 0.75 * valid_priors + 0.25 * noise
         return child_priors
 
-    def expand(self, child_priors):
+    def expand(self, child_priors: Any) -> None:
+        """Expands this leaf node with masked policy priors."""
         self.is_expanded = True
         action_idxs = self.game.action_idxs()
-        c_p = child_priors
+        priors = np.array(child_priors, dtype=np.float32, copy=True)
         if not action_idxs:
             self.is_expanded = False
         self.action_idxes = action_idxs
-        for i in range(len(child_priors)):
-            if i not in action_idxs:
-                c_p[i] = 0.00000000
-        # for some reason the below line doesn't work, probably different python version
-        # c_p[[i for i in range(len(child_priors)) if i not in action_idxs]] = 0.000000000  # mask all illegal actions
-        if self.parent.parent is None:  # add dirichlet noise to child_priors in root node
-            c_p = self.add_dirichlet_noise(action_idxs, c_p)
-        self.child_priors = c_p
+        legal_set = set(action_idxs)
+        for idx, _ in enumerate(priors):
+            if idx not in legal_set:
+                priors[idx] = 0.0
+        if self.parent is not None and self.parent.parent is None:
+            priors = self.add_dirichlet_noise(action_idxs, priors)
+        self.child_priors = priors
 
-    def maybe_add_child(self, move):
+    def maybe_add_child(self, move: int) -> "UCTNode":
+        """Lazily creates and caches the child UCTNode for ``move``."""
         if move not in self.children:
-            copy_game = Game.from_other(self.game)
+            copy_game = game.Game.from_other(self.game)
             copy_game.move(to_action(move, copy_game.turn))
-            self.children[move] = UCTNode(
-                copy_game, move, parent=self)
+            self.children[move] = UCTNode(copy_game, move, parent=self)
         return self.children[move]
 
-    def backup(self, value_estimate: float):
-        current = self
+    def backup(self, value_estimate: float) -> None:
+        """Propagates a leaf value back up to the root."""
+        current: Any = self
         while current.parent is not None:
-            current.number_visits += 1
-            if current.game.turn == BLACK:  # same as current.parent.game.player = 0
-                current.total_value += (-1 * value_estimate)  # value estimate +1 = O wins
-            elif current.game.turn == WHITE:  # same as current.parent.game.player = 1
-                current.total_value += (1 * value_estimate)
+            current.number_visits += 1.0
+            if current.game.turn == macros.BLACK:
+                current.total_value += -1.0 * value_estimate
+            elif current.game.turn == macros.WHITE:
+                current.total_value += 1.0 * value_estimate
             current = current.parent
 
 
-class DummyNode:
-    def __init__(self):
-        self.parent = None
-        self.child_total_value = defaultdict(float)
-        self.child_number_visits = defaultdict(float)
+class MCTSPlayer(player.Player):
+    """Python MCTS player backed by a policy/value evaluator callable."""
 
-
-class MCTSPlayer(Player):
-    def __init__(self, board_size, color, evaluator, playouts=50):
+    def __init__(
+        self,
+        board_size: int,
+        color: int,
+        evaluator: Callable[[game.Game], tuple[Any, float]],
+        playouts: int = 50,
+    ) -> None:
         super().__init__(board_size, color)
         self.evaluator = evaluator
         self.playouts = playouts
 
-    def _mcts(self, game):
-        root = UCTNode(game, move=None, parent=DummyNode())
+    def _mcts(self, state: game.Game) -> UCTNode:
+        """Runs ``self.playouts`` simulations from ``state``."""
+        root = UCTNode(state, move=None, parent=DummyNode())
         for _ in range(self.playouts):
             leaf = root.select_leaf()
             child_priors, value_estimate = self.evaluator(leaf.game)
             if leaf.game.done:
-                # terminal game state, no need to expand
                 leaf.backup(value_estimate)
                 continue
             leaf.expand(child_priors)
             leaf.backup(value_estimate)
         return root
 
-    def get_move(self, game):
-        node = self._mcts(game)
-        # return most visited move
-        # print(node.child_number_visits)
-        move_idx = np.random.choice(np.flatnonzero(node.child_number_visits == node.child_number_visits.max()))
-        # parse move_idx into an action
+    def get_move(self, state: game.Game) -> game.Action:
+        """Returns the most-visited move after MCTS search."""
+        node = self._mcts(state)
+        max_visits = node.child_number_visits.max()
+        best_indices = np.flatnonzero(node.child_number_visits == max_visits)
+        move_idx = int(np.random.default_rng().choice(best_indices))
         return to_action(move_idx, self.color)
-        # if move_idx == self.board_size * self.board_size:
-        #     return Action(self.turn, PASS)
-        # return Action(self.turn, PLAY, move_idx // 9, move_idx % 9)
 
 
-def simple_mcts_evaluation(game):
-    priors = np.full((INPUT), 1 / INPUT)
-    # priors = [1 / len(game.action_idxs())] * len(game.action_idxs())
-    if game.done:
-        if game.winner == BLACK:
-            return priors, 1
-        elif game.winner == WHITE:
-            return priors, -1
-        return priors, 0
-    return priors, game.score() / (game.board_size * game.board_size + game.komi)
+def simple_mcts_evaluation(state: game.Game) -> tuple[Any, float]:
+    """Uniform-prior score-ratio heuristic evaluator for testing MCTS.
+
+    Args:
+        state: Game state to evaluate.
+
+    Returns:
+        Tuple of ``(uniform_priors, value_estimate)``.
+    """
+    priors = np.full((macros.INPUT,), 1.0 / macros.INPUT, dtype=np.float32)
+    if state.done:
+        if state.winner == macros.BLACK:
+            return priors, 1.0
+        if state.winner == macros.WHITE:
+            return priors, -1.0
+        return priors, 0.0
+    denom = float(state.board_size * state.board_size) + state.komi
+    return priors, state.score() / denom

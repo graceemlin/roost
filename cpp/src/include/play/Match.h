@@ -1,33 +1,26 @@
-//
-// Created by Jeremy on 11/23/2021.
-//
+#ifndef ROOST_PLAY_MATCH_H_
+#define ROOST_PLAY_MATCH_H_
 
-#ifndef ROOST_MATCH_H
-#define ROOST_MATCH_H
-
-#define RESIGN_THRESHOLD 0.05
-#define NORESIGN_PCT 0.25
-#define RESIGN_CONSECUTIVE_MOVES 8
-
-#include "player/AbstractPlayer.h"
-#include <atomic>
 #include <memory>
 #include <random>
-#include <string>
+
+#include "player/AbstractPlayer.h"
+
+inline constexpr float kResignThreshold = 0.05f;
+inline constexpr float kNoResignPct = 0.25f;
+inline constexpr int kResignConsecutiveMoves = 8;
 
 class Match {
-public:
+ public:
   Match(std::shared_ptr<AbstractPlayer> black,
         std::shared_ptr<AbstractPlayer> white);
-  // returns number of games won by black
-  float run(int gameId);
+  // Runs one game and returns the final score from Black's perspective.
+  float run(int game_id);
 
-private:
-  // TODO: investigate unique_ptr memory leak
-  std::shared_ptr<AbstractPlayer> players[2];
+ private:
+  std::shared_ptr<AbstractPlayer> players_[2];
   std::random_device rd_;
   std::mt19937 gen_;
-  // std::string save_dir_;
 };
 
-#endif // ROOST_MATCH_H
+#endif  // ROOST_PLAY_MATCH_H_

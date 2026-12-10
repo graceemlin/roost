@@ -1,0 +1,45 @@
+# Pylint configuration aligned with Google's public Python Style Guide:
+# https://google.github.io/styleguide/pyguide.html
+
+[MAIN]
+ignore-patterns=^\.#
+jobs=0
+persistent=no
+
+[MESSAGES CONTROL]
+disable=
+    fixme,
+    too-few-public-methods,
+    too-many-arguments,
+    too-many-instance-attributes,
+    too-many-locals,
+    import-error,
+
+[FORMAT]
+max-line-length=80
+indent-string='    '
+indent-after-paren=4
+expected-line-ending-format=LF
+single-line-if-stmt=no
+ignore-long-lines=(?x)(
+  ^\s*(\#\ )?<?https?://\S+>?$|
+  ^\s*(from\s+\S+\s+)?import\s+.+$)
+
+[BASIC]
+good-names=main,_
+docstring-min-length=10
+no-docstring-rgx=(__.*__|main|test.*|.*test|.*Test)$
+module-rgx=^(_?[a-z][a-z0-9_]*)|__init__$
+const-rgx=^(_?[A-Z][A-Z0-9_]*|__[a-z0-9_]+__|_?[a-z][a-z0-9_]*)$
+class-rgx=^_?[A-Z][a-zA-Z0-9]*$
+function-rgx=^(?:(?P<exempt>setUp|tearDown|setUpModule|tearDownModule)|(?P<camel_case>_?[A-Z][a-zA-Z0-9]*)|(?P<snake_case>_?[a-z][a-z0-9_]*))$
+method-rgx=(?x)^(?:(?P<exempt>_[a-z0-9_]+__|runTest|setUp|tearDown|setUpTestCase|tearDownTestCase|setupSelf|tearDownClass|setUpClass)|(?P<snake_case>_{0,2}[a-z][a-z0-9_]*))$
+attr-rgx=^_{0,2}[a-z][a-z0-9_]*$
+argument-rgx=^[a-z][a-z0-9_]*$
+variable-rgx=^[a-z][a-z0-9_]*$
+
+[IMPORTS]
+allow-wildcard-with-all=no
+
+[TYPECHECK]
+ignored-modules=torch,numpy,pygame

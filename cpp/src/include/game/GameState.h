@@ -1,89 +1,84 @@
-//
-// Created by Jeremy on 11/24/2021.
-//
+#ifndef ROOST_GAME_GAMESTATE_H_
+#define ROOST_GAME_GAMESTATE_H_
 
-#ifndef ROOST_GAMESTATE_H
-#define ROOST_GAMESTATE_H
-
-#include "Action.h"
-#include "game_defs.h"
-#include "utils/Zobrist.h"
+#include <cstddef>
+#include <functional>
 #include <memory>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
+
+#include "game/Action.h"
+#include "game/game_defs.h"
+#include "utils/Zobrist.h"
 
 namespace game {
 
 class GameState {
-public:
-  explicit GameState(float komi = 7.5,
-                     const std::shared_ptr<Zobrist> &zobrist = nullptr);
-  // int operator==(const GameState &other);
+ public:
+  explicit GameState(float komi = 7.5f,
+                     const std::shared_ptr<Zobrist>& zobrist = nullptr);
 
-  // gets the turn; undefined behavior if game is done
+  // Gets the player to move; undefined behavior if the game is done.
   [[nodiscard]] Color get_turn() const;
   [[nodiscard]] int get_num_turns() const;
-  [[nodiscard]] const Color *get_board(int i) const;
-  // gets the komi
+  [[nodiscard]] const Color* get_board(int i) const;
   [[nodiscard]] float get_komi() const;
-  // gets whether the game is finished
   [[nodiscard]] bool done() const;
-  // gets the winner if game is done; undefined behavior if not
+  // Gets the winner if the game is done; undefined behavior otherwise.
   [[nodiscard]] Color winner() const;
-  // returns current score if game were to finish at moment - valid both
-  // before/after game is finished
+  // Returns current score if the game were to finish now.
   [[nodiscard]] float score() const;
-  // always returns false if the game is done
+  // Always returns false if the game is done.
   [[nodiscard]] bool is_legal_action(Action action) const;
-  // returns empty vector if the game is done; otherwise, there is always >=1
-  // legal move (pass) does NOT include resign, which is always legal
-  [[nodiscard]] const std::vector<int> *get_legal_action_indexes() const;
+  // Returns nullptr if done; otherwise lists all legal action indices
+  // excluding RESIGN.
+  [[nodiscard]] const std::vector<int>* get_legal_action_indexes() const;
   void move(Action action);
-  [[nodiscard]] size_t hash() const;
+  [[nodiscard]] std::size_t hash() const;
   [[nodiscard]] std::string to_string() const;
 
-private:
-  // boards[0] is the most recent board, then boards[1], etc.
-  Color boards_[GAME_HISTORY_LEN][BOARD_SIZE][BOARD_SIZE];
-  Color turn_;
-  Color winner_;
-  float komi_;
-  size_t hash_;
-  unsigned turns_;
-  unsigned passes_;
-  bool done_;
-  std::pair<int, int> uf_chains_[BOARD_SIZE][BOARD_SIZE];
-  std::set<std::pair<int, int>> chain_lists_[BOARD_SIZE][BOARD_SIZE];
-  int liberties_[BOARD_SIZE][BOARD_SIZE];
-  // this is valid UNLESS done_ = true
-  std::vector<int> legal_action_idxes_;
-  std::shared_ptr<Zobrist> zobrist_;
+ private:
   void dfs_score_(int x, int y, Color opposite_color,
-                  bool reachable[][BOARD_SIZE]) const;
+                  bool reachable[][kBoardSize]) const;
   void update_liberties_at_head_(int x, int y);
   void uf_make_(int x, int y);
   std::pair<int, int> uf_find_(int x, int y);
   void uf_union_(int x1, int y1, int x2, int y2);
   void uf_delete_(int x1, int y1);
+
+  // boards_[0] is the most recent board, followed by boards_[1], etc.
+  Color boards_[kGameHistoryLen][kBoardSize][kBoardSize];
+  Color turn_;
+  Color winner_;
+  float komi_;
+  std::size_t hash_;
+  unsigned int turns_;
+  unsigned int passes_;
+  bool done_;
+  std::pair<int, int> uf_chains_[kBoardSize][kBoardSize];
+  std::set<std::pair<int, int>> chain_lists_[kBoardSize][kBoardSize];
+  int liberties_[kBoardSize][kBoardSize];
+  // Valid unless done_ is true.
+  std::vector<int> legal_action_idxes_;
+  std::shared_ptr<Zobrist> zobrist_;
 };
 
-} // namespace game
+}  // namespace game
 
-// Implement std::hash on GameState
-// perhaps this could be improved
-template <> struct std::hash<game::GameState> {
-  std::size_t operator()(const game::GameState &g) const { return g.hash(); }
+template <>
+struct std::hash<game::GameState> {
+  std::size_t operator()(const game::GameState& g) const { return g.hash(); }
 };
 
-// TODO: figure out why I couldn't just overload operator== here and fix into a
-// real equal_to
-template <> struct std::equal_to<game::GameState> {
-  bool operator()(const game::GameState &lhs,
-                  const game::GameState &rhs) const {
+template <>
+struct std::equal_to<game::GameState> {
+  bool operator()(const game::GameState& lhs,
+                  const game::GameState& rhs) const {
     return lhs.hash() == rhs.hash() && *(lhs.get_legal_action_indexes()) ==
                                            *(rhs.get_legal_action_indexes());
   }
 };
 
-#endif // ROOST_GAMESTATE_H
+#endif  // ROOST_GAME_GAMESTATE_H_

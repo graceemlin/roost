@@ -1,4 +1,4 @@
-# Roost
+# Roost (Environmental Go)
 
 >And soon that toil shall end,\
 >Soon shalt thou find a summer home, and rest,\
@@ -6,6 +6,150 @@
 >Soon, o’er thy sheltered nest.\
 >\- William Cullen Bryant
 
-This fork of [Roost](https://github.com/jchiu342/roost) will be designed to play Environmental Go, a variant of the popular board game Go.
+This fork of [Roost](https://github.com/jchiu342/roost) implements a 9×9 **Environmental Go** (Coupon Go) AlphaGo Zero engine in C++20 and PyTorch, with dual win/score-margin heads, GTP extensions, and Combinatorial Game Theory (CGT) temperature / thermograph probing.
 
-Environmental Go, also called "coupon go," was devised by Elwyn Berlekamp and modifies the standard game by adding "an environment of simple gote".
+Environmental Go, devised by Elwyn Berlekamp, modifies Go by adding a descending stack of point-valued coupons ("an environment of simple gote") alongside the board, allowing move temperatures and local thermographs to be measured directly through self-play and search.
+
+---
+
+## Environmental Go Rules & Representation
+
+* **Standard 9×9 Go rules (Chinese area scoring):** The upstream Tetris Go 4-stone chain ban has been removed. Simple ko is enforced on board plays.
+* **Parameterized Arithmetic Coupon Stack:** Configured via `CouponConfig{top_coupon, coupon_step, num_coupons}` (with `0 <= num_coupons <= 64`, default `coupon_step = 0.5`).
+* **83-Action Policy Space:**
+  * `0..80`: Board intersections (`row * 9 + col`)
+  * `81`: `PASS` (SGF `;B[]` / `;W[]`, GTP `PASS`)
+  * `82`: `COUPON` (SGF `;B[zz]` / `;W[zz]`, GTP `COUPON`)
+  * `83`: `RESIGN` (outside policy vector)
+* **Coupon & Pass Semantics:**
+  * `COUPON` is legal whenever `remaining_coupons > 0`. Playing `COUPON` adds `+top_coupon` (Black) or `-top_coupon` (White) to `coupon_score_diff`, decrements `top_coupon` by `coupon_step` (clamped at `0.0`), decrements `remaining_coupons` by `1`, resets consecutive passes to `0`, shifts board history, and lifts simple ko.
+  * When `remaining_coupons > 0 && top_coupon > 0`, `PASS` is disallowed (taking a positive coupon strictly dominates passing and prevents pass-pass loops). Once the stack is exhausted (or `top_coupon == 0`), `PASS` is legal and two consecutive passes end the game.
+* **Exact Scoring:** `score() = area_score_diff + coupon_score_diff - komi` (Black perspective).
+
+---
+
+## Dual-Head Neural Network & MCTS Utility
+
+* **9-Channel Spatial Input Tensor `[batch, 9, 9, 9]` (`float32`):** Identically encoded in C++ (`EncodeFeatures` in `cpp/src/include/player/Evaluator.h`, batched by `NNEvaluator.h`) and Python (`nn_player.get_nn_input`):
+  1. `ch 0`: Current player stones at `t`
+  2. `ch 1`: Opponent stones at `t`
+  3. `ch 2`: Current player stones at `t - 1`
+  4. `ch 3`: Opponent stones at `t - 1`
+  5. `ch 4`: Turn color (`1.0` Black, `0.0` White)
+  6. `ch 5`: `top_coupon / 15.0` if `remaining_coupons > 0`, else `0.0`
+  7. `ch 6`: `coupon_step / 15.0` if `remaining_coupons > 0`, else `0.0`
+  8. `ch 7`: `1.0` if `remaining_coupons > 0`, else `0.0`
+  9. `ch 8`: `clip((coupon_score_diff - komi) / 20.0, -3.0, 3.0)` (Black perspective)
+* **Outputs (`net.Net`, exported as a 3-tuple via `torch.jit.script`):**
+  * `policy_logits`: `[batch, 83]`
+  * `win_value`: `[batch, 1]` (`tanh` in `[-1, 1]`, Black perspective)
+  * `score_mean`: `[batch, 1]` linear prediction of normalized remaining score `(final_score - coupon_score_diff) / 20.0` (Black perspective, invariant to past coupon history)
+* **Dual-Utility MCTS (`MCTSPlayer`):** Reconstructs total score `score_mean * 20.0 + coupon_score_diff`, backs up `win_value` and `total_score` running means separately, and evaluates KataGo-style utility during PUCT selection and visit tie-breaking:
+  $$U = v_{\text{win}} + c_{\text{score}} \tanh\!\left(\frac{s_{\text{total}}}{20}\right)$$
+  with configurable `c_score` (default `0.15`; `0.0` recovers pure win/loss AlphaZero backup) and sign flip for White.
+
+---
+
+## Building & Testing
+
+### C++ Core Build & ASan/UBSan Tests (No LibTorch Required)
+
+`cpp/CMakeLists.txt` separates the Torch-free core library (`roost_core`), GTest suite (`core_unit_tests`), and cross-language differential oracle (`roost_oracle`) from the optional LibTorch targets:
+
+```bash
+cmake -S cpp -B cpp/build-debug -DCMAKE_BUILD_TYPE=Debug
+cmake --build cpp/build-debug --target core_unit_tests -j
+ctest --test-dir cpp/build-debug -R core_unit_tests --output-on-failure
+```
+
+### Full C++ Engine Build (With LibTorch)
+
+When LibTorch is installed, pass `-DCMAKE_PREFIX_PATH` to also build the `roost` self-play/GTP executable and `nn_unit_tests` (for CPU-only LibTorch builds, also pass `-DCMAKE_CXX_FLAGS=-DUSE_CPU_ONLY`, as `NNEvaluator.h` defaults to CUDA):
+
+```bash
+cmake -S cpp -B cpp/build-release -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_PREFIX_PATH=/path/to/libtorch
+cmake --build cpp/build-release -j
+```
+
+### Python Test Suite (Including 1,000-Game C++↔Python Differential Fuzzer)
+
+After building `roost_oracle` (built automatically with `core_unit_tests`), run the full Python suite:
+
+```bash
+pytest -v tests/
+```
+
+---
+
+## Self-Play, Dataset Generation, & Training Pipeline
+
+1. **C++ Self-Play (writes Environmental Go SGF with `KM`, `CT`, `CD`, `CN`, `;B[zz]`/`;W[zz]`, `C[...]`, and exact `RE[B+X.X]`/`RE[W+X.X]`/`RE[0]`):**
+   ```bash
+   ./cpp/build-release/roost generate_data model.pt 1000 32 250 sgf_dir
+   # Or with Playout Cap Randomization:
+   ./cpp/build-release/roost generate_data_pcr model.pt 1000 96 100 600 sgf_dir
+   # Pass --no-randomize to keep fixed default komi/coupon settings.
+   ```
+
+2. **Convert SGF Logs to 4-Tuple Training Shards with 8-Fold Dihedral Augmentation:**
+   ```bash
+   python3 generate_data.py read_from_sgf sgf_dir shards/train.npy \
+     --min-playouts 600
+   ```
+   All 9 spatial planes and policy indices `0..80` are transformed across the 8 dihedral symmetries while `PASS` (`81`) and `COUPON` (`82`) remain strictly invariant.
+
+3. **Train Dual-Head ResNet & Export 3-Tuple TorchScript `.pt`:**
+   ```bash
+   python3 train_net.py \
+     --data-dir shards \
+     --save-name checkpoints/envgo_ \
+     --epochs 75 \
+     --batch-size 256 \
+     --lambda-score 0.5
+   ```
+   Optionally pass `--checkpoint checkpoints/envgo_0.pth` to resume from an existing checkpoint.
+
+---
+
+## GTP Extensions & Temperature / Thermograph Probing
+
+The C++ GTP v2 interface (`./roost gtp <model.pt> <playouts>`) supports:
+
+* `komi <float>` — Set komi (replaying compatible history if present).
+* `set_coupons <top> <step> <count>` — Configure the descending coupon stack.
+* `show_coupons` — Print `top <T> step <delta> remaining <N> diff <coupon_score_diff>`.
+* `play <b|w> <coord|pass|coupon|resign>` — Play a board move, pass, coupon, or resignation.
+* `genmove <b|w>` — Search and play the best move (returning `= COUPON` when taking a coupon).
+* `eval_state` — Non-mutating search reporting `= winrate <wr> score_mean <pts> best_move <MOVE>`.
+* `final_score` — Exact signed score (`= B+3.5`, `= W+1.5`, `= 0`, or `B+R`/`W+R` on resignation).
+* `protocol_version`, `name`, `version`, `clear_board`, `boardsize 9`, `list_commands`, `known_command`, `kgs-chat`, `quit`.
+
+### Probing Move Temperature & Thermograph Walls (`probe_temp.py`)
+
+`probe_temp.py` sweeps or binary-searches the starting coupon stack height `T` (with fine step `delta`, default `0.5`) and subtracts the exact discrete alternating-sum stack baseline $B(T, \delta, n)$ ($T/2$ for even stack parity, $(T + \delta)/2$ for odd stack parity):
+
+* Left wall (Black to move): $L(T) = \text{score}_B(T) - B(T, \delta, n)$
+* Right wall (White to move): $R(T) = \text{score}_W(T) + B(T, \delta, n)$
+
+```bash
+# Full thermograph sweep across T in [0, 15] with step 0.5:
+python3 probe_temp.py \
+  --engine-cmd "./cpp/build-release/roost gtp checkpoints/envgo_0.pt 250" \
+  --moves "B D4, W E5" \
+  --komi 7.5 \
+  --t-min 0 --t-max 15 --step 0.5
+
+# Fast binary search for Black and White switch temperatures (JSON output):
+python3 probe_temp.py \
+  --engine-cmd "./cpp/build-release/roost gtp checkpoints/envgo_0.pt 250" \
+  --moves "B D4, W E5" \
+  --komi 7.5 \
+  --binary-search --json
+```
+
+---
+
+## Code Style
+
+All C++20 code follows the [Google C++ Style Guide](https://google.github.io/styleguide/cppguide.html) (`cpp/.clang-format`, `cpp/.clang-tidy`), and all Python code follows the [Google Python Style Guide](https://google.github.io/styleguide/pyguide.html) (4-space indentation, 80-column limit, PEP 484 type annotations, Google docstrings, configured in `pyproject.toml`).

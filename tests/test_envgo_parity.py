@@ -2,6 +2,7 @@
 
 import json
 import math
+import os
 import pathlib
 import random
 import subprocess
@@ -17,12 +18,15 @@ _REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 def _find_oracle_binary() -> pathlib.Path:
     """Locates the most recently modified compiled C++ roost_oracle binary."""
-    candidates = [
-        _REPO_ROOT / "cpp" / "build-harness-debug" / "roost_oracle",
-        _REPO_ROOT / "cpp" / "build-debug" / "roost_oracle",
-        _REPO_ROOT / "cpp" / "build" / "roost_oracle",
-        _REPO_ROOT / "cpp" / "build-release" / "roost_oracle",
-    ]
+    env_override = os.environ.get("ROOST_ORACLE_BIN")
+    if env_override:
+        override_path = pathlib.Path(env_override)
+        if override_path.is_file():
+            return override_path
+        raise FileNotFoundError(
+            f"ROOST_ORACLE_BIN does not point to a file: {override_path}"
+        )
+    candidates = list((_REPO_ROOT / "cpp").glob("build*/roost_oracle"))
     existing = [path for path in candidates if path.is_file()]
     if not existing:
         raise FileNotFoundError(

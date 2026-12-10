@@ -18,6 +18,7 @@
 #include "game/Action.h"
 #include "game/GameState.h"
 #include "game/game_defs.h"
+#include "play/GTP.h"
 #include "play/Match.h"
 #include "player/AbstractPlayer.h"
 #include "player/Evaluator.h"
@@ -1099,6 +1100,128 @@ TEST(GameTest, MatchRandomizedEnvironmentStaysWithinConfiguredBounds) {
     EXPECT_EQ(sgf.find("+R]"), std::string::npos);
   }
   std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(GameTest, GtpHandlesEnvGoCommandsCouponsEvalStateAndFinalScore) {
+  class CouponThenPassEvaluator : public Evaluator {
+   public:
+    Evaluation Evaluate(const game::GameState& state) override {
+      std::vector<float> policy(game::kNumActions, 0.0f);
+      if (state.get_remaining_coupons() > 0) {
+        policy[game::kCouponActionIndex] = 1.0f;
+      } else {
+        policy[game::kPassActionIndex] = 1.0f;
+      }
+      return {policy, 0.5f, 3.0f / game::kScoreScale};
+    }
+  };
+
+  auto eval = std::make_shared<CouponThenPassEvaluator>();
+  auto engine = std::make_shared<MCTSPlayer>(eval, /*playouts=*/10,
+                                             /*eval_mode=*/true);
+  GTP gtp(engine);
+
+  std::istringstream in(
+      "protocol_version\n"
+      "name\n"
+      "known_command set_coupons\n"
+      "known_command nonexistent_cmd\n"
+      "boardsize 19\n"
+      "boardsize 9\n"
+      "komi 5.5\n"
+      "set_coupons 6.0 0.5 4\n"
+      "show_coupons\n"
+      "play b pass\n"
+      "10 play b coupon\n"
+      "show_coupons\n"
+      "genmove b\n"
+      "genmove w\n"
+      "show_coupons\n"
+      "eval_state\n"
+      "show_coupons\n"
+      "genmove b\n"
+      "genmove w\n"
+      "genmove b\n"
+      "genmove w\n"
+      "final_score\n"
+      "clear_board\n"
+      "komi 0\n"
+      "set_coupons 0 0.5 0\n"
+      "play b pass\n"
+      "play w pass\n"
+      "final_score\n"
+      "clear_board # reset with comment\n"
+      "play b pass\n"
+      "set_coupons 6.0 0.5 4\n"
+      "list_commands\n"
+      "kgs-chat game user wr\n"
+      "clear_board\n"
+      "komi -7.5\n"
+      "play b resign\n"
+      "final_score\n"
+      "unknown_cmd\n"
+      "quit\n");
+  std::ostringstream out;
+  std::ostringstream err;
+  gtp.run(in, out, err);
+
+  const std::string output = out.str();
+  // Parse double-newline-separated GTP responses in order.
+  std::vector<std::string> responses;
+  std::size_t start = 0;
+  while (start < output.size()) {
+    const std::size_t pos = output.find("\n\n", start);
+    if (pos == std::string::npos) {
+      break;
+    }
+    responses.push_back(output.substr(start, pos - start));
+    start = pos + 2;
+  }
+
+  ASSERT_EQ(responses.size(), 39U);
+  EXPECT_EQ(responses[0], "= 2");
+  EXPECT_EQ(responses[1], "= Roost-EnvGo");
+  EXPECT_EQ(responses[2], "= true");
+  EXPECT_EQ(responses[3], "= false");
+  EXPECT_EQ(responses[4], "? unacceptable size");
+  EXPECT_EQ(responses[5], "=");
+  EXPECT_EQ(responses[6], "=");
+  EXPECT_EQ(responses[7], "=");
+  EXPECT_EQ(responses[8], "= top 6 step 0.5 remaining 4 diff 0");
+  // PASS is illegal while positive coupons remain.
+  EXPECT_EQ(responses[9], "? illegal move");
+  // Command ID 10 echoed on play b coupon.
+  EXPECT_EQ(responses[10], "=10");
+  EXPECT_EQ(responses[11], "= top 5.5 step 0.5 remaining 3 diff 6");
+  // Wrong color to move (White's turn).
+  EXPECT_EQ(responses[12], "? wrong color to move");
+  EXPECT_EQ(responses[13], "= COUPON");
+  EXPECT_EQ(responses[14], "= top 5 step 0.5 remaining 2 diff 0.5");
+  // eval_state reports winrate, score_mean, and best_move without mutating.
+  EXPECT_NE(responses[15].find("= winrate "), std::string::npos);
+  EXPECT_NE(responses[15].find(" score_mean "), std::string::npos);
+  EXPECT_NE(responses[15].find(" best_move COUPON"), std::string::npos);
+  EXPECT_EQ(responses[16], "= top 5 step 0.5 remaining 2 diff 0.5");
+  // Finish remaining 2 coupons + 2 passes -> +6 - 5.5 + 5 - 4.5 - 5.5 = -4.5.
+  EXPECT_EQ(responses[17], "= COUPON");
+  EXPECT_EQ(responses[18], "= COUPON");
+  EXPECT_EQ(responses[19], "= PASS");
+  EXPECT_EQ(responses[20], "= PASS");
+  EXPECT_EQ(responses[21], "= W+4.5");
+  // Exact draw at komi 0 -> final_score = 0.
+  EXPECT_EQ(responses[27], "= 0");
+  // Comment-stripped clear_board + incompatible set_coupons after PASS.
+  EXPECT_EQ(responses[28], "=");
+  EXPECT_EQ(responses[29], "=");
+  EXPECT_EQ(responses[30],
+            "? cannot apply coupon stack to incompatible move history");
+  EXPECT_NE(responses[31].find("set_coupons"), std::string::npos);
+  EXPECT_NE(responses[31].find("eval_state"), std::string::npos);
+  EXPECT_NE(responses[32].find("score_mean"), std::string::npos);
+  // Black resignation even with negative komi -> final_score = W+R.
+  EXPECT_EQ(responses[36], "= W+R");
+  EXPECT_EQ(responses[37], "? unknown command");
+  EXPECT_EQ(responses[38], "=");
 }
 
 }  // namespace

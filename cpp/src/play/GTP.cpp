@@ -2,8 +2,13 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
+#include <cstddef>
 #include <exception>
+#include <iomanip>
+#include <ios>
 #include <iostream>
+#include <locale>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -16,73 +21,439 @@
 #include "game/game_defs.h"
 #include "player/AbstractPlayer.h"
 
-GTP::GTP(std::shared_ptr<AbstractPlayer> engine) : engine_(std::move(engine)) {}
+namespace {
 
-void GTP::run() {
+constexpr float kDefaultGtpKomi = 7.5f;
+constexpr float kScoreDrawEps = 1e-4f;
+
+const std::vector<std::string>& SupportedCommands() {
+  static const std::vector<std::string> kCommands = {
+      "boardsize",     "clear_board", "eval_state",    "final_score",
+      "genmove",       "kgs-chat",    "known_command", "komi",
+      "list_commands", "name",        "play",          "protocol_version",
+      "quit",          "set_coupons", "show_coupons",  "version",
+  };
+  return kCommands;
+}
+
+std::string FormatGtpFloat(float value) {
+  if (std::abs(value) < 1e-6f) {
+    return "0";
+  }
+  std::ostringstream oss;
+  oss.imbue(std::locale::classic());
+  oss << std::fixed << std::setprecision(4) << value;
+  std::string str = oss.str();
+  while (!str.empty() && str.back() == '0') {
+    str.pop_back();
+  }
+  if (!str.empty() && str.back() == '.') {
+    str.pop_back();
+  }
+  if (str == "-0" || str.empty()) {
+    return "0";
+  }
+  return str;
+}
+
+std::string FormatGtpScore(const game::GameState& state, bool resigned) {
+  if (resigned) {
+    return state.winner() == game::Color::kBlack ? "B+R" : "W+R";
+  }
+  const float score = state.score();
+  if (std::abs(score) <= kScoreDrawEps) {
+    return "0";
+  }
+  if (score > 0.0f) {
+    return "B+" + FormatGtpFloat(std::abs(score));
+  }
+  return "W+" + FormatGtpFloat(std::abs(score));
+}
+
+std::string FormatMoveToken(const game::Action& action) {
+  // Action::to_gtp_string() returns "= <TOKEN>\n".
+  std::string gtp = action.to_gtp_string();
+  if (gtp.size() >= 2 && gtp[0] == '=' && gtp[1] == ' ') {
+    gtp.erase(0, 2);
+  }
+  while (!gtp.empty() && (gtp.back() == '\n' || gtp.back() == '\r')) {
+    gtp.pop_back();
+  }
+  return gtp;
+}
+
+bool ParseColor(const std::string& token, game::Color* color) {
+  if (token == "b" || token == "black") {
+    *color = game::Color::kBlack;
+    return true;
+  }
+  if (token == "w" || token == "white") {
+    *color = game::Color::kWhite;
+    return true;
+  }
+  return false;
+}
+
+bool ParseStrictFloat(const std::string& token, float* out) {
   try {
-    game::GameState s(7.5f);
-    bool done = false;
-    std::string input_str;
-    std::string playout_log;
-    while (!done) {
-      std::cerr << s.to_string() << "\n";
-      if (!std::getline(std::cin, input_str)) {
-        break;
-      }
-      std::cerr << "received: " << input_str << '\n';
-      std::transform(
-          input_str.begin(), input_str.end(), input_str.begin(),
-          [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-      if (input_str == "genmove b") {
-        if (s.get_turn() != game::Color::kBlack) {
-          throw std::logic_error("invalid genmove turn");
-        }
-        const game::Action a = engine_->get_move(s, &playout_log);
-        std::cout << a.to_gtp_string() << '\n' << std::flush;
-        std::cerr << playout_log;
-        s.move(a);
-      } else if (input_str == "genmove w") {
-        if (s.get_turn() != game::Color::kWhite) {
-          throw std::logic_error("invalid genmove turn");
-        }
-        const game::Action a = engine_->get_move(s, &playout_log);
-        std::cout << a.to_gtp_string() << '\n' << std::flush;
-        std::cerr << playout_log;
-        s.move(a);
-      } else if (input_str.substr(0, 8) == "kgs-chat") {
-        std::istringstream ss(input_str);
-        std::string word;
-        std::vector<std::string> input_str_list;
-        while (ss >> word) {
-          input_str_list.push_back(word);
-        }
-        if (input_str_list.size() > 3 && input_str_list[3] == "wr") {
-          std::cout << "= winrate (for black) is " << engine_->get_wr(s) * 100
-                    << "\n\n"
-                    << std::flush;
-        } else {
-          std::cout << "= Roost GTP engine active.\n\n" << std::flush;
-        }
-      } else if (input_str.substr(0, 4) == "play") {
-        s.move(game::Action::from_action(input_str));
-        std::cout << "=\n\n" << std::flush;
-      } else if (input_str == "final_score") {
-        std::cout << ((s.score() > 0) ? "= B+0.5\n\n" : "= W+0.5\n\n")
-                  << std::flush;
-      } else if (input_str == "list_commands") {
-        std::cout << "= genmove\nkomi\nplay\nclear_board\nkgs-chat\n\n"
-                  << std::flush;
-      } else if (input_str == "quit") {
-        done = true;
-        std::cout << "=\n\n" << std::flush;
-      } else if (input_str == "clear_board") {
-        s = game::GameState(7.5f);
-        std::cout << "=\n\n" << std::flush;
-      } else {
-        std::cout << "=\n\n" << std::flush;
+    std::size_t pos = 0;
+    const float val = std::stof(token, &pos);
+    if (pos != token.size() || !std::isfinite(val)) {
+      return false;
+    }
+    *out = val;
+    return true;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
+bool ParseStrictInt(const std::string& token, int* out) {
+  try {
+    std::size_t pos = 0;
+    const int val = std::stoi(token, &pos);
+    if (pos != token.size()) {
+      return false;
+    }
+    *out = val;
+    return true;
+  } catch (const std::exception&) {
+    return false;
+  }
+}
+
+bool IsAllDigits(const std::string& token) {
+  return !token.empty() &&
+         std::all_of(token.begin(), token.end(),
+                     [](unsigned char ch) { return std::isdigit(ch) != 0; });
+}
+
+void WriteOk(std::ostream& out, const std::string& cmd_id,
+             const std::string& payload = {}) {
+  out << '=' << cmd_id;
+  if (!payload.empty()) {
+    out << ' ' << payload;
+  }
+  out << "\n\n" << std::flush;
+}
+
+void WriteErr(std::ostream& out, const std::string& cmd_id,
+              const std::string& message) {
+  out << '?' << cmd_id << ' ' << message << "\n\n" << std::flush;
+}
+
+bool RebuildState(float komi, const game::CouponConfig& coupons,
+                  const std::vector<game::Action>& history,
+                  game::GameState* rebuilt) {
+  game::GameState candidate(komi, coupons);
+  for (const game::Action& act : history) {
+    if (candidate.done() || act.get_color() != candidate.get_turn() ||
+        !candidate.is_legal_action(act)) {
+      return false;
+    }
+    candidate.move(act);
+  }
+  *rebuilt = std::move(candidate);
+  return true;
+}
+
+}  // namespace
+
+GTP::GTP(std::shared_ptr<AbstractPlayer> engine) : engine_(std::move(engine)) {
+  if (engine_ == nullptr) {
+    throw std::invalid_argument("GTP requires a non-null engine");
+  }
+}
+
+void GTP::run() { run(std::cin, std::cout, std::cerr); }
+
+void GTP::run(std::istream& in, std::ostream& out, std::ostream& err) {
+  float configured_komi = kDefaultGtpKomi;
+  game::CouponConfig configured_coupons{};
+  game::GameState state(configured_komi, configured_coupons);
+  std::vector<game::Action> history;
+  float last_wr = 0.5f;
+  float last_score_mean = 0.0f;
+
+  std::string raw_line;
+  std::string playout_log;
+  bool done = false;
+
+  while (!done && std::getline(in, raw_line)) {
+    // Strip GTP comments ('#') and carriage returns.
+    const std::size_t comment_pos = raw_line.find('#');
+    if (comment_pos != std::string::npos) {
+      raw_line.erase(comment_pos);
+    }
+    std::string normalized;
+    normalized.reserve(raw_line.size());
+    for (const unsigned char ch : raw_line) {
+      if (ch == '\t' || ch == '\r') {
+        normalized.push_back(' ');
+      } else if (ch >= 32 && ch != 127) {
+        normalized.push_back(static_cast<char>(std::tolower(ch)));
       }
     }
-  } catch (const std::exception& e) {
-    std::cerr << "Game crashed; error: " << e.what() << "\n";
+
+    std::istringstream iss(normalized);
+    std::vector<std::string> tokens;
+    std::string tok;
+    while (iss >> tok) {
+      tokens.push_back(tok);
+    }
+    if (tokens.empty()) {
+      continue;
+    }
+
+    std::string cmd_id;
+    std::size_t idx = 0;
+    if (IsAllDigits(tokens[0])) {
+      cmd_id = tokens[0];
+      idx = 1;
+      if (idx >= tokens.size()) {
+        continue;
+      }
+    }
+
+    const std::string& cmd = tokens[idx];
+    const std::size_t nargs = tokens.size() - idx - 1;
+    err << "received: " << normalized << '\n';
+
+    try {
+      if (cmd == "protocol_version") {
+        if (nargs != 0) {
+          WriteErr(out, cmd_id, "protocol_version takes no arguments");
+          continue;
+        }
+        WriteOk(out, cmd_id, "2");
+      } else if (cmd == "name") {
+        if (nargs != 0) {
+          WriteErr(out, cmd_id, "name takes no arguments");
+          continue;
+        }
+        WriteOk(out, cmd_id, "Roost-EnvGo");
+      } else if (cmd == "version") {
+        if (nargs != 0) {
+          WriteErr(out, cmd_id, "version takes no arguments");
+          continue;
+        }
+        WriteOk(out, cmd_id, "1.0");
+      } else if (cmd == "known_command") {
+        if (nargs != 1) {
+          WriteErr(out, cmd_id, "expected 1 argument");
+          continue;
+        }
+        const auto& cmds = SupportedCommands();
+        const bool known =
+            std::find(cmds.begin(), cmds.end(), tokens[idx + 1]) != cmds.end();
+        WriteOk(out, cmd_id, known ? "true" : "false");
+      } else if (cmd == "list_commands") {
+        if (nargs != 0) {
+          WriteErr(out, cmd_id, "list_commands takes no arguments");
+          continue;
+        }
+        std::string list_str;
+        const auto& cmds = SupportedCommands();
+        for (std::size_t i = 0; i < cmds.size(); ++i) {
+          if (i > 0) {
+            list_str.push_back('\n');
+          }
+          list_str += cmds[i];
+        }
+        WriteOk(out, cmd_id, list_str);
+      } else if (cmd == "boardsize") {
+        int size = 0;
+        if (nargs != 1 || !ParseStrictInt(tokens[idx + 1], &size)) {
+          WriteErr(out, cmd_id, "invalid boardsize");
+          continue;
+        }
+        if (size != game::kBoardSize) {
+          WriteErr(out, cmd_id, "unacceptable size");
+          continue;
+        }
+        history.clear();
+        state = game::GameState(configured_komi, configured_coupons);
+        engine_->reset();
+        last_wr = 0.5f;
+        last_score_mean = 0.0f;
+        WriteOk(out, cmd_id);
+      } else if (cmd == "clear_board") {
+        if (nargs != 0) {
+          WriteErr(out, cmd_id, "clear_board takes no arguments");
+          continue;
+        }
+        history.clear();
+        state = game::GameState(configured_komi, configured_coupons);
+        engine_->reset();
+        last_wr = 0.5f;
+        last_score_mean = 0.0f;
+        WriteOk(out, cmd_id);
+      } else if (cmd == "komi") {
+        float new_komi = 0.0f;
+        if (nargs != 1 || !ParseStrictFloat(tokens[idx + 1], &new_komi)) {
+          WriteErr(out, cmd_id, "invalid komi");
+          continue;
+        }
+        game::GameState rebuilt;
+        if (!RebuildState(new_komi, configured_coupons, history, &rebuilt)) {
+          WriteErr(out, cmd_id, "failed to apply komi to current game");
+          continue;
+        }
+        configured_komi = new_komi;
+        state = std::move(rebuilt);
+        engine_->reset();
+        last_wr = 0.5f;
+        last_score_mean = 0.0f;
+        WriteOk(out, cmd_id);
+      } else if (cmd == "set_coupons") {
+        float top = 0.0f;
+        float step = 0.0f;
+        int count = 0;
+        if (nargs != 3 || !ParseStrictFloat(tokens[idx + 1], &top) ||
+            !ParseStrictFloat(tokens[idx + 2], &step) ||
+            !ParseStrictInt(tokens[idx + 3], &count)) {
+          WriteErr(out, cmd_id,
+                   "usage: set_coupons <top_float> <step_float> <count_int>");
+          continue;
+        }
+        const game::CouponConfig next_cfg{top, step, count};
+        game::GameState rebuilt;
+        try {
+          if (!RebuildState(configured_komi, next_cfg, history, &rebuilt)) {
+            WriteErr(out, cmd_id,
+                     "cannot apply coupon stack to incompatible move history");
+            continue;
+          }
+        } catch (const std::invalid_argument& e) {
+          WriteErr(out, cmd_id, e.what());
+          continue;
+        }
+        configured_coupons = next_cfg;
+        state = std::move(rebuilt);
+        engine_->reset();
+        last_wr = 0.5f;
+        last_score_mean = 0.0f;
+        WriteOk(out, cmd_id);
+      } else if (cmd == "show_coupons") {
+        if (nargs != 0) {
+          WriteErr(out, cmd_id, "show_coupons takes no arguments");
+          continue;
+        }
+        const std::string payload =
+            "top " + FormatGtpFloat(state.get_top_coupon()) + " step " +
+            FormatGtpFloat(state.get_coupon_step()) + " remaining " +
+            std::to_string(state.get_remaining_coupons()) + " diff " +
+            FormatGtpFloat(state.get_coupon_score_diff());
+        WriteOk(out, cmd_id, payload);
+      } else if (cmd == "play") {
+        if (nargs != 2) {
+          WriteErr(out, cmd_id, "usage: play <b|w> <coord|pass|coupon|resign>");
+          continue;
+        }
+        const std::string action_cmd =
+            "play " + tokens[idx + 1] + " " + tokens[idx + 2];
+        const game::Action action = game::Action::from_action(action_cmd);
+        if (state.done()) {
+          WriteErr(out, cmd_id, "game is already finished");
+          continue;
+        }
+        if (action.get_color() != state.get_turn()) {
+          WriteErr(out, cmd_id, "wrong color to move");
+          continue;
+        }
+        if (!state.is_legal_action(action)) {
+          WriteErr(out, cmd_id, "illegal move");
+          continue;
+        }
+        state.move(action);
+        history.push_back(action);
+        WriteOk(out, cmd_id);
+      } else if (cmd == "genmove") {
+        game::Color requested = game::Color::kEmpty;
+        if (nargs != 1 || !ParseColor(tokens[idx + 1], &requested)) {
+          WriteErr(out, cmd_id, "usage: genmove <b|w>");
+          continue;
+        }
+        if (state.done()) {
+          WriteErr(out, cmd_id, "game is already finished");
+          continue;
+        }
+        if (requested != state.get_turn()) {
+          WriteErr(out, cmd_id, "wrong color to move");
+          continue;
+        }
+        playout_log.clear();
+        const game::Action action = engine_->get_move(state, &playout_log);
+        last_wr = engine_->get_wr(state);
+        last_score_mean = engine_->get_score_mean(state);
+        err << playout_log;
+        state.move(action);
+        history.push_back(action);
+        WriteOk(out, cmd_id, FormatMoveToken(action));
+      } else if (cmd == "eval_state") {
+        if (nargs != 0) {
+          WriteErr(out, cmd_id, "eval_state takes no arguments");
+          continue;
+        }
+        if (state.done()) {
+          float term_wr = 0.5f;
+          if (state.winner() == game::Color::kBlack) {
+            term_wr = 1.0f;
+          } else if (state.winner() == game::Color::kWhite) {
+            term_wr = 0.0f;
+          }
+          const bool resigned =
+              !history.empty() &&
+              history.back().get_type() == game::ActionType::kResign;
+          float term_score = state.score();
+          if (resigned) {
+            term_score = (state.winner() == game::Color::kBlack) ? 1.0f : -1.0f;
+          }
+          last_wr = term_wr;
+          last_score_mean = term_score;
+          WriteOk(out, cmd_id,
+                  "winrate " + FormatGtpFloat(term_wr) + " score_mean " +
+                      FormatGtpFloat(term_score) + " best_move NONE");
+        } else {
+          playout_log.clear();
+          const game::Action best = engine_->get_move(state, &playout_log);
+          last_wr = engine_->get_wr(state);
+          last_score_mean = engine_->get_score_mean(state);
+          err << playout_log;
+          WriteOk(out, cmd_id,
+                  "winrate " + FormatGtpFloat(last_wr) + " score_mean " +
+                      FormatGtpFloat(last_score_mean) + " best_move " +
+                      FormatMoveToken(best));
+        }
+      } else if (cmd == "final_score") {
+        if (nargs != 0) {
+          WriteErr(out, cmd_id, "final_score takes no arguments");
+          continue;
+        }
+        const bool resigned = !history.empty() && history.back().get_type() ==
+                                                      game::ActionType::kResign;
+        WriteOk(out, cmd_id, FormatGtpScore(state, resigned));
+      } else if (cmd == "kgs-chat") {
+        if (nargs >= 3 &&
+            (tokens[idx + 3] == "wr" || tokens[idx + 3] == "score")) {
+          WriteOk(out, cmd_id,
+                  "winrate (for black) is " + FormatGtpFloat(last_wr * 100.0f) +
+                      "% score_mean is " + FormatGtpFloat(last_score_mean));
+        } else {
+          WriteOk(out, cmd_id, "Roost EnvGo GTP engine active.");
+        }
+      } else if (cmd == "quit") {
+        if (nargs != 0) {
+          WriteErr(out, cmd_id, "quit takes no arguments");
+          continue;
+        }
+        done = true;
+        WriteOk(out, cmd_id);
+      } else {
+        WriteErr(out, cmd_id, "unknown command");
+      }
+    } catch (const std::exception& e) {
+      WriteErr(out, cmd_id, e.what());
+    }
   }
 }

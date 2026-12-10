@@ -1,0 +1,620 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Roost — Environmental Go Live Board</title>
+  <style>
+    :root {
+      --bg: #15181e;
+      --panel: #1f242d;
+      --panel-border: #313846;
+      --text: #e8ecf2;
+      --muted: #98a2b3;
+      --accent: #f59e0b;
+      --accent-hover: #fbbf24;
+      --wood-1: #e4b56d;
+      --wood-2: #d49d4f;
+      --danger: #ef4444;
+      --ok: #22c55e;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    header {
+      max-width: 1080px;
+      margin: 0 auto 16px auto;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    header h1 {
+      margin: 0;
+      font-size: 1.35rem;
+      letter-spacing: 0.01em;
+    }
+    .badge {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 0.8rem;
+      background: #283040;
+      color: var(--muted);
+    }
+    .layout {
+      max-width: 1080px;
+      margin: 0 auto;
+      display: grid;
+      grid-template-columns: minmax(360px, 520px) minmax(300px, 1fr);
+      gap: 20px;
+      align-items: start;
+    }
+    @media (max-width: 820px) {
+      .layout { grid-template-columns: 1fr; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--panel-border);
+      border-radius: 12px;
+      padding: 16px;
+    }
+    .board-wrap {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+    }
+    svg#goban {
+      width: 100%;
+      max-width: 480px;
+      height: auto;
+      border-radius: 8px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+      user-select: none;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      width: 100%;
+      justify-content: center;
+    }
+    button {
+      border: 1px solid var(--panel-border);
+      background: #2a3140;
+      color: var(--text);
+      padding: 8px 13px;
+      border-radius: 8px;
+      font-size: 0.88rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s, transform 0.08s;
+    }
+    button:hover:not(:disabled) { background: #364054; }
+    button:active:not(:disabled) { transform: translateY(1px); }
+    button:disabled { opacity: 0.42; cursor: not-allowed; }
+    button.primary {
+      background: var(--accent);
+      color: #18140d;
+      border-color: var(--accent);
+    }
+    button.primary:hover:not(:disabled) { background: var(--accent-hover); }
+    .status-bar {
+      width: 100%;
+      padding: 9px 12px;
+      border-radius: 8px;
+      background: #171b22;
+      font-size: 0.9rem;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
+    .side-col { display: flex; flex-direction: column; gap: 14px; }
+    .section-title {
+      margin: 0 0 10px 0;
+      font-size: 0.95rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+    }
+    .coupon-top-btn {
+      width: 100%;
+      padding: 14px 16px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #f59e0b, #d97706);
+      color: #1a1306;
+      border: 2px solid #fde68a;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 1rem;
+      font-weight: 700;
+      margin-bottom: 10px;
+    }
+    .coupon-top-btn:hover:not(:disabled) {
+      background: linear-gradient(135deg, #fbbf24, #f59e0b);
+    }
+    .coupon-stack-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      min-height: 34px;
+      margin-bottom: 12px;
+    }
+    .coupon-chip {
+      padding: 4px 9px;
+      border-radius: 6px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      background: #283040;
+      border: 1px solid #3c465a;
+      color: var(--text);
+    }
+    .coupon-chip.top {
+      background: rgba(245, 158, 11, 0.18);
+      border-color: var(--accent);
+      color: #fcd34d;
+    }
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+    }
+    .stat-box {
+      background: #171b22;
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+    .stat-label { font-size: 0.75rem; color: var(--muted); }
+    .stat-value { font-size: 1rem; font-weight: 700; margin-top: 2px; }
+    .eval-bar-outer {
+      width: 100%;
+      height: 12px;
+      border-radius: 6px;
+      background: #e5e7eb;
+      overflow: hidden;
+      margin: 8px 0;
+      border: 1px solid var(--panel-border);
+    }
+    .eval-bar-black {
+      height: 100%;
+      background: #111827;
+      transition: width 0.25s ease;
+    }
+    .eval-meta {
+      display: flex;
+      justify-content: space-between;
+      font-size: 0.86rem;
+      color: var(--muted);
+    }
+    .new-game-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .field label {
+      display: block;
+      font-size: 0.76rem;
+      color: var(--muted);
+      margin-bottom: 3px;
+    }
+    .field input, .field select {
+      width: 100%;
+      padding: 6px 8px;
+      border-radius: 6px;
+      border: 1px solid var(--panel-border);
+      background: #15181e;
+      color: var(--text);
+      font-size: 0.88rem;
+    }
+    .history-box {
+      max-height: 150px;
+      overflow-y: auto;
+      background: #171b22;
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.8rem;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      color: #cbd5e1;
+    }
+    .error-msg {
+      color: #fca5a5;
+      font-size: 0.85rem;
+      min-height: 18px;
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Roost — Environmental Go (9×9)</h1>
+    <span class="badge" id="engineBadge">Connecting...</span>
+  </header>
+
+  <div class="layout">
+    <div class="card board-wrap">
+      <div class="status-bar">
+        <strong id="turnText">Loading...</strong>
+        <span id="lastMoveText" style="color: var(--muted);">Last: none</span>
+      </div>
+      <svg id="goban" viewBox="0 0 460 460" aria-label="9x9 Go Board"></svg>
+      <div class="error-msg" id="errorMsg"></div>
+      <div class="controls">
+        <button id="passBtn" onclick="sendMove('PASS')">Pass</button>
+        <button id="undoBtn" onclick="doAction('/api/undo')">Undo</button>
+        <button id="evalBtn" onclick="doAction('/api/eval')">Eval</button>
+        <button id="probeBtn" onclick="doProbeTemp()">Probe Temp</button>
+        <button id="resignBtn" onclick="sendMove('RESIGN')">Resign</button>
+      </div>
+    </div>
+
+    <div class="side-col">
+      <div class="card">
+        <h2 class="section-title">Live Coupon Stack</h2>
+        <button id="takeCouponBtn" class="coupon-top-btn" onclick="sendMove('COUPON')">
+          <span id="topCouponLabel">Take Top Coupon</span>
+          <span id="topCouponValue">+0.0 pts</span>
+        </button>
+        <div class="coupon-stack-list" id="couponList"></div>
+        <div class="stats-grid">
+          <div class="stat-box">
+            <div class="stat-label">Remaining / Step</div>
+            <div class="stat-value" id="remainingText">0 / 0.5</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">Coupon Diff (B − W)</div>
+            <div class="stat-value" id="couponDiffText">0</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">Black / White Coupons</div>
+            <div class="stat-value" id="bwCouponsText">0 / 0</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-label">Komi / Score</div>
+            <div class="stat-value" id="komiScoreText">7.5 / —</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 class="section-title">Engine Evaluation &amp; Temperature</h2>
+        <div class="eval-bar-outer">
+          <div class="eval-bar-black" id="evalBar" style="width: 50%;"></div>
+        </div>
+        <div class="eval-meta">
+          <span id="evalWrText">Black Winrate: —</span>
+          <span id="evalScoreText">Score Mean: —</span>
+        </div>
+        <div class="eval-meta" style="margin-top: 6px;">
+          <span id="evalBestText">Best Move: —</span>
+          <span id="tempText">Temp T*: —</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 class="section-title">Move History</h2>
+        <div class="history-box" id="historyBox">No moves yet.</div>
+      </div>
+
+      <div class="card">
+        <h2 class="section-title">New Game Setup</h2>
+        <div class="new-game-grid">
+          <div class="field">
+            <label for="humanColor">You Play</label>
+            <select id="humanColor">
+              <option value="b">Black (first)</option>
+              <option value="w">White</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="komiInput">Komi</label>
+            <input id="komiInput" type="number" step="0.5" value="7.5">
+          </div>
+          <div class="field">
+            <label for="topCouponInput">Top Coupon</label>
+            <input id="topCouponInput" type="number" step="0.5" min="0" value="12">
+          </div>
+          <div class="field">
+            <label for="stepInput">Coupon Step</label>
+            <input id="stepInput" type="number" step="0.5" min="0" value="0.5">
+          </div>
+          <div class="field">
+            <label for="countInput">Coupon Count (0–64)</label>
+            <input id="countInput" type="number" step="1" min="0" max="64" value="24">
+          </div>
+        </div>
+        <button class="primary" style="width: 100%;" onclick="startNewGame()">
+          Start New Environmental Go Game
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const COLS = ["A", "B", "C", "D", "E", "F", "G", "H", "J"];
+    const STAR_POINTS = new Set(["2,2", "2,6", "4,4", "6,2", "6,6"]);
+    let currentState = null;
+    let busy = false;
+
+    function fmtNum(v) {
+      const rounded = Math.round(v * 1000) / 1000;
+      return Object.is(rounded, -0) ? "0" : String(rounded);
+    }
+
+    function setError(msg) {
+      document.getElementById("errorMsg").textContent = msg || "";
+    }
+
+    function setBusy(flag) {
+      busy = flag;
+      const ids = ["passBtn", "undoBtn", "evalBtn", "probeBtn", "resignBtn", "takeCouponBtn"];
+      for (const id of ids) {
+        const el = document.getElementById(id);
+        if (el) el.disabled = flag;
+      }
+      if (!flag && currentState) updateButtons(currentState);
+    }
+
+    function updateButtons(st) {
+      const humanTurn = !st.done && st.turn === st.human_color;
+      document.getElementById("takeCouponBtn").disabled = !humanTurn || st.remaining_coupons <= 0;
+      document.getElementById("passBtn").disabled = !humanTurn || !st.pass_legal;
+      document.getElementById("resignBtn").disabled = !humanTurn;
+      document.getElementById("undoBtn").disabled = !st.can_undo;
+    }
+
+    function renderBoard(st) {
+      const svg = document.getElementById("goban");
+      const pad = 46;
+      const cell = 46;
+      let html = `
+        <defs>
+          <linearGradient id="wood" x1="0" y1="0" x2="1" y2="1">
+            <stop offset="0%" stop-color="#e7bb74"/>
+            <stop offset="100%" stop-color="#ce9446"/>
+          </linearGradient>
+          <radialGradient id="bStone" cx="35%" cy="30%" r="70%">
+            <stop offset="0%" stop-color="#4b5563"/>
+            <stop offset="55%" stop-color="#111827"/>
+            <stop offset="100%" stop-color="#030712"/>
+          </radialGradient>
+          <radialGradient id="wStone" cx="35%" cy="30%" r="70%">
+            <stop offset="0%" stop-color="#ffffff"/>
+            <stop offset="70%" stop-color="#e5e7eb"/>
+            <stop offset="100%" stop-color="#cbd5e1"/>
+          </radialGradient>
+        </defs>
+        <rect x="0" y="0" width="460" height="460" rx="8" fill="url(#wood)"/>
+      `;
+
+      for (let i = 0; i < 9; i++) {
+        const pos = pad + i * cell;
+        html += `<line x1="${pad}" y1="${pos}" x2="${pad + 8 * cell}" y2="${pos}" stroke="#3b260c" stroke-width="1.2"/>`;
+        html += `<line x1="${pos}" y1="${pad}" x2="${pos}" y2="${pad + 8 * cell}" stroke="#3b260c" stroke-width="1.2"/>`;
+        const rowLabel = 9 - i;
+        html += `<text x="19" y="${pos + 4}" text-anchor="middle" font-size="13" font-weight="600" fill="#3b260c">${rowLabel}</text>`;
+        html += `<text x="441" y="${pos + 4}" text-anchor="middle" font-size="13" font-weight="600" fill="#3b260c">${rowLabel}</text>`;
+        html += `<text x="${pos}" y="22" text-anchor="middle" font-size="13" font-weight="600" fill="#3b260c">${COLS[i]}</text>`;
+        html += `<text x="${pos}" y="446" text-anchor="middle" font-size="13" font-weight="600" fill="#3b260c">${COLS[i]}</text>`;
+      }
+
+      for (const sp of STAR_POINTS) {
+        const [r, c] = sp.split(",").map(Number);
+        html += `<circle cx="${pad + c * cell}" cy="${pad + r * cell}" r="3.6" fill="#3b260c"/>`;
+      }
+
+      const lastRow = st.last_move_xy ? st.last_move_xy[0] : -1;
+      const lastCol = st.last_move_xy ? st.last_move_xy[1] : -1;
+      const koRow = st.ko_point ? st.ko_point[0] : -1;
+      const koCol = st.ko_point ? st.ko_point[1] : -1;
+
+      for (let r = 0; r < 9; r++) {
+        for (let c = 0; c < 9; c++) {
+          const cx = pad + c * cell;
+          const cy = pad + r * cell;
+          const stone = st.board[r][c];
+          if (stone === 1) {
+            html += `<circle cx="${cx}" cy="${cy}" r="19.5" fill="url(#bStone)" stroke="#030712" stroke-width="1"/>`;
+            if (r === lastRow && c === lastCol) {
+              html += `<circle cx="${cx}" cy="${cy}" r="6.5" fill="none" stroke="#f59e0b" stroke-width="2.4"/>`;
+            }
+          } else if (stone === -1) {
+            html += `<circle cx="${cx}" cy="${cy}" r="19.5" fill="url(#wStone)" stroke="#94a3b8" stroke-width="1"/>`;
+            if (r === lastRow && c === lastCol) {
+              html += `<circle cx="${cx}" cy="${cy}" r="6.5" fill="none" stroke="#d97706" stroke-width="2.4"/>`;
+            }
+          } else {
+            if (r === koRow && c === koCol) {
+              html += `<rect x="${cx - 6}" y="${cy - 6}" width="12" height="12" fill="none" stroke="#ef4444" stroke-width="2"/>`;
+            }
+            const coord = `${COLS[c]}${9 - r}`;
+            html += `<circle cx="${cx}" cy="${cy}" r="19" fill="transparent" style="cursor:pointer;" onclick="sendMove('${coord}')"/>`;
+          }
+        }
+      }
+      svg.innerHTML = html;
+    }
+
+    function renderState(st) {
+      currentState = st;
+      document.getElementById("engineBadge").textContent = st.engine_label;
+      if (st.done) {
+        document.getElementById("turnText").textContent = `Game Over — Result: ${st.result_text}`;
+      } else {
+        const who = st.turn === "b" ? "Black (●)" : "White (○)";
+        const whose = st.turn === st.human_color ? "Your turn" : "Bot thinking...";
+        document.getElementById("turnText").textContent = `${who} — ${whose}`;
+      }
+      document.getElementById("lastMoveText").textContent =
+        st.last_move ? `Last: ${st.last_move}` : "Last: none";
+
+      renderBoard(st);
+
+      const topVal = st.remaining_coupons > 0 ? `+${fmtNum(st.top_coupon)} pts` : "Empty";
+      document.getElementById("topCouponLabel").textContent =
+        st.remaining_coupons > 0 ? "Take Top Coupon" : "Coupon Stack Empty";
+      document.getElementById("topCouponValue").textContent = topVal;
+
+      const listEl = document.getElementById("couponList");
+      if (st.coupon_stack_preview.length === 0) {
+        const emptyMsg = st.done
+          ? "No coupons remaining — game over."
+          : "No coupons remaining — PASS is now legal.";
+        listEl.innerHTML = `<span style="color:var(--muted);font-size:0.84rem;">${emptyMsg}</span>`;
+      } else {
+        let chips = st.coupon_stack_preview.map((v, idx) =>
+          `<span class="coupon-chip ${idx === 0 ? "top" : ""}">${fmtNum(v)}</span>`
+        ).join("");
+        if (st.remaining_coupons > st.coupon_stack_preview.length) {
+          chips += `<span class="coupon-chip">+${st.remaining_coupons - st.coupon_stack_preview.length} more</span>`;
+        }
+        listEl.innerHTML = chips;
+      }
+
+      document.getElementById("remainingText").textContent =
+        `${st.remaining_coupons} / ${fmtNum(st.coupon_step)}`;
+      const diff = st.coupon_score_diff;
+      document.getElementById("couponDiffText").textContent =
+        Math.abs(diff) < 1e-6 ? "0 (even)" : (diff > 0 ? `B +${fmtNum(diff)}` : `W +${fmtNum(-diff)}`);
+      document.getElementById("bwCouponsText").textContent =
+        `B ${fmtNum(st.black_coupon_sum)} / W ${fmtNum(st.white_coupon_sum)}`;
+      const liveScore = Math.abs(st.current_score) < 1e-4
+        ? "0"
+        : (st.current_score > 0 ? `B+${fmtNum(st.current_score)}` : `W+${fmtNum(-st.current_score)}`);
+      document.getElementById("komiScoreText").textContent =
+        `${fmtNum(st.komi)} / ${st.done ? st.result_text : liveScore}`;
+
+      if (st.last_eval) {
+        const pct = Math.max(0, Math.min(100, st.last_eval.winrate * 100));
+        document.getElementById("evalBar").style.width = `${pct.toFixed(1)}%`;
+        document.getElementById("evalWrText").textContent = `Black Winrate: ${pct.toFixed(1)}%`;
+        const sc = st.last_eval.score_mean;
+        const scMag = fmtNum(Math.abs(sc));
+        const scText = scMag === "0" ? "0" : (sc > 0 ? `+${scMag}` : `-${scMag}`);
+        document.getElementById("evalScoreText").textContent =
+          `Score Mean: ${scText}`;
+        document.getElementById("evalBestText").textContent =
+          `Best Move: ${st.last_eval.best_move}`;
+      } else {
+        document.getElementById("evalBar").style.width = "50%";
+        document.getElementById("evalWrText").textContent = "Black Winrate: —";
+        document.getElementById("evalScoreText").textContent = "Score Mean: —";
+        document.getElementById("evalBestText").textContent = "Best Move: —";
+      }
+
+      const histEl = document.getElementById("historyBox");
+      if (st.history.length === 0) {
+        histEl.textContent = "No moves yet.";
+      } else {
+        histEl.textContent = st.history
+          .map((item, idx) => `${idx + 1}. ${item}`)
+          .join("\n");
+        histEl.scrollTop = histEl.scrollHeight;
+      }
+      updateButtons(st);
+    }
+
+    async function apiCall(path, body = {}) {
+      const resp = await fetch(path, {
+        method: path === "/api/state" ? "GET" : "POST",
+        headers: { "Content-Type": "application/json" },
+        body: path === "/api/state" ? undefined : JSON.stringify(body),
+      });
+      const data = await resp.json();
+      if (!resp.ok || data.error) {
+        throw new Error(data.error || `HTTP ${resp.status}`);
+      }
+      return data;
+    }
+
+    async function refreshState() {
+      const st = await apiCall("/api/state");
+      document.getElementById("humanColor").value = st.human_color;
+      document.getElementById("komiInput").value = st.komi;
+      document.getElementById("topCouponInput").value = st.initial_top_coupon;
+      document.getElementById("stepInput").value = st.initial_coupon_step;
+      document.getElementById("countInput").value = st.initial_num_coupons;
+      renderState(st);
+    }
+
+    async function sendMove(moveTok) {
+      if (busy || !currentState || currentState.done) return;
+      if (currentState.turn !== currentState.human_color) return;
+      setError("");
+      setBusy(true);
+      try {
+        const st = await apiCall("/api/move", { move: moveTok });
+        renderState(st);
+      } catch (err) {
+        setError(err.message);
+      } finally {
+        setBusy(false);
+      }
+    }
+
+    async function doAction(path) {
+      if (busy) return;
+      setError("");
+      setBusy(true);
+      try {
+        const st = await apiCall(path, {});
+        renderState(st);
+      } catch (err) {
+        setError(err.message);
+      } finally {
+        setBusy(false);
+      }
+    }
+
+    async function doProbeTemp() {
+      if (busy) return;
+      setError("");
+      setBusy(true);
+      document.getElementById("tempText").textContent = "Temp T*: probing...";
+      try {
+        const data = await apiCall("/api/probe_temp", {});
+        document.getElementById("tempText").textContent =
+          `Temp T*: ${fmtNum(data.estimated_temperature)} (B=${fmtNum(data.black_temperature)}, W=${fmtNum(data.white_temperature)})`;
+      } catch (err) {
+        document.getElementById("tempText").textContent = "Temp T*: —";
+        setError(err.message);
+      } finally {
+        setBusy(false);
+      }
+    }
+
+    async function startNewGame() {
+      if (busy) return;
+      setError("");
+      setBusy(true);
+      try {
+        const st = await apiCall("/api/new_game", {
+          human_color: document.getElementById("humanColor").value,
+          komi: parseFloat(document.getElementById("komiInput").value),
+          top_coupon: parseFloat(document.getElementById("topCouponInput").value),
+          coupon_step: parseFloat(document.getElementById("stepInput").value),
+          num_coupons: parseInt(document.getElementById("countInput").value, 10),
+        });
+        document.getElementById("tempText").textContent = "Temp T*: —";
+        renderState(st);
+      } catch (err) {
+        setError(err.message);
+      } finally {
+        setBusy(false);
+      }
+    }
+
+    refreshState().catch((err) => setError(err.message));
+  </script>
+</body>
+</html>

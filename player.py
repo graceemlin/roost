@@ -40,12 +40,25 @@ class InputPlayer(Player):
     def get_move(self, state: game.Game) -> game.Action:
         """Prompts until a valid legal action is entered."""
         while True:
-            tokens = input().split(" ")
-            if tokens[0] == "PASS":
-                return game.Action(self.color, macros.PASS)
-            if tokens[0] == "RESIGN":
+            tokens = input().strip().split()
+            if not tokens:
+                continue
+            cmd = tokens[0].upper()
+            if cmd == "PASS":
+                candidate = game.Action(self.color, macros.PASS)
+                if not state.is_legal_action(candidate):
+                    print("pass is illegal while positive coupons remain")
+                    continue
+                return candidate
+            if cmd == "COUPON":
+                candidate = game.Action(self.color, macros.COUPON)
+                if not state.is_legal_action(candidate):
+                    print("no coupons remaining")
+                    continue
+                return candidate
+            if cmd == "RESIGN":
                 return game.Action(self.color, macros.RESIGN)
-            if tokens[0] == "PLAY":
+            if cmd == "PLAY":
                 if len(tokens) < 3:
                     print("bad format, try again")
                     continue

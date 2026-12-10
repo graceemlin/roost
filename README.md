@@ -119,11 +119,30 @@ The C++ GTP v2 interface (`./roost gtp <model.pt> <playouts>`) supports:
 * `komi <float>` — Set komi (replaying compatible history if present).
 * `set_coupons <top> <step> <count>` — Configure the descending coupon stack.
 * `show_coupons` — Print `top <T> step <delta> remaining <N> diff <coupon_score_diff>`.
+* `showboard` — Render the 9×9 ASCII Goban (with last-move `(X)`/`(O)` marker) alongside a live Environmental Go coupon stack, coupon score diff, and engine evaluation panel.
 * `play <b|w> <coord|pass|coupon|resign>` — Play a board move, pass, coupon, or resignation.
 * `genmove <b|w>` — Search and play the best move (returning `= COUPON` when taking a coupon).
 * `eval_state` — Non-mutating search reporting `= winrate <wr> score_mean <pts> best_move <MOVE>`.
 * `final_score` — Exact signed score (`= B+3.5`, `= W+1.5`, `= 0`, or `B+R`/`W+R` on resignation).
 * `protocol_version`, `name`, `version`, `clear_board`, `boardsize 9`, `list_commands`, `known_command`, `kgs-chat`, `quit`.
+
+### Playing Live Against Roost (`play_envgo.py`)
+
+`play_envgo.py` provides a live 9×9 board display paired with an updating **Coupon Stack Panel** (top coupon card, upcoming stack values, Black/White coupon totals, coupon diff, winrate gauge, and move history), supporting either the compiled C++ GTP engine (`--engine-cmd`) or the built-in Python MCTS fallback:
+
+```bash
+# Live terminal board + coupon stack panel (drives C++ GTP engine):
+python3 play_envgo.py \
+  --engine-cmd "./cpp/build-release/roost gtp checkpoints/envgo_0.pt 400" \
+  --komi 7.5 --top-coupon 12 --coupon-step 0.5 --num-coupons 24
+
+# Local interactive browser Goban + clickable Coupon Stack Panel (--web):
+python3 play_envgo.py --web \
+  --engine-cmd "./cpp/build-release/roost gtp checkpoints/envgo_0.pt 400"
+
+# Omit --engine-cmd to play immediately with the built-in Python MCTS fallback:
+python3 play_envgo.py --playouts 60
+```
 
 ### Probing Move Temperature & Thermograph Walls (`probe_temp.py`)
 

@@ -1224,4 +1224,130 @@ TEST(GameTest, GtpHandlesEnvGoCommandsCouponsEvalStateAndFinalScore) {
   EXPECT_EQ(responses[38], "=");
 }
 
+TEST(GameTest, GtpShowboardUpdatesLiveWithStonesAndCouponStack) {
+  class ScriptedBoardEvaluator : public Evaluator {
+   public:
+    Evaluation Evaluate(const game::GameState& state) override {
+      std::vector<float> policy(game::kNumActions, 0.0f);
+      if (state.get_remaining_coupons() > 0) {
+        policy[game::kCouponActionIndex] = 1.0f;
+      } else {
+        policy[game::kPassActionIndex] = 1.0f;
+      }
+      return {policy, 0.25f, 2.5f / game::kScoreScale};
+    }
+  };
+
+  auto eval = std::make_shared<ScriptedBoardEvaluator>();
+  auto engine = std::make_shared<MCTSPlayer>(eval, /*playouts=*/8,
+                                             /*eval_mode=*/true);
+  GTP gtp(engine);
+
+  std::istringstream in(
+      "known_command showboard\n"
+      "komi 5.5\n"
+      "set_coupons 6.0 0.5 4\n"
+      "42 showboard\n"
+      "play b e5\n"
+      "showboard\n"
+      "genmove w\n"
+      "showboard\n"
+      "play b j5\n"
+      "showboard\n"
+      "showboard extra_arg\n"
+      "play w resign\n"
+      "showboard\n"
+      "clear_board\n"
+      "showboard\n"
+      "quit\n");
+  std::ostringstream out;
+  std::ostringstream err;
+  gtp.run(in, out, err);
+
+  const std::string output = out.str();
+  std::vector<std::string> responses;
+  std::size_t start = 0;
+  while (start < output.size()) {
+    const std::size_t pos = output.find("\n\n", start);
+    if (pos == std::string::npos) {
+      break;
+    }
+    responses.push_back(output.substr(start, pos - start));
+    start = pos + 2;
+  }
+
+  ASSERT_EQ(responses.size(), 16U);
+  EXPECT_EQ(responses[0], "= true");
+
+  // Initial board with numeric GTP id, aligned pipe columns, and 4 coupons.
+  EXPECT_EQ(responses[3].rfind("=42 \n    A B C D E F G H J    |", 0), 0U);
+  EXPECT_NE(responses[3].find("Coupons:   4 left (step 0.5)"),
+            std::string::npos);
+  EXPECT_NE(responses[3].find("Stack:     [6] 5.5 5 4.5"), std::string::npos);
+  EXPECT_NE(responses[3].find("PASS:      disabled"), std::string::npos);
+  {
+    std::istringstream lines(responses[3]);
+    std::string line;
+    std::getline(lines, line);  // "=42 "
+    std::getline(lines, line);  // header
+    const std::size_t header_pipe = line.find('|');
+    ASSERT_NE(header_pipe, std::string::npos);
+    for (int row = 0; row < game::kBoardSize; ++row) {
+      ASSERT_TRUE(std::getline(lines, line));
+      EXPECT_EQ(line.find('|'), header_pipe);
+    }
+  }
+
+  // After Black plays E5: stone highlighted as (X) and White to move.
+  EXPECT_NE(responses[5].find("(X)"), std::string::npos);
+  EXPECT_NE(responses[5].find("Turn:      White (O)"), std::string::npos);
+  EXPECT_NE(responses[5].find("Last move: B E5"), std::string::npos);
+
+  // After White genmove COUPON: stack decremented to [5.5] 5 4.5, diff W +6,
+  // eval stats populated live.
+  EXPECT_EQ(responses[6], "= COUPON");
+  EXPECT_NE(responses[7].find("Coupons:   3 left (step 0.5)"),
+            std::string::npos);
+  EXPECT_NE(responses[7].find("Stack:     [5.5] 5 4.5"), std::string::npos);
+  EXPECT_NE(responses[7].find("Diff:      W +6"), std::string::npos);
+  EXPECT_NE(responses[7].find("Last move: W COUPON"), std::string::npos);
+  EXPECT_NE(responses[7].find("Eval:      B "), std::string::npos);
+
+  // After manual play B J5: stale eval cleared and right-edge (X) keeps pipe
+  // aligned across all rows.
+  EXPECT_NE(responses[9].find("Last move: B J5"), std::string::npos);
+  EXPECT_NE(responses[9].find("(X) 5 |"), std::string::npos);
+  EXPECT_NE(responses[9].find("Eval:      (run eval_state or genmove)"),
+            std::string::npos);
+  {
+    std::istringstream lines(responses[9]);
+    std::string line;
+    std::getline(lines, line);  // "= "
+    std::getline(lines, line);  // header
+    const std::size_t header_pipe = line.find('|');
+    ASSERT_NE(header_pipe, std::string::npos);
+    for (int row = 0; row < game::kBoardSize; ++row) {
+      ASSERT_TRUE(std::getline(lines, line));
+      EXPECT_EQ(line.find('|'), header_pipe);
+    }
+  }
+
+  // Extra argument rejected cleanly.
+  EXPECT_EQ(responses[10], "? showboard takes no arguments");
+
+  // After White resigns: game over and PASS marked n/a.
+  EXPECT_NE(responses[12].find("Turn:      Game Over (B+R)"),
+            std::string::npos);
+  EXPECT_NE(responses[12].find("PASS:      n/a (game over)"),
+            std::string::npos);
+
+  // After clear_board: board and stack reset cleanly.
+  EXPECT_NE(responses[14].find(" 5  . . . . + . . . .  5 |"),
+            std::string::npos);
+  EXPECT_NE(responses[14].find("Coupons:   4 left (step 0.5)"),
+            std::string::npos);
+  EXPECT_NE(responses[14].find("Diff:      0 (even)"), std::string::npos);
+  EXPECT_NE(responses[14].find("Last move: none"), std::string::npos);
+}
+
 }  // namespace

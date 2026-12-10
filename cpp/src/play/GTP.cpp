@@ -31,7 +31,8 @@ const std::vector<std::string>& SupportedCommands() {
       "boardsize",     "clear_board", "eval_state",    "final_score",
       "genmove",       "kgs-chat",    "known_command", "komi",
       "list_commands", "name",        "play",          "protocol_version",
-      "quit",          "set_coupons", "show_coupons",  "version",
+      "quit",          "set_coupons", "show_coupons",  "showboard",
+      "version",
   };
   return kCommands;
 }
@@ -54,6 +55,14 @@ std::string FormatGtpFloat(float value) {
     return "0";
   }
   return str;
+}
+
+std::string FormatSignedFloat(float value) {
+  const std::string mag = FormatGtpFloat(std::abs(value));
+  if (mag == "0") {
+    return "0";
+  }
+  return (value > 0.0f ? "+" : "-") + mag;
 }
 
 std::string FormatGtpScore(const game::GameState& state, bool resigned) {
@@ -80,6 +89,143 @@ std::string FormatMoveToken(const game::Action& action) {
     gtp.pop_back();
   }
   return gtp;
+}
+
+bool IsStarPoint(int row, int col) {
+  return (row == 4 && col == 4) ||
+         ((row == 2 || row == 6) && (col == 2 || col == 6));
+}
+
+std::string FormatCouponStackPreview(const game::GameState& state) {
+  const int rem = state.get_remaining_coupons();
+  if (rem <= 0) {
+    return "(empty)";
+  }
+  const float top = state.get_top_coupon();
+  const float step = state.get_coupon_step();
+  constexpr int kMaxPreview = 5;
+  constexpr float kCouponZeroSnapEps = 1e-4f;
+  const int shown = std::min(rem, kMaxPreview);
+  std::string out = "[" + FormatGtpFloat(top) + "]";
+  for (int i = 1; i < shown; ++i) {
+    float next_val = top - static_cast<float>(i) * step;
+    if (next_val < kCouponZeroSnapEps) {
+      next_val = 0.0f;
+    }
+    out += " " + FormatGtpFloat(next_val);
+  }
+  if (rem > kMaxPreview) {
+    out += " ...";
+  }
+  return out;
+}
+
+std::string FormatBoardAndPanel(const game::GameState& state,
+                                const std::vector<game::Action>& history,
+                                float last_wr, float last_score_mean,
+                                bool has_eval) {
+  int last_row = -1;
+  int last_col = -1;
+  std::string last_move_str = "none";
+  bool resigned = false;
+  if (!history.empty()) {
+    const game::Action& last = history.back();
+    const std::string color_prefix =
+        (last.get_color() == game::Color::kBlack) ? "B " : "W ";
+    last_move_str = color_prefix + FormatMoveToken(last);
+    if (last.get_type() == game::ActionType::kPlay) {
+      last_row = last.get_x();
+      last_col = last.get_y();
+    } else if (last.get_type() == game::ActionType::kResign) {
+      resigned = true;
+    }
+  }
+
+  std::string turn_line;
+  if (state.done()) {
+    turn_line =
+        "Turn:      Game Over (" + FormatGtpScore(state, resigned) + ")";
+  } else if (state.get_turn() == game::Color::kBlack) {
+    turn_line = "Turn:      Black (X)";
+  } else {
+    turn_line = "Turn:      White (O)";
+  }
+
+  const float diff = state.get_coupon_score_diff();
+  std::string diff_line;
+  if (std::abs(diff) < 1e-6f) {
+    diff_line = "Diff:      0 (even)";
+  } else if (diff > 0.0f) {
+    diff_line = "Diff:      B +" + FormatGtpFloat(diff);
+  } else {
+    diff_line = "Diff:      W +" + FormatGtpFloat(std::abs(diff));
+  }
+
+  std::string eval_line = "Eval:      (run eval_state or genmove)";
+  if (has_eval) {
+    eval_line = "Eval:      B " + FormatGtpFloat(last_wr * 100.0f) +
+                "% (score " + FormatSignedFloat(last_score_mean) + ")";
+  }
+
+  const bool pass_blocked =
+      state.get_remaining_coupons() > 0 && state.get_top_coupon() > 0.0f;
+  std::string pass_line;
+  if (state.done()) {
+    pass_line = "PASS:      n/a (game over)";
+  } else if (pass_blocked) {
+    pass_line = "PASS:      disabled (coupons > 0)";
+  } else {
+    pass_line = "PASS:      legal";
+  }
+
+  const std::vector<std::string> panel = {
+      turn_line,
+      "Komi:      " + FormatGtpFloat(state.get_komi()),
+      "Coupons:   " + std::to_string(state.get_remaining_coupons()) +
+          " left (step " + FormatGtpFloat(state.get_coupon_step()) + ")",
+      "Stack:     " + FormatCouponStackPreview(state),
+      diff_line,
+      "Last move: " + last_move_str,
+      eval_line,
+      "Turn #:    " + std::to_string(state.get_num_turns()),
+      pass_line,
+  };
+
+  const game::Color* board = state.get_board(0);
+  std::ostringstream oss;
+  oss << "    A B C D E F G H J    | Environmental Go\n";
+  for (int row = 0; row < game::kBoardSize; ++row) {
+    const int gtp_row = game::kBoardSize - row;
+    oss << ' ' << gtp_row << ' ';
+    for (int col = 0; col < game::kBoardSize; ++col) {
+      if (row == last_row && col == last_col) {
+        oss << '(';
+      } else if (row == last_row && col == last_col + 1) {
+        oss << ')';
+      } else {
+        oss << ' ';
+      }
+      const game::Color stone = board[row * game::kBoardSize + col];
+      if (stone == game::Color::kBlack) {
+        oss << 'X';
+      } else if (stone == game::Color::kWhite) {
+        oss << 'O';
+      } else if (IsStarPoint(row, col)) {
+        oss << '+';
+      } else {
+        oss << '.';
+      }
+    }
+    if (row == last_row && last_col == game::kBoardSize - 1) {
+      oss << ')';
+    } else {
+      oss << ' ';
+    }
+    oss << ' ' << gtp_row << " | " << panel[static_cast<std::size_t>(row)]
+        << '\n';
+  }
+  oss << "    A B C D E F G H J";
+  return oss.str();
 }
 
 bool ParseColor(const std::string& token, game::Color* color) {
@@ -174,6 +320,7 @@ void GTP::run(std::istream& in, std::ostream& out, std::ostream& err) {
   std::vector<game::Action> history;
   float last_wr = 0.5f;
   float last_score_mean = 0.0f;
+  bool has_eval = false;
 
   std::string raw_line;
   std::string playout_log;
@@ -276,6 +423,7 @@ void GTP::run(std::istream& in, std::ostream& out, std::ostream& err) {
         engine_->reset();
         last_wr = 0.5f;
         last_score_mean = 0.0f;
+        has_eval = false;
         WriteOk(out, cmd_id);
       } else if (cmd == "clear_board") {
         if (nargs != 0) {
@@ -287,6 +435,7 @@ void GTP::run(std::istream& in, std::ostream& out, std::ostream& err) {
         engine_->reset();
         last_wr = 0.5f;
         last_score_mean = 0.0f;
+        has_eval = false;
         WriteOk(out, cmd_id);
       } else if (cmd == "komi") {
         float new_komi = 0.0f;
@@ -304,6 +453,7 @@ void GTP::run(std::istream& in, std::ostream& out, std::ostream& err) {
         engine_->reset();
         last_wr = 0.5f;
         last_score_mean = 0.0f;
+        has_eval = false;
         WriteOk(out, cmd_id);
       } else if (cmd == "set_coupons") {
         float top = 0.0f;
@@ -333,6 +483,7 @@ void GTP::run(std::istream& in, std::ostream& out, std::ostream& err) {
         engine_->reset();
         last_wr = 0.5f;
         last_score_mean = 0.0f;
+        has_eval = false;
         WriteOk(out, cmd_id);
       } else if (cmd == "show_coupons") {
         if (nargs != 0) {
@@ -345,6 +496,14 @@ void GTP::run(std::istream& in, std::ostream& out, std::ostream& err) {
             std::to_string(state.get_remaining_coupons()) + " diff " +
             FormatGtpFloat(state.get_coupon_score_diff());
         WriteOk(out, cmd_id, payload);
+      } else if (cmd == "showboard") {
+        if (nargs != 0) {
+          WriteErr(out, cmd_id, "showboard takes no arguments");
+          continue;
+        }
+        WriteOk(out, cmd_id,
+                "\n" + FormatBoardAndPanel(state, history, last_wr,
+                                           last_score_mean, has_eval));
       } else if (cmd == "play") {
         if (nargs != 2) {
           WriteErr(out, cmd_id, "usage: play <b|w> <coord|pass|coupon|resign>");
@@ -367,6 +526,7 @@ void GTP::run(std::istream& in, std::ostream& out, std::ostream& err) {
         }
         state.move(action);
         history.push_back(action);
+        has_eval = false;
         WriteOk(out, cmd_id);
       } else if (cmd == "genmove") {
         game::Color requested = game::Color::kEmpty;
@@ -386,6 +546,7 @@ void GTP::run(std::istream& in, std::ostream& out, std::ostream& err) {
         const game::Action action = engine_->get_move(state, &playout_log);
         last_wr = engine_->get_wr(state);
         last_score_mean = engine_->get_score_mean(state);
+        has_eval = true;
         err << playout_log;
         state.move(action);
         history.push_back(action);
@@ -411,6 +572,7 @@ void GTP::run(std::istream& in, std::ostream& out, std::ostream& err) {
           }
           last_wr = term_wr;
           last_score_mean = term_score;
+          has_eval = true;
           WriteOk(out, cmd_id,
                   "winrate " + FormatGtpFloat(term_wr) + " score_mean " +
                       FormatGtpFloat(term_score) + " best_move NONE");
@@ -419,6 +581,7 @@ void GTP::run(std::istream& in, std::ostream& out, std::ostream& err) {
           const game::Action best = engine_->get_move(state, &playout_log);
           last_wr = engine_->get_wr(state);
           last_score_mean = engine_->get_score_mean(state);
+          has_eval = true;
           err << playout_log;
           WriteOk(out, cmd_id,
                   "winrate " + FormatGtpFloat(last_wr) + " score_mean " +

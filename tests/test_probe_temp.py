@@ -1,6 +1,7 @@
 """Phase 5 tests: GTP client, stack baselines, and CGT thermography."""
 
 import io
+import sys
 from typing import Any
 
 import numpy as np
@@ -95,14 +96,24 @@ def test_prepare_probe_setup_turn_flip_preserves_nn_features_and_score() -> (
     # Exact score matches (area_diff - base_komi).
     assert state.score() == pytest.approx(-base_komi, abs=1e-4)
 
-    # Empty stack turn flip uses PASS cleanly.
+    # Empty stack turn flip uses a 0.0-value dummy coupon so passes remains 0
+    # and a single subsequent PASS does not prematurely terminate the game.
     empty_cfg = game.CouponConfig(0.0, 0.5, 0)
     ek, ec, em = probe_temp.prepare_probe_setup(
         base_moves, base_komi, empty_cfg, "w"
     )
     assert ek == pytest.approx(base_komi)
-    assert ec == empty_cfg
-    assert em[-1] == ("b", "PASS")
+    assert ec == game.CouponConfig(0.0, 0.5, 1)
+    assert em[-1] == ("b", "COUPON")
+    empty_state = game.Game(board_size=9, komi=ek, gui=False, coupon_config=ec)
+    for color, move_tok in em:
+        empty_state.move(probe_temp.gtp_move_to_action(color, move_tok))
+    assert empty_state.turn == macros.WHITE
+    assert empty_state.remaining_coupons == 0
+    assert empty_state.passes == 0
+    assert empty_state.coupon_score_diff == pytest.approx(0.0)
+    empty_state.move(game.Action(macros.WHITE, macros.PASS))
+    assert not empty_state.done
 
     # Overflowing MAX_COUPONS raises ValueError.
     full_cfg = game.CouponConfig(32.0, 0.5, macros.MAX_COUPONS)
@@ -149,6 +160,7 @@ def test_thermograph_asymmetric_gote_and_black_sente_exact_math() -> None:
     assert gote_res.black_temperature == pytest.approx(4.75, abs=0.5)
     assert gote_res.white_temperature == pytest.approx(4.75, abs=0.5)
     assert gote_res.estimated_temperature == pytest.approx(4.75, abs=0.5)
+    assert gote_res.wall_temperature == pytest.approx(4.75)
     assert gote_res.mean_value == pytest.approx(5.0, abs=1e-6)
 
     by_t = {pt.temperature: pt for pt in gote_res.points}
@@ -236,7 +248,7 @@ def test_python_mcts_probe_client_miai_gote_end_to_end() -> None:
             if state.remaining_coupons > 0:
                 active.append(macros.COUPON_ACTION_INDEX)
             priors[active] = np.float32(1.0 / len(active))
-        rem_score = local_val + _remaining_stack_value(state) - state.komi
+        rem_score = local_val + _remaining_stack_value(state)
         return priors, 0.0, rem_score / macros.SCORE_SCALE
 
     client = probe_temp.PythonMctsProbeClient(
@@ -276,6 +288,280 @@ def test_python_mcts_probe_client_miai_gote_end_to_end() -> None:
     assert hot_pt.white_took_coupon
     assert abs(hot_pt.left_wall) < 0.8
     assert abs(hot_pt.right_wall) < 0.8
+
+
+def test_thermograph_sente_indifference_double_sente_and_nongrid_wall() -> None:
+    """Verifies min(T_B, T_W) on sente ties and pair-averaged wall temp."""
+
+    # 1. Single Black sente G = {{+100 | +6} | 0}: true T* = 6.0, but Black is
+    # score-tied between playing sente D6 and COUPON across 6 <= T <= 47.
+    # Here Black breaks ties toward D6 up to t_max=12; min(T_B, T_W) and
+    # wall_temperature must both still recover ~6.0 (not the biased average).
+    def tied_sente_oracle(
+        unused_moves: list[tuple[str, str]],
+        unused_komi: float,
+        cfg: game.CouponConfig,
+        side: str,
+    ) -> tuple[str, float, float]:
+        del unused_moves, unused_komi
+        base = probe_temp.stack_baseline(
+            cfg.top_coupon, cfg.coupon_step, cfg.num_coupons
+        )
+        if side == "b":
+            return "D6", 1.0, 6.0 + base
+        if cfg.num_coupons == 0 or cfg.top_coupon < 6.0:
+            return "D6", 0.5, 0.0 + base
+        return "COUPON", 1.0, 6.0 - base
+
+    sente_res = probe_temp.sweep_thermograph(
+        tied_sente_oracle, [], komi=0.0, t_min=0.0, t_max=12.0, step=0.5
+    )
+    assert sente_res.black_temperature == pytest.approx(12.0)
+    assert sente_res.white_temperature == pytest.approx(5.75)
+    assert sente_res.estimated_temperature == pytest.approx(5.75)
+    assert sente_res.wall_temperature == pytest.approx(5.75)
+    assert sente_res.mean_value == pytest.approx(6.0)
+
+    # 2. Zero-temperature double sente G = {{+20 | 0} | {0 | -20}}: both sides
+    # keep playing zero-gain sente moves up to T=10, yet L(T) == R(T) == 0.
+    def double_sente_oracle(
+        unused_moves: list[tuple[str, str]],
+        unused_komi: float,
+        cfg: game.CouponConfig,
+        side: str,
+    ) -> tuple[str, float, float]:
+        del unused_moves, unused_komi
+        base = probe_temp.stack_baseline(
+            cfg.top_coupon, cfg.coupon_step, cfg.num_coupons
+        )
+        score = base if side == "b" else -base
+        return "D4", 0.5, score
+
+    ds_res = probe_temp.sweep_thermograph(
+        double_sente_oracle, [], komi=0.0, t_min=0.0, t_max=8.0, step=0.5
+    )
+    assert ds_res.estimated_temperature == pytest.approx(8.0)
+    assert ds_res.wall_temperature == pytest.approx(0.0)
+    assert ds_res.mean_value == pytest.approx(0.0)
+
+    # 3. Non-grid and just-below-even gotes solved by exact backward induction:
+    # {+10.9|0} (T*=5.45 -> 5.25), {+10.0|0.02} (T*=4.99 -> 4.75),
+    # and {+9.5|0} (T*=4.75 -> 4.75) all stay within <= step/2.
+    step = 0.5
+    max_k = 16
+    for left_val, right_val, expected_t in (
+        (10.9, 0.0, 5.25),
+        (10.0, 0.02, 4.75),
+        (9.5, 0.0, 4.75),
+    ):
+        exact_vl: dict[int, tuple[str, float]] = {0: ("D4", left_val)}
+        exact_vr: dict[int, tuple[str, float]] = {0: ("D4", right_val)}
+        for k in range(1, max_k + 1):
+            top = round(k * step, 6)
+            base = probe_temp.stack_baseline(top, step, k)
+            b_board = left_val - base
+            b_coup = top + exact_vr[k - 1][1]
+            exact_vl[k] = (
+                ("D4", b_board) if b_board > b_coup else ("COUPON", b_coup)
+            )
+            w_board = right_val + base
+            w_coup = -top + exact_vl[k - 1][1]
+            exact_vr[k] = (
+                ("D4", w_board) if w_board < w_coup else ("COUPON", w_coup)
+            )
+
+        def _make_oracle(
+            vl: dict[int, tuple[str, float]],
+            vr: dict[int, tuple[str, float]],
+        ) -> probe_temp.EvalCallback:
+            def _oracle(
+                unused_moves: list[tuple[str, str]],
+                unused_komi: float,
+                cfg: game.CouponConfig,
+                side: str,
+            ) -> tuple[str, float, float]:
+                del unused_moves, unused_komi
+                mv, sc = (vl if side == "b" else vr)[cfg.num_coupons]
+                return mv, 0.5, sc
+
+            return _oracle
+
+        oracle = _make_oracle(exact_vl, exact_vr)
+        ng_res = probe_temp.sweep_thermograph(
+            oracle, [], komi=0.0, t_min=0.0, t_max=8.0, step=step
+        )
+        assert ng_res.estimated_temperature == pytest.approx(expected_t)
+        assert ng_res.wall_temperature == pytest.approx(expected_t)
+        assert ng_res.mean_value == pytest.approx(
+            0.5 * (left_val + right_val), abs=1e-6
+        )
+        # Starting already on the oscillating mast (t_min=6.0) clamps to t_min.
+        mast_only = probe_temp.sweep_thermograph(
+            oracle, [], komi=0.0, t_min=6.0, t_max=8.0, step=step
+        )
+        assert mast_only.wall_temperature == pytest.approx(6.0)
+
+
+def test_wall_temp_clean_closure_validation_and_gtp_early_exit() -> None:
+    """Regression tests for clean wall closure, validation, and GTP close()."""
+
+    # 1. Non-grid single sente G = {{+20 | 6.1} | 0} (exact T* = 6.1): walls
+    # close cleanly to gap=0 at T=6.5 without negative oscillation.
+    def sente_61_oracle(
+        unused_moves: list[tuple[str, str]],
+        unused_komi: float,
+        cfg: game.CouponConfig,
+        side: str,
+    ) -> tuple[str, float, float]:
+        del unused_moves, unused_komi
+        base = probe_temp.stack_baseline(
+            cfg.top_coupon, cfg.coupon_step, cfg.num_coupons
+        )
+        if side == "b":
+            return "D6", 1.0, 6.1 + base
+        if cfg.num_coupons == 0 or 2.0 * base < 6.1:
+            return "D6", 0.5, 0.0 + base
+        return "COUPON", 1.0, 6.1 - base
+
+    res_full = probe_temp.sweep_thermograph(
+        sente_61_oracle, [], komi=0.0, t_min=0.0, t_max=10.0, step=0.5
+    )
+    assert res_full.wall_temperature == pytest.approx(6.25)
+    # Ending right at the closed point T=6.5 must NOT falsely clamp to 6.5.
+    res_edge = probe_temp.sweep_thermograph(
+        sente_61_oracle, [], komi=0.0, t_min=0.0, t_max=6.5, step=0.5
+    )
+    assert res_edge.wall_temperature == pytest.approx(6.25)
+
+    # 2. 2-point and non-uniform-grid clean closures bracket the open point.
+    def _pt(temp: float, left: float, right: float) -> probe_temp.ProbePoint:
+        return probe_temp.ProbePoint(
+            temperature=temp,
+            top_coupon=temp,
+            num_coupons=0,
+            baseline=0.0,
+            black_move="D4",
+            white_move="D4",
+            black_score_raw=left,
+            white_score_raw=right,
+            left_wall=left,
+            right_wall=right,
+            black_took_coupon=False,
+            white_took_coupon=False,
+        )
+
+    assert probe_temp.estimate_wall_temperature(
+        [_pt(0.0, 2.0, 0.0), _pt(5.0, 1.0, 1.0)]
+    ) == pytest.approx(2.5)
+    assert probe_temp.estimate_wall_temperature(
+        [_pt(0.0, 2.0, 0.0), _pt(1.0, 1.0, 1.0), _pt(10.0, 1.0, 1.0)]
+    ) == pytest.approx(0.5)
+
+    # 3. Non-finite komi and overflowing t_max/step raise ValueError upfront.
+    with pytest.raises(ValueError, match="komi"):
+        probe_temp.sweep_thermograph(sente_61_oracle, [], komi=float("nan"))
+    with pytest.raises(ValueError, match="komi"):
+        probe_temp.binary_search_temperature(
+            sente_61_oracle, [], komi=float("inf")
+        )
+    with pytest.raises(ValueError, match="overflows"):
+        probe_temp.sweep_thermograph(
+            sente_61_oracle, [], t_min=0.0, t_max=1e308, step=1e-308
+        )
+
+    # 4. Early GTP subprocess exit must propagate RuntimeError, not BrokenPipe.
+    with (
+        pytest.raises(RuntimeError, match="Unexpected EOF"),
+        probe_temp.GtpProbeClient(
+            command=[sys.executable, "-c", "import sys; sys.exit(1)"]
+        ) as client,
+    ):
+        client.send_command("protocol_version")
+
+
+def _feature_only_miai_eval(state: game.Game) -> tuple[Any, float, float]:
+    """Evaluates miai gote strictly from the 9 NN input channels."""
+    miai_pts = (2 * macros.BOARD_SIZE + 2, 6 * macros.BOARD_SIZE + 6)
+    excluded = frozenset(miai_pts)
+    feats = nn_player.get_nn_input(state)
+    cur_is_black = bool(feats[4, 0, 0] > 0.5)
+    black_plane = feats[0] if cur_is_black else feats[1]
+    white_plane = feats[1] if cur_is_black else feats[0]
+    has_coupons = bool(feats[7, 0, 0] > 0.5)
+    top_coupon = float(feats[5, 0, 0]) * macros.COUPON_SCALE
+    coupon_step = float(feats[6, 0, 0]) * macros.COUPON_SCALE
+
+    if black_plane[2, 2] > 0.5 or black_plane[6, 6] > 0.5:
+        local_val, settled = 5.0, True
+    elif white_plane[2, 2] > 0.5 or white_plane[6, 6] > 0.5:
+        local_val, settled = -5.0, True
+    else:
+        local_val, settled = 0.0, False
+
+    priors = np.zeros((macros.NUM_ACTIONS,), dtype=np.float32)
+    if settled:
+        if has_coupons:
+            priors[macros.COUPON_ACTION_INDEX] = np.float32(1.0)
+        else:
+            occupied = (black_plane > 0.5) | (white_plane > 0.5)
+            open_pts = [
+                r * macros.BOARD_SIZE + c
+                for r in range(macros.BOARD_SIZE)
+                for c in range(macros.BOARD_SIZE)
+                if not occupied[r, c]
+                and (r * macros.BOARD_SIZE + c) not in excluded
+            ]
+            if open_pts:
+                priors[open_pts] = np.float32(1.0 / len(open_pts))
+            else:
+                priors[macros.PASS_ACTION_INDEX] = np.float32(1.0)
+    else:
+        active = list(miai_pts)
+        if has_coupons:
+            active.append(macros.COUPON_ACTION_INDEX)
+        priors[active] = np.float32(1.0 / len(active))
+
+    rem_stack = 0.0
+    if has_coupons and coupon_step > 1e-6:
+        count = round(top_coupon / coupon_step)
+        base = probe_temp.stack_baseline(top_coupon, coupon_step, count)
+        rem_stack = base if cur_is_black else -base
+    rem_score = local_val + rem_stack
+    # Deliberately output saturated adversarial win_value (+1.0) to verify
+    # score_only=True is completely unaffected by winrate distortion.
+    return priors, 1.0, rem_score / macros.SCORE_SCALE
+
+
+def test_nn_feature_only_evaluator_turn_flip_invariance_and_score_only() -> (
+    None
+):
+    """Regression test: NN-feature-only eval has zero turn-flip score bias."""
+    client = probe_temp.PythonMctsProbeClient(
+        _feature_only_miai_eval, playouts=180, c_score=0.15, score_only=True
+    )
+    # Non-zero komi=7.5 (and large negative komi=-25.0): White's turn uses
+    # prepare_probe_setup's dummy coupon + komi shift, which previously biased
+    # White's score_mean by +(T + step) when score_mean confounded komi.
+    for komi in (7.5, -25.0):
+        res = probe_temp.sweep_thermograph(
+            client.evaluate,
+            moves=[],
+            komi=komi,
+            t_min=4.0,
+            t_max=6.0,
+            step=0.5,
+        )
+        cool_pt, hot_pt = res.points[0], res.points[-1]
+        assert not cool_pt.black_took_coupon
+        assert not cool_pt.white_took_coupon
+        assert hot_pt.black_took_coupon
+        assert hot_pt.white_took_coupon
+        # At T=6 (above T*=5), both walls must equal mast mean == -komi
+        # (no +(T+step)=+6.5 corruption on the turn-flipped White wall).
+        assert hot_pt.left_wall == pytest.approx(-komi, abs=0.8)
+        assert hot_pt.right_wall == pytest.approx(-komi, abs=0.8)
+        assert res.mean_value == pytest.approx(-komi, abs=0.6)
+        assert 4.5 <= res.estimated_temperature <= 5.5
 
 
 def test_gtp_probe_client_streams_and_error_handling() -> None:

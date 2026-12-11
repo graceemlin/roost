@@ -88,7 +88,8 @@ def evaluate(state: game.Game, model: Any) -> tuple[Any, float, float]:
 
     Returns:
         Tuple of ``(policy, win_value, score_mean)`` where ``score_mean`` is
-        normalized remaining score ``(final_score - coupon_score_diff) / 20``.
+        normalized remaining score
+        ``(final_score - (coupon_score_diff - komi)) / 20``.
 
     Raises:
         ImportError: If PyTorch is not installed for a non-terminal state.
@@ -101,7 +102,8 @@ def evaluate(state: game.Game, model: Any) -> tuple[Any, float, float]:
         elif state.winner == macros.WHITE:
             terminal_value = -1.0
         remaining_score = float(
-            (state.score() - state.coupon_score_diff) / macros.SCORE_SCALE
+            (state.score() - (state.coupon_score_diff - state.komi))
+            / macros.SCORE_SCALE
         )
         return (
             np.zeros((num_actions,), dtype=np.float32),
@@ -136,6 +138,7 @@ class NNPlayer(mcts_player.MCTSPlayer):
         playouts: int = 50,
         c_score: float = mcts_player.DEFAULT_C_SCORE,
         eval_mode: bool = False,
+        score_only: bool = False,
     ) -> None:
         if net is None:
             raise ImportError("PyTorch is required to instantiate NNPlayer.")
@@ -148,4 +151,5 @@ class NNPlayer(mcts_player.MCTSPlayer):
             playouts=playouts,
             c_score=c_score,
             eval_mode=eval_mode,
+            score_only=score_only,
         )

@@ -32,7 +32,8 @@ class MCTSPlayer : public AbstractPlayer {
   explicit MCTSPlayer(std::shared_ptr<Evaluator> evaluator, int playouts = 250,
                       bool eval_mode = false, bool use_pcr = false,
                       int pcr_small = 0, int pcr_big = 0,
-                      float c_score = kDefaultScoreUtilityWeight);
+                      float c_score = kDefaultScoreUtilityWeight,
+                      bool score_only = false);
 
   game::Action get_move(game::GameState state,
                         std::string* playout_log) override;
@@ -49,7 +50,7 @@ class MCTSPlayer : public AbstractPlayer {
   };
 
   static float ComputeUtility(float win_value, float total_score_points,
-                              float c_score);
+                              float c_score, bool score_only = false);
   BackupResult Visit(const game::GameState& state, int depth = 0);
   void ApplyDirichletNoise(const game::GameState& state);
 
@@ -63,6 +64,7 @@ class MCTSPlayer : public AbstractPlayer {
   int pcr_small_;
   int pcr_big_;
   float c_score_;
+  bool score_only_;
   double eval_time_ = 0.0;
 };
 

@@ -101,7 +101,8 @@ class OutBlock(nn.Module):
             ``policy_logits`` has shape ``[batch, 83]``, ``win_value`` has
             shape ``[batch, 1]`` in ``[-1, 1]``, and ``score_mean`` has shape
             ``[batch, 1]`` predicting normalized remaining score
-            ``(final_score - current_coupon_score_diff) / SCORE_SCALE``.
+            ``(final_score - (current_coupon_score_diff - komi)) /
+            SCORE_SCALE``.
         """
         board_area = self.board_size * self.board_size
 

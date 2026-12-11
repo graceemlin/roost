@@ -22,17 +22,22 @@ def compute_utility(
     win_value: float,
     total_score_points: float,
     c_score: float,
+    score_only: bool = False,
 ) -> float:
-    """Computes KataGo-style dual utility from Black's perspective.
+    """Computes KataGo-style dual utility or pure linear score utility.
 
     Args:
         win_value: Expected win outcome in ``[-1, 1]`` (Black perspective).
         total_score_points: Expected total final score in points (Black view).
         c_score: Non-negative weight on the bounded score-margin term.
+        score_only: When True, ignores ``win_value`` and ``c_score`` and
+            returns linear ``total_score_points / macros.SCORE_SCALE``.
 
     Returns:
         Scalar combined utility from Black's perspective.
     """
+    if score_only:
+        return total_score_points / macros.SCORE_SCALE
     if c_score == 0.0:
         return win_value
     return win_value + c_score * math.tanh(
@@ -109,6 +114,7 @@ class UCTNode:
         parent: Any = None,
         c_score: float = DEFAULT_C_SCORE,
         eval_mode: bool = False,
+        score_only: bool = False,
     ) -> None:
         self.game = state
         self.move = move
@@ -116,6 +122,7 @@ class UCTNode:
         self.parent = parent
         self.c_score = c_score
         self.eval_mode = eval_mode
+        self.score_only = score_only
         self.children: dict[int, UCTNode] = {}
         self.child_priors = np.zeros([macros.NUM_ACTIONS], dtype=np.float32)
         self.child_total_win = np.zeros([macros.NUM_ACTIONS], dtype=np.float32)
@@ -169,7 +176,9 @@ class UCTNode:
         visits = float(self.child_number_visits[move_idx])
         q_win = float(self.child_total_win[move_idx]) / visits
         q_score = float(self.child_total_score[move_idx]) / visits
-        return sign * compute_utility(q_win, q_score, self.c_score)
+        return sign * compute_utility(
+            q_win, q_score, self.c_score, self.score_only
+        )
 
     def best_child(self) -> int | None:
         """Selects the legal child index maximizing player-perspective PUCT."""
@@ -183,7 +192,7 @@ class UCTNode:
             if self.child_number_visits[idx] > 0.0
         )
         parent_u = sign * compute_utility(
-            self.mean_win(), self.mean_score(), self.c_score
+            self.mean_win(), self.mean_score(), self.c_score, self.score_only
         )
         fpu_term = parent_u - DEFAULT_C_FPU * math.sqrt(explored_p)
 
@@ -265,6 +274,7 @@ class UCTNode:
                 parent=self,
                 c_score=self.c_score,
                 eval_mode=self.eval_mode,
+                score_only=self.score_only,
             )
         return self.children[move]
 
@@ -289,7 +299,10 @@ class MCTSPlayer(player.Player):
         playouts: int = 50,
         c_score: float = DEFAULT_C_SCORE,
         eval_mode: bool = False,
+        score_only: bool = False,
     ) -> None:
+        if playouts < 1:
+            raise ValueError("playouts must be >= 1.")
         if not math.isfinite(c_score) or c_score < 0.0:
             raise ValueError("c_score must be finite and non-negative.")
         super().__init__(board_size, color)
@@ -297,6 +310,7 @@ class MCTSPlayer(player.Player):
         self.playouts = playouts
         self.c_score = c_score
         self.eval_mode = eval_mode
+        self.score_only = score_only
         self.last_root: UCTNode | None = None
 
     def _evaluate_leaf(self, state: game.Game) -> tuple[Any, float, float]:
@@ -321,10 +335,11 @@ class MCTSPlayer(player.Player):
                 raise ValueError(
                     "Evaluator returned non-finite win value or score mean."
                 )
-            total_score = (
-                score_mean * macros.SCORE_SCALE + state.coupon_score_diff
+            total_score = score_mean * macros.SCORE_SCALE + (
+                state.coupon_score_diff - state.komi
             )
-            if not math.isfinite(total_score):
+            f32_max = float(np.finfo(np.float32).max)
+            if not math.isfinite(total_score) or abs(total_score) > f32_max:
                 raise ValueError(
                     "Evaluator score_mean overflowed finite range."
                 )
@@ -343,6 +358,7 @@ class MCTSPlayer(player.Player):
             parent=DummyNode(),
             c_score=self.c_score,
             eval_mode=self.eval_mode,
+            score_only=self.score_only,
         )
         for _ in range(self.playouts):
             leaf = root.select_leaf()
@@ -373,6 +389,7 @@ class MCTSPlayer(player.Player):
                     float(node.child_total_win[idx]) / visits,
                     float(node.child_total_score[idx]) / visits,
                     self.c_score,
+                    self.score_only,
                 )
                 if visits > 0.0
                 else float(node.child_priors[idx])
@@ -399,7 +416,7 @@ def simple_mcts_evaluation(state: game.Game) -> tuple[Any, float, float]:
         (macros.NUM_ACTIONS,), 1.0 / macros.NUM_ACTIONS, dtype=np.float32
     )
     remaining_score = (
-        state.score() - state.coupon_score_diff
+        state.score() - (state.coupon_score_diff - state.komi)
     ) / macros.SCORE_SCALE
     if state.done:
         if state.winner == macros.BLACK:

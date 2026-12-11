@@ -47,6 +47,7 @@ class ThermographResult:
     white_temperature: float
     estimated_temperature: float
     mean_value: float
+    wall_temperature: float = 0.0
 
 
 def stack_baseline(
@@ -153,15 +154,19 @@ def prepare_probe_setup(
     """Prepares legal move history, komi, and stack for either side to move.
 
     When ``side_to_move`` differs from the natural turn after replaying
-    ``moves``, inserts one turn-flipping move:
-      - If ``coupon_config.num_coupons == 0``, appends a legal ``pass``.
-      - Otherwise, prepends one extra coupon ``T + step`` onto the stack,
-        adjusts ``komi`` by ``+(T + step)`` (Black) or ``-(T + step)`` (White),
-        and appends one ``coupon`` move by the natural player. After that move,
-        the board, turn, remaining coupon stack, NN off-board lead channel
-        ``coupon_score_diff - komi``, and final score are all bit-for-bit
-        identical to starting directly with ``side_to_move`` on the target
-        ``coupon_config``.
+    ``moves``, inserts one turn-flipping ``COUPON`` move:
+      - If ``coupon_config.num_coupons == 0``, prepends a single ``0.0``-value
+        dummy coupon (keeping ``komi`` unchanged and leaving ``passes == 0``
+        and ``remaining_coupons == 0`` so ``PASS`` requires two consecutive
+        passes to end the game).
+      - Otherwise, prepends one extra coupon ``T + step`` onto the stack and
+        adjusts ``komi`` by ``+(T + step)`` (Black) or ``-(T + step)`` (White).
+
+    After that dummy ``COUPON`` move, the current board, turn, remaining
+    coupon stack, ``passes == 0``, NN off-board lead channel
+    ``coupon_score_diff - komi``, MCTS score reconstruction, and final score
+    match starting directly with ``side_to_move`` on ``coupon_config`` (while
+    ``prev_board`` shifts to ``board`` and simple ko is cleared).
 
     Args:
         moves: Alternating board-play setup moves ``[(color, gtp_coord), ...]``
@@ -175,11 +180,13 @@ def prepare_probe_setup(
         Tuple of ``(adjusted_komi, setup_coupon_config, setup_moves)``.
 
     Raises:
-        ValueError: If ``moves`` does not alternate starting from Black,
-            contains non-board moves (``PASS``/``COUPON``/``RESIGN``) or invalid
-            coordinates, or if adding a turn-flipping coupon exceeds
-            ``macros.MAX_COUPONS``.
+        ValueError: If ``komi`` is non-finite, ``moves`` does not alternate
+            starting from Black, contains non-board moves
+            (``PASS``/``COUPON``/``RESIGN``) or invalid coordinates, or if
+            adding a turn-flipping coupon exceeds ``macros.MAX_COUPONS``.
     """
+    if not math.isfinite(komi):
+        raise ValueError(f"komi must be finite, got {komi}.")
     target_side = _normalize_color(side_to_move)
     setup_moves: list[tuple[str, str]] = []
     expected_turn = "b"
@@ -203,8 +210,13 @@ def prepare_probe_setup(
         return komi, coupon_config, setup_moves
 
     if coupon_config.num_coupons == 0:
-        setup_moves.append((expected_turn, "PASS"))
-        return komi, coupon_config, setup_moves
+        zero_cfg = game.CouponConfig(
+            top_coupon=0.0,
+            coupon_step=coupon_config.coupon_step,
+            num_coupons=1,
+        )
+        setup_moves.append((expected_turn, "COUPON"))
+        return komi, zero_cfg, setup_moves
 
     if coupon_config.num_coupons + 1 > macros.MAX_COUPONS:
         raise ValueError(
@@ -393,16 +405,24 @@ class GtpProbeClient:
     def close(self) -> None:
         """Cleanly terminates a managed GTP subprocess."""
         if self._proc is not None:
-            with contextlib.suppress(BrokenPipeError, RuntimeError, OSError):
-                if self._in is not None:
-                    self._in.write("quit\n")
-                    self._in.flush()
+            if self._in is not None:
+                with contextlib.suppress(
+                    BrokenPipeError, RuntimeError, OSError, ValueError
+                ):
+                    if self._proc.poll() is None:
+                        self._in.write("quit\n")
+                        self._in.flush()
+                with contextlib.suppress(
+                    BrokenPipeError, RuntimeError, OSError, ValueError
+                ):
+                    self._in.close()
             try:
                 self._proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 self._proc.kill()
                 self._proc.wait()
-            self._stack.close()
+            with contextlib.suppress(BrokenPipeError, OSError):
+                self._stack.close()
             self._proc = None
         self._in = None
         self._out = None
@@ -416,10 +436,12 @@ class PythonMctsProbeClient:
         evaluator: Callable[[game.Game], mcts_player.EvaluatorOutput],
         playouts: int = 200,
         c_score: float = 1.0,
+        score_only: bool = True,
     ) -> None:
         self._evaluator = evaluator
         self._playouts = playouts
         self._c_score = c_score
+        self._score_only = score_only
 
     def evaluate(
         self,
@@ -460,6 +482,7 @@ class PythonMctsProbeClient:
             playouts=self._playouts,
             c_score=self._c_score,
             eval_mode=True,
+            score_only=self._score_only,
         )
         best_action = searcher.get_move(state)
         assert searcher.last_root is not None
@@ -509,6 +532,67 @@ def estimate_switch_temperature(points: list[ProbePoint], side: str) -> float:
     )
 
 
+def estimate_wall_temperature(
+    points: list[ProbePoint],
+    tol: float = 1e-3,
+) -> float:
+    """Estimates CGT temperature from thermograph wall convergence.
+
+    Uses the consecutive-pair averaged wall gap
+    ``0.5 * ((L_i - R_i) + (L_{i-1} - R_{i-1}))`` so discrete finite-step mast
+    oscillations (where ``L(T) = R(T - step)`` and ``R(T) = L(T - step)``
+    alternate around the mast mean) cancel cleanly above the mast.
+
+    Args:
+        points: Probe samples across temperature ``T``.
+        tol: Non-negative threshold above which walls are considered open.
+
+    Returns:
+        Midpoint between the highest open-wall sample and the next higher
+        sample (or the clamped endpoint when walls are already closed at
+        ``t_min`` or remain open at ``t_max``).
+
+    Raises:
+        ValueError: If ``points`` is empty or ``tol`` is invalid.
+    """
+    if not points:
+        raise ValueError(
+            "Cannot estimate wall temperature from empty probe points."
+        )
+    if not math.isfinite(tol) or tol < 0.0:
+        raise ValueError(f"Invalid tolerance: {tol}.")
+    ordered = sorted(points, key=lambda pt: pt.temperature)
+    if len(ordered) == 1:
+        return ordered[0].temperature
+    gaps = [pt.left_wall - pt.right_wall for pt in ordered]
+
+    highest_open_idx = -1
+    for idx in range(len(ordered) - 1, 0, -1):
+        if 0.5 * (gaps[idx] + gaps[idx - 1]) > tol:
+            odd_pre_switch = ordered[idx].num_coupons % 2 == 1 and not (
+                ordered[idx].black_took_coupon or ordered[idx].white_took_coupon
+            )
+            highest_open_idx = (
+                idx if (gaps[idx] > tol or odd_pre_switch) else idx - 1
+            )
+            break
+    if (
+        highest_open_idx == -1
+        and gaps[0] > tol
+        and not (ordered[0].black_took_coupon and ordered[0].white_took_coupon)
+    ):
+        highest_open_idx = 0
+
+    if highest_open_idx == -1:
+        return ordered[0].temperature
+    if highest_open_idx == len(ordered) - 1:
+        return ordered[-1].temperature
+    return 0.5 * (
+        ordered[highest_open_idx].temperature
+        + ordered[highest_open_idx + 1].temperature
+    )
+
+
 def _validate_temp_range(t_min: float, t_max: float, step: float) -> None:
     """Validates finite temperature sweep/search bounds and positive step."""
     if not all(math.isfinite(val) for val in (t_min, t_max, step)):
@@ -519,6 +603,10 @@ def _validate_temp_range(t_min: float, t_max: float, step: float) -> None:
         raise ValueError(
             f"Invalid range: t_min={t_min}, t_max={t_max}, step={step}."
         )
+    if not math.isfinite(t_max / step):
+        raise ValueError(
+            f"Range overflows step grid: t_max={t_max}, step={step}."
+        )
 
 
 def sweep_thermograph(
@@ -528,12 +616,19 @@ def sweep_thermograph(
     t_min: float = 0.0,
     t_max: float = 12.0,
     step: float = 0.5,
+    wall_tol: float = 1e-3,
 ) -> ThermographResult:
     """Sweeps stack height ``T`` to estimate temperature and thermograph walls.
 
     Computes baseline-adjusted walls at each temperature ``T``:
       - ``L(T) = score_black(T) - stack_baseline(T, step, count)``
       - ``R(T) = score_white(T) + stack_baseline(T, step, count)``
+
+    Uses ``min(black_temperature, white_temperature)`` for the combined
+    switch-point estimate (avoiding upward bias on single-sente indifference
+    plateaus) and also computes ``wall_temperature`` from wall convergence
+    (which additionally detects double-sente or canceling sums where both sides
+    have score-tied moves above ``T*``).
 
     Args:
         evaluator: Callable ``(moves, komi, coupon_config, side) ->
@@ -543,14 +638,21 @@ def sweep_thermograph(
         t_min: Minimum starting stack height (``>= 0``).
         t_max: Maximum starting stack height (``>= t_min``).
         step: Coupon decrement ``delta > 0`` (default ``0.5``).
+        wall_tol: Wall-gap tolerance passed to ``estimate_wall_temperature``.
 
     Returns:
         ``ThermographResult`` containing all probe points, Black/White switch
-        temperatures, combined estimated temperature, and mast mean value.
+        temperatures, combined estimated temperature, mast mean value, and
+        wall-convergence temperature.
 
     Raises:
-        ValueError: If temperature range or step is invalid.
+        ValueError: If ``komi``, temperature range, ``step``, or ``wall_tol``
+            is invalid.
     """
+    if not math.isfinite(komi):
+        raise ValueError(f"komi must be finite, got {komi}.")
+    if not math.isfinite(wall_tol) or wall_tol < 0.0:
+        raise ValueError(f"Invalid wall_tol: {wall_tol}.")
     _validate_temp_range(t_min, t_max, step)
     k_start = round(t_min / step)
     k_end = round(t_max / step)
@@ -582,14 +684,16 @@ def sweep_thermograph(
 
     b_temp = estimate_switch_temperature(points, "b")
     w_temp = estimate_switch_temperature(points, "w")
+    wall_temp = estimate_wall_temperature(points, tol=wall_tol)
     mast = points[-1]
     mean_val = 0.5 * (mast.left_wall + mast.right_wall)
     return ThermographResult(
         points=points,
         black_temperature=b_temp,
         white_temperature=w_temp,
-        estimated_temperature=0.5 * (b_temp + w_temp),
+        estimated_temperature=min(b_temp, w_temp),
         mean_value=mean_val,
+        wall_temperature=wall_temp,
     )
 
 
@@ -604,6 +708,11 @@ def binary_search_temperature(
 ) -> float:
     """Binary-searches the discrete stack grid for ``side_to_move``'s ``T*``.
 
+    Assumes taking ``COUPON`` is monotonic in stack height ``T`` (once
+    ``COUPON`` is preferred at ``T``, it remains preferred for higher ``T``).
+    For noisy evaluators or non-monotonic win-rate utilities, prefer
+    ``sweep_thermograph`` with a score-only engine.
+
     Args:
         evaluator: Probe callback returning ``(best_move, winrate, score)``.
         moves: Setup move list ``[(color, gtp_move), ...]``.
@@ -617,8 +726,10 @@ def binary_search_temperature(
         Estimated switching temperature ``T*`` within ``+-step/2``.
 
     Raises:
-        ValueError: If range or step is invalid.
+        ValueError: If ``komi``, range, or ``step`` is invalid.
     """
+    if not math.isfinite(komi):
+        raise ValueError(f"komi must be finite, got {komi}.")
     norm_side = _normalize_color(side_to_move)
     _validate_temp_range(t_min, t_max, step)
     lo = round(t_min / step)
@@ -663,12 +774,17 @@ def parse_move_list(moves_str: str) -> list[tuple[str, str]]:
 def build_arg_parser() -> argparse.ArgumentParser:
     """Builds the CLI argument parser for ``probe_temp.py``."""
     parser = argparse.ArgumentParser(
-        description="Estimate Environmental Go move temperature & thermograph."
+        description=(
+            "Estimate Environmental Go position temperature & thermograph."
+        )
     )
     parser.add_argument(
         "--engine-cmd",
         required=True,
-        help="Command line to launch GTP engine (e.g. './roost gtp m.pt 200').",
+        help=(
+            "Command line to launch GTP engine "
+            "(e.g. './roost gtp m.pt 200 --score-only')."
+        ),
     )
     parser.add_argument(
         "--moves",
@@ -717,7 +833,7 @@ def main(argv: list[str] | None = None) -> None:
                 t_max=args.t_max,
                 step=args.step,
             )
-            est = 0.5 * (b_temp + w_temp)
+            est = min(b_temp, w_temp)
             if args.as_json:
                 print(
                     json.dumps(
@@ -750,7 +866,8 @@ def main(argv: list[str] | None = None) -> None:
         print(
             f"Estimated temperature: {result.estimated_temperature:.2f} "
             f"(Black={result.black_temperature:.2f}, "
-            f"White={result.white_temperature:.2f}), "
+            f"White={result.white_temperature:.2f}, "
+            f"wall={result.wall_temperature:.2f}), "
             f"mean={result.mean_value:+.2f}"
         )
         print("   T |  L(T)  |  R(T)  | B_move | W_move")

@@ -778,6 +778,64 @@ TEST(GameTest, MctsCgtBlackSenteTemperatureThresholdForBothPlayers) {
   EXPECT_EQ(white_cool_player.get_move(white_cool).get_index(), kSente);
 }
 
+TEST(GameTest, MctsScoreOnlyModeAndKomiCouponInvariance) {
+  constexpr int kMoveA = 1 * game::kBoardSize + 1;
+  constexpr int kMoveB = 7 * game::kBoardSize + 7;
+
+  // Feature-only evaluator reading strictly from EncodeFeatures (never calling
+  // get_komi or get_coupon_score_diff directly), with adversarial win values.
+  class FeatureOnlyAdversarialEvaluator : public Evaluator {
+   public:
+    Evaluation Evaluate(const game::GameState& state) override {
+      std::array<float, game::kInputChannels * game::kNumBoardPoints> buf{};
+      EncodeFeatures(state, buf.data());
+      constexpr std::size_t kArea =
+          static_cast<std::size_t>(game::kNumBoardPoints);
+      const bool cur_is_black = buf[4 * kArea] > 0.5f;
+      const float* black_plane =
+          cur_is_black ? buf.data() : (buf.data() + kArea);
+
+      std::vector<float> policy(game::kNumActions, 0.0f);
+      if (black_plane[kMoveA] > 0.5f) {
+        AssignNeutralBoardPolicy(state, &policy, kMoveA, kMoveB);
+        // Misleading +1 win, worse remaining score (-10).
+        return {policy, 1.0f, -10.0f / game::kScoreScale};
+      }
+      if (black_plane[kMoveB] > 0.5f) {
+        AssignNeutralBoardPolicy(state, &policy, kMoveA, kMoveB);
+        // Misleading -1 win, better remaining score (+10).
+        return {policy, -1.0f, 10.0f / game::kScoreScale};
+      }
+      policy[kMoveA] = 0.5f;
+      policy[kMoveB] = 0.5f;
+      return {policy, 0.0f, 0.0f};
+    }
+  };
+
+  auto eval = std::make_shared<FeatureOnlyAdversarialEvaluator>();
+
+  // 1. score_only ignores adversarial win_value even at extreme komi=100.
+  const game::GameState base_state(/*komi=*/100.0f);
+  MCTSPlayer base_player(eval, /*playouts=*/80, /*eval_mode=*/true, false, 0, 0,
+                         /*c_score=*/0.0f, /*score_only=*/true);
+  EXPECT_EQ(base_player.get_move(base_state).get_index(), kMoveB);
+  const float base_score = base_player.get_score_mean(base_state);
+  EXPECT_NEAR(base_score, 10.0f - 100.0f, 3.0f);
+
+  // 2. Shifting both komi and coupon_score_diff by +12.5 leaves channel 8 and
+  // reconstructed total_score strictly invariant.
+  game::GameState shifted_state(/*komi=*/112.5f,
+                                game::CouponConfig{12.5f, 0.5f, 1});
+  shifted_state.move(
+      game::Action(game::Color::kBlack, game::ActionType::kCoupon));
+  shifted_state.move(
+      game::Action(game::Color::kWhite, game::ActionType::kPass));
+  MCTSPlayer shifted_player(eval, /*playouts=*/80, /*eval_mode=*/true, false, 0,
+                            0, /*c_score=*/0.0f, /*score_only=*/true);
+  EXPECT_EQ(shifted_player.get_move(shifted_state).get_index(), kMoveB);
+  EXPECT_NEAR(shifted_player.get_score_mean(shifted_state), base_score, 1e-4f);
+}
+
 TEST(GameTest, MctsPreservesRootOnEarlierTurnTransposition) {
   // Reproduces a legal 6-move transposition where turn-0 search inserts a
   // cached node at turn 4, and the real game later reaches the identical board

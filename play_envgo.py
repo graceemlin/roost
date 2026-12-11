@@ -85,8 +85,8 @@ class LiveEnvGoSession:
             raise ValueError("komi must be finite.")
         if python_playouts < 1:
             raise ValueError("python_playouts must be >= 1.")
-        if not math.isfinite(c_score):
-            raise ValueError("c_score must be finite.")
+        if not math.isfinite(c_score) or c_score < 0.0:
+            raise ValueError("c_score must be finite and non-negative.")
         self._lock = threading.Lock()
         self._engine_cmd = engine_cmd
         self._owns_gtp = gtp_client is None and engine_cmd is not None
@@ -324,7 +324,7 @@ class LiveEnvGoSession:
                 evaluator = probe_temp.PythonMctsProbeClient(
                     mcts_player.simple_mcts_evaluation,
                     playouts=self._python_playouts,
-                    c_score=max(self._c_score, 0.5),
+                    score_only=True,
                 ).evaluate
             try:
                 b_temp = probe_temp.binary_search_temperature(
@@ -350,7 +350,7 @@ class LiveEnvGoSession:
             return {
                 "black_temperature": b_temp,
                 "white_temperature": w_temp,
-                "estimated_temperature": 0.5 * (b_temp + w_temp),
+                "estimated_temperature": min(b_temp, w_temp),
             }
 
     def undo(self) -> dict[str, Any]:

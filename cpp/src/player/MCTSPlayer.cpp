@@ -22,7 +22,7 @@
 
 MCTSPlayer::MCTSPlayer(std::shared_ptr<Evaluator> evaluator, int playouts,
                        bool eval_mode, bool use_pcr, int pcr_small, int pcr_big,
-                       float c_score)
+                       float c_score, bool score_only)
     : evaluator_(std::move(evaluator)),
       gen_(rd_()),
       playouts_(playouts),
@@ -30,7 +30,8 @@ MCTSPlayer::MCTSPlayer(std::shared_ptr<Evaluator> evaluator, int playouts,
       use_pcr_(use_pcr),
       pcr_small_(pcr_small),
       pcr_big_(pcr_big),
-      c_score_(c_score) {
+      c_score_(c_score),
+      score_only_(score_only) {
   if (evaluator_ == nullptr) {
     throw std::invalid_argument("MCTSPlayer requires a non-null evaluator");
   }
@@ -40,7 +41,10 @@ MCTSPlayer::MCTSPlayer(std::shared_ptr<Evaluator> evaluator, int playouts,
 }
 
 float MCTSPlayer::ComputeUtility(float win_value, float total_score_points,
-                                 float c_score) {
+                                 float c_score, bool score_only) {
+  if (score_only) {
+    return total_score_points / kScoreUtilityScale;
+  }
   if (c_score == 0.0f) {
     return win_value;
   }
@@ -127,10 +131,10 @@ game::Action MCTSPlayer::get_move(game::GameState state,
   for (const int legal_idx : legal_actions) {
     const int visits = pruned_root.visit_counts[legal_idx];
     const float tie_score =
-        visits > 0
-            ? sign * ComputeUtility(pruned_root.q_win[legal_idx],
-                                    pruned_root.q_score[legal_idx], c_score_)
-            : pruned_root.priors[legal_idx];
+        visits > 0 ? sign * ComputeUtility(pruned_root.q_win[legal_idx],
+                                           pruned_root.q_score[legal_idx],
+                                           c_score_, score_only_)
+                   : pruned_root.priors[legal_idx];
     if (visits > max_visits || (visits == max_visits && tie_score > best_tie)) {
       best_action_idx = legal_idx;
       max_visits = visits;
@@ -220,9 +224,11 @@ MCTSPlayer::BackupResult MCTSPlayer::Visit(const game::GameState& state,
     }
 
     // Reconstruct total final score in points (Black perspective) by adding
-    // already-collected coupon_score_diff back to predicted remaining score.
+    // the known off-board lead (coupon_score_diff - komi) back to predicted
+    // remaining score (final_area_diff + future_coupon_diff).
     const float total_score =
-        eval.score_mean * game::kScoreScale + state.get_coupon_score_diff();
+        eval.score_mean * game::kScoreScale +
+        (state.get_coupon_score_diff() - state.get_komi());
     if (!std::isfinite(total_score)) {
       throw std::invalid_argument(
           "Evaluator score_mean overflowed finite range");
@@ -253,15 +259,16 @@ MCTSPlayer::BackupResult MCTSPlayer::Visit(const game::GameState& state,
       }
     }
     const float sign = (state.get_turn() == game::Color::kBlack) ? 1.0f : -1.0f;
-    const float parent_u =
-        sign * ComputeUtility(node.mean_win, node.mean_score, c_score_);
+    const float parent_u = sign * ComputeUtility(node.mean_win, node.mean_score,
+                                                 c_score_, score_only_);
     const float c_fpu_term = parent_u - kMctsCfpu * std::sqrt(explored_p);
 
     for (const int legal_idx : legal_actions) {
       float q_term = c_fpu_term;
       if (node.visit_counts[legal_idx] > 0) {
         q_term = sign * ComputeUtility(node.q_win[legal_idx],
-                                       node.q_score[legal_idx], c_score_);
+                                       node.q_score[legal_idx], c_score_,
+                                       score_only_);
       }
       const float u =
           q_term + kMctsCpuct * node.priors[legal_idx] * sqrt_term /

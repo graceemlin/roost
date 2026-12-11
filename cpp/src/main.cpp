@@ -1,5 +1,8 @@
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <exception>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -12,6 +15,7 @@
 #include "player/AbstractPlayer.h"
 #include "player/Evaluator.h"
 #include "player/MCTSPlayer.h"
+#include "player/MCTS_defs.h"
 #include "player/NNEvaluator.h"
 
 namespace {
@@ -163,11 +167,13 @@ int TestStrength(const std::string& model1_file, const std::string& model2_file,
   return win_counter->load();
 }
 
-void RunGtp(const std::string& model_file, int playouts) {
+void RunGtp(const std::string& model_file, int playouts, float c_score,
+            bool score_only) {
   std::shared_ptr<Evaluator> eval =
       std::make_shared<NNEvaluator<1>>(model_file);
-  std::shared_ptr<AbstractPlayer> engine =
-      std::make_shared<MCTSPlayer>(eval, playouts, true);
+  std::shared_ptr<AbstractPlayer> engine = std::make_shared<MCTSPlayer>(
+      eval, playouts, /*eval_mode=*/true, /*use_pcr=*/false, /*pcr_small=*/0,
+      /*pcr_big=*/0, c_score, score_only);
   GTP gtp_runner(engine);
   gtp_runner.run();
 }
@@ -232,10 +238,53 @@ int main(int argc, char* argv[]) {
   }
   if (command == "gtp") {
     if (argc < 4) {
-      std::cout << "gtp usage: ./roost gtp <model_file> <playouts>\n";
+      std::cout << "gtp usage: ./roost gtp <model_file> <playouts> "
+                   "[--c-score <float>] [--score-only]\n";
       return -1;
     }
-    RunGtp(argv[2], std::stoi(argv[3]));
+    int playouts = 0;
+    try {
+      std::size_t pos = 0;
+      const std::string playouts_str = argv[3];
+      playouts = std::stoi(playouts_str, &pos);
+      if (pos != playouts_str.size() || playouts < 1) {
+        std::cout << "Invalid playouts value: " << playouts_str << "\n";
+        return -1;
+      }
+    } catch (const std::exception&) {
+      std::cout << "Invalid playouts value: " << argv[3] << "\n";
+      return -1;
+    }
+    float c_score = kDefaultScoreUtilityWeight;
+    bool score_only = false;
+    for (int i = 4; i < argc; ++i) {
+      const std::string arg = argv[i];
+      if (arg == "--score-only") {
+        score_only = true;
+      } else if (arg == "--c-score") {
+        if (i + 1 >= argc) {
+          std::cout << "--c-score requires a float argument\n";
+          return -1;
+        }
+        const std::string val_str = argv[++i];
+        try {
+          std::size_t pos = 0;
+          c_score = std::stof(val_str, &pos);
+          if (pos != val_str.size() || !std::isfinite(c_score) ||
+              c_score < 0.0f) {
+            std::cout << "Invalid --c-score value: " << val_str << "\n";
+            return -1;
+          }
+        } catch (const std::exception&) {
+          std::cout << "Invalid --c-score value: " << val_str << "\n";
+          return -1;
+        }
+      } else {
+        std::cout << "Unknown flag: " << arg << "\n";
+        return -1;
+      }
+    }
+    RunGtp(argv[2], playouts, c_score, score_only);
     return 0;
   }
   return -1;

@@ -120,17 +120,18 @@ def test_sgf_parsing_coupons_comment_isolation_and_remaining_score(
     # Board stone ;W[bc] at (1, 2) must appear on ply 2 opponent plane (ch 1).
     assert states[2, 1, 1, 2] == pytest.approx(1.0)
 
-    # Verify remaining_score_target = (final_score - coupon_diff_at_ply) / 20.0:
-    # Ply 0 (B:zz +6.0): diff = 0.0   -> (10.5 - 0.0) / 20.0  = +0.525
-    # Ply 1 (W:bc):      diff = +6.0  -> (10.5 - 6.0) / 20.0  = +0.225
-    # Ply 2 (B:zz +5.5): diff = +6.0  -> (10.5 - 6.0) / 20.0  = +0.225
-    # Ply 3 (W:zz -5.0): diff = +11.5 -> (10.5 - 11.5) / 20.0 = -0.050
-    # Ply 4 (B:zz +4.5): diff = +6.5  -> (10.5 - 6.5) / 20.0  = +0.200
-    # Ply 5 (W:de):      diff = +11.0 -> (10.5 - 11.0) / 20.0 = -0.025
-    # Ply 6 (B pass):    diff = +11.0 -> (10.5 - 11.0) / 20.0 = -0.025
-    # Ply 7 (W pass):    diff = +11.0 -> (10.5 - 11.0) / 20.0 = -0.025
+    # Verify remaining_score_target =
+    # (final_score - (coupon_diff_at_ply - komi)) / 20.0 with komi = 5.5:
+    # Ply 0 (B:zz +6.0): diff = 0.0   -> (10.5 - (0.0 - 5.5)) / 20.0  = +0.800
+    # Ply 1 (W:bc):      diff = +6.0  -> (10.5 - (6.0 - 5.5)) / 20.0  = +0.500
+    # Ply 2 (B:zz +5.5): diff = +6.0  -> (10.5 - (6.0 - 5.5)) / 20.0  = +0.500
+    # Ply 3 (W:zz -5.0): diff = +11.5 -> (10.5 - (11.5 - 5.5)) / 20.0 = +0.225
+    # Ply 4 (B:zz +4.5): diff = +6.5  -> (10.5 - (6.5 - 5.5)) / 20.0  = +0.475
+    # Ply 5 (W:de):      diff = +11.0 -> (10.5 - (11.0 - 5.5)) / 20.0 = +0.250
+    # Ply 6 (B pass):    diff = +11.0 -> (10.5 - (11.0 - 5.5)) / 20.0 = +0.250
+    # Ply 7 (W pass):    diff = +11.0 -> (10.5 - (11.0 - 5.5)) / 20.0 = +0.250
     expected_scores = np.array(
-        [0.525, 0.225, 0.225, -0.05, 0.2, -0.025, -0.025, -0.025],
+        [0.8, 0.5, 0.5, 0.225, 0.475, 0.25, 0.25, 0.25],
         dtype=np.float32,
     )
     np.testing.assert_allclose(scores, expected_scores, atol=1e-6)
@@ -143,7 +144,7 @@ def test_sgf_parsing_coupons_comment_isolation_and_remaining_score(
     assert aug_p.shape == (64, macros.NUM_ACTIONS)
     assert aug_w.shape == (64,)
     assert aug_sc.shape == (64,)
-    np.testing.assert_allclose(aug_sc[:8], np.full((8,), 0.525), atol=1e-6)
+    np.testing.assert_allclose(aug_sc[:8], np.full((8,), 0.8), atol=1e-6)
 
     # Resignation game with coupons: skipped when skip_resign=True, and emits
     # exact 0.0 score targets (NOT -coupon_diff / 20) when skip_resign=False.
@@ -278,17 +279,19 @@ def test_python_match_envgo_records_4_tuple_targets() -> None:
         black,
         white,
         board_size=9,
-        komi=0.0,
+        komi=5.5,
         gui=False,
         save_data=True,
         coupon_config=game.CouponConfig(4.0, 0.5, 2),
     )
     winner = env_match.play()
-    assert winner == macros.BLACK
+    assert winner == macros.WHITE
     states, policies, wins, scores = env_match.get_train_data()
     assert states.shape == (4, macros.INPUT_CHANNELS, 9, 9)
     assert policies.shape == (4, macros.NUM_ACTIONS)
-    np.testing.assert_allclose(wins, [1.0, 1.0, 1.0, 1.0], atol=1e-6)
+    np.testing.assert_allclose(wins, [-1.0, -1.0, -1.0, -1.0], atol=1e-6)
+    # Final score = 0 + (4.0 - 3.5) - 5.5 = -5.0, so remaining score
+    # (final_score - (diff - komi)) / 20 == (0.5 - diff) / 20 (komi-invariant).
     expected_rem = np.array(
         [
             (0.5 - 0.0) / 20.0,

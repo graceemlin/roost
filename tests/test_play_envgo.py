@@ -424,6 +424,8 @@ def test_init_prevents_subprocess_leak_on_validation_or_sync_error(
             coupon_config=game.CouponConfig(12.0, 0.5, 99),
             engine_cmd="dummy",
         )
+    with pytest.raises(ValueError, match="c_score"):
+        play_envgo.LiveEnvGoSession(c_score=-0.1, engine_cmd="dummy")
     assert not spawned
 
     # Sync failure after spawn must close the spawned client.

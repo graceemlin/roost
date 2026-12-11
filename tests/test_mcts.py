@@ -434,3 +434,84 @@ def test_python_mcts_non_finite_outputs_and_shape_validation() -> None:
         )
         with pytest.raises(ValueError, match="Expected policy of shape"):
             bad_shape_player.get_move(root)
+
+
+def test_python_mcts_score_only_mode_and_komi_invariance() -> None:
+    """Verifies score_only ignores win_value and stays invariant to komi."""
+    move_a = 1 * macros.BOARD_SIZE + 1
+    move_b = 7 * macros.BOARD_SIZE + 7
+
+    def adversarial_win_eval(state: game.Game) -> tuple[Any, float, float]:
+        priors = np.zeros((macros.NUM_ACTIONS,), dtype=np.float32)
+        if state.board[1][1] == macros.BLACK:
+            _assign_neutral_board_policy(state, priors, move_a, move_b)
+            # High win value (+1.0), worse score (-10).
+            return priors, 1.0, -10.0 / macros.SCORE_SCALE
+        if state.board[7][7] == macros.BLACK:
+            _assign_neutral_board_policy(state, priors, move_a, move_b)
+            # Low win value (-1.0), much better score (+10).
+            return priors, -1.0, 10.0 / macros.SCORE_SCALE
+        priors[move_a] = 0.5
+        priors[move_b] = 0.5
+        return priors, 0.0, 0.0
+
+    # Even with huge komi=100 (which would saturate tanh), score_only picks B
+    # and reconstructs total_score = remaining_score + (coupon_diff - komi).
+    root = game.Game(board_size=9, komi=100.0, gui=False)
+    score_player = mcts_player.MCTSPlayer(
+        9,
+        macros.BLACK,
+        adversarial_win_eval,
+        playouts=80,
+        c_score=0.0,
+        eval_mode=True,
+        score_only=True,
+    )
+    assert score_player.get_move(root).to_index() == move_b
+    assert score_player.last_root is not None
+    assert score_player.last_root.mean_score() == pytest.approx(
+        10.0 - 100.0, abs=3.0
+    )
+
+    # Identical (coupon_score_diff - komi) must yield identical total_score
+    # even when komi and coupon_score_diff are shifted by +12.5.
+    shifted = game.Game(
+        board_size=9,
+        komi=112.5,
+        gui=False,
+        coupon_config=game.CouponConfig(12.5, 0.5, 1),
+    )
+    shifted.move(game.Action(macros.BLACK, macros.COUPON))
+    shifted.move(game.Action(macros.WHITE, macros.PASS))
+    shifted_player = mcts_player.MCTSPlayer(
+        9,
+        macros.BLACK,
+        adversarial_win_eval,
+        playouts=80,
+        c_score=0.0,
+        eval_mode=True,
+        score_only=True,
+    )
+    assert shifted_player.get_move(shifted).to_index() == move_b
+    assert shifted_player.last_root is not None
+    assert shifted_player.last_root.mean_score() == pytest.approx(
+        score_player.last_root.mean_score(), abs=1e-4
+    )
+
+    # playouts < 1 must raise ValueError; float32 total_score overflow must
+    # raise ValueError (matching C++ MCTSPlayer).
+    with pytest.raises(ValueError, match="playouts"):
+        mcts_player.MCTSPlayer(
+            9, macros.BLACK, adversarial_win_eval, playouts=0
+        )
+    ok_policy = np.ones((macros.NUM_ACTIONS,), dtype=np.float32)
+
+    def overflow_eval(unused_state: game.Game) -> tuple[Any, float, float]:
+        del unused_state
+        return ok_policy, 0.0, 3e37
+
+    overflow_player = mcts_player.MCTSPlayer(
+        9, macros.BLACK, overflow_eval, playouts=2, eval_mode=True
+    )
+    with pytest.raises(ValueError, match="overflowed"):
+        overflow_player.get_move(game.Game(board_size=9, komi=0.0, gui=False))

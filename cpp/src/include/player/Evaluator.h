@@ -87,7 +87,8 @@ class Evaluator {
     // Win/loss value in [-1, 1] (+1 Black win, -1 White win).
     float value;
     // Predicted normalized remaining score
-    // (final_score - current_coupon_score_diff) / game::kScoreScale from
+    // (final_score - (current_coupon_score_diff - komi)) / game::kScoreScale
+    // (= (final_area_diff + future_coupon_diff) / game::kScoreScale) from
     // Black's perspective.
     float score_mean;
   };

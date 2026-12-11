@@ -86,7 +86,7 @@ def test_nn_player_evaluate_handles_terminal_states() -> None:
     assert score_mean == 0.0
 
     # Black win via coupon with komi=5.0: area=0, coupon_diff=+10.0, score=+5.0,
-    # remaining_score = (score - coupon_diff) / 20.0 = -5.0 / 20.0 = -0.25.
+    # remaining_score = (score - (coupon_diff - komi)) / 20.0 = 0.0.
     b_win = game.Game(
         board_size=9,
         komi=5.0,
@@ -99,15 +99,31 @@ def test_nn_player_evaluate_handles_terminal_states() -> None:
     policy, win_val, score_mean = nn_player.evaluate(b_win, model=None)
     assert policy.shape == (macros.NUM_ACTIONS,)
     assert win_val == 1.0
-    assert score_mean == pytest.approx(-0.25)
+    assert score_mean == pytest.approx(0.0)
 
-    # White win by komi=7.5 on empty board: remaining_score = -7.5 / 20.0.
+    # White win by komi=7.5 on empty board: area=0 -> remaining_score = 0.0.
     w_win = game.Game(board_size=9, komi=7.5, gui=False)
     w_win.move(game.Action(macros.BLACK, macros.PASS))
     w_win.move(game.Action(macros.WHITE, macros.PASS))
     _, win_val, score_mean = nn_player.evaluate(w_win, model=None)
     assert win_val == -1.0
-    assert score_mean == pytest.approx(-7.5 / macros.SCORE_SCALE)
+    assert score_mean == pytest.approx(0.0)
+
+    # Non-zero board area (+81) with non-zero komi & coupon_diff: remaining
+    # score equals pure area_diff / 20.0 regardless of komi or coupon history.
+    area_win = game.Game(
+        board_size=9,
+        komi=5.5,
+        gui=False,
+        coupon_config=game.CouponConfig(6.0, 0.5, 1),
+    )
+    area_win.move(game.Action(macros.BLACK, macros.PLAY, 0, 0))
+    area_win.move(game.Action(macros.WHITE, macros.COUPON))
+    area_win.move(game.Action(macros.BLACK, macros.PASS))
+    area_win.move(game.Action(macros.WHITE, macros.PASS))
+    _, win_val, score_mean = nn_player.evaluate(area_win, model=None)
+    assert win_val == 1.0
+    assert score_mean == pytest.approx(81.0 / macros.SCORE_SCALE)
 
 
 def test_cpp_python_nine_channel_feature_parity() -> None:

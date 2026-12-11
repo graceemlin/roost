@@ -88,7 +88,7 @@ class Match:
         Returns:
             4-tuple of float32 NumPy arrays with shapes ``(N, 9, 9, 9)``,
             ``(N, 83)``, ``(N,)``, and ``(N,)``. Remaining score targets equal
-            ``(final_score - coupon_score_diff) / macros.SCORE_SCALE``.
+            ``(final_score - (coupon_score_diff - komi)) / macros.SCORE_SCALE``.
 
         Raises:
             RuntimeError: If ``save_data`` was not enabled or game unfinished.
@@ -123,7 +123,7 @@ class Match:
         wins_arr = np.full((len(self.states),), win_val, dtype=np.float32)
         scores_arr = np.array(
             [
-                (final_score - diff) / macros.SCORE_SCALE
+                (final_score - (diff - self.game.komi)) / macros.SCORE_SCALE
                 for diff in self.coupon_diffs
             ],
             dtype=np.float32,

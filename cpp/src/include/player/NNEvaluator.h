@@ -235,7 +235,8 @@ Evaluator::Evaluation NNEvaluator<threads>::Evaluate(
       terminal_value = -1.0f;
     }
     const float remaining_score =
-        (state.score() - state.get_coupon_score_diff()) / game::kScoreScale;
+        (state.score() - (state.get_coupon_score_diff() - state.get_komi())) /
+        game::kScoreScale;
     return {{}, terminal_value, remaining_score};
   }
   std::int64_t batch_idx = 0;

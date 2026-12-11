@@ -338,7 +338,7 @@ def save(
                 rem_score = (
                     0.0
                     if final_score is None
-                    else (final_score - state.coupon_score_diff)
+                    else (final_score - (state.coupon_score_diff - state.komi))
                     / macros.SCORE_SCALE
                 )
                 if augment:

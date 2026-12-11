@@ -8,7 +8,7 @@
 
 This fork of [Roost](https://github.com/jchiu342/roost) implements a 9×9 **Environmental Go** (Coupon Go) AlphaGo Zero engine in C++20 and PyTorch, with dual win/score-margin heads, GTP extensions, and Combinatorial Game Theory (CGT) temperature / thermograph probing.
 
-Environmental Go, devised by Elwyn Berlekamp, modifies Go by adding a descending stack of point-valued coupons ("an environment of simple gote") alongside the board, allowing move temperatures and local thermographs to be measured directly through self-play and search.
+Environmental Go, devised by Elwyn Berlekamp, modifies Go by adding a descending stack of point-valued coupons ("an environment of simple gote") alongside the board, allowing position temperatures and global (or isolated local) thermographs to be estimated directly through self-play and search.
 
 ---
 
@@ -43,10 +43,10 @@ Environmental Go, devised by Elwyn Berlekamp, modifies Go by adding a descending
 * **Outputs (`net.Net`, exported as a 3-tuple via `torch.jit.script`):**
   * `policy_logits`: `[batch, 83]`
   * `win_value`: `[batch, 1]` (`tanh` in `[-1, 1]`, Black perspective)
-  * `score_mean`: `[batch, 1]` linear prediction of normalized remaining score `(final_score - coupon_score_diff) / 20.0` (Black perspective, invariant to past coupon history)
-* **Dual-Utility MCTS (`MCTSPlayer`):** Reconstructs total score `score_mean * 20.0 + coupon_score_diff`, backs up `win_value` and `total_score` running means separately, and evaluates KataGo-style utility during PUCT selection and visit tie-breaking:
+  * `score_mean`: `[batch, 1]` linear prediction of normalized remaining score `(final_score - (coupon_score_diff - komi)) / 20.0` (`= (final_area_diff + future_coupon_diff) / 20.0`, Black perspective, stripping out the realized off-board offset `coupon_score_diff - komi` so training targets are not confounded by `komi` or past coupons)
+* **Dual-Utility & Score-Only MCTS (`MCTSPlayer`):** Reconstructs total score `score_mean * 20.0 + (coupon_score_diff - komi)`, backs up `win_value` and `total_score` running means separately, and evaluates KataGo-style utility during PUCT selection and visit tie-breaking:
   $$U = v_{\text{win}} + c_{\text{score}} \tanh\!\left(\frac{s_{\text{total}}}{20}\right)$$
-  with configurable `c_score` (default `0.15`; `0.0` recovers pure win/loss AlphaZero backup) and sign flip for White.
+  with configurable `c_score` (default `0.15`; `0.0` recovers pure win/loss AlphaZero backup) and sign flip for White. Enabling `score_only` (`--score-only` in GTP) switches to pure linear score maximization $U = s_{\text{total}} / 20$ (ignoring `win_value`, making MCTS PUCT selection invariant to constant `komi` shifts for a fixed evaluator; note that a trained neural network still observes `coupon_score_diff - komi` through channel 8) for CGT thermograph probing.
 
 ---
 
@@ -114,7 +114,7 @@ pytest -v tests/
 
 ## GTP Extensions & Temperature / Thermograph Probing
 
-The C++ GTP v2 interface (`./roost gtp <model.pt> <playouts>`) supports:
+The C++ GTP v2 interface (`./roost gtp <model.pt> <playouts> [--c-score <float>] [--score-only]`) supports:
 
 * `komi <float>` — Set komi (replaying compatible history if present).
 * `set_coupons <top> <step> <count>` — Configure the descending coupon stack.
@@ -144,24 +144,28 @@ python3 play_envgo.py --web \
 python3 play_envgo.py --playouts 60
 ```
 
-### Probing Move Temperature & Thermograph Walls (`probe_temp.py`)
+### Probing Position Temperature & Thermograph Walls (`probe_temp.py`)
 
-`probe_temp.py` sweeps or binary-searches the starting coupon stack height `T` (with fine step `delta`, default `0.5`) and subtracts the exact discrete alternating-sum stack baseline $B(T, \delta, n)$ ($T/2$ for even stack parity, $(T + \delta)/2$ for odd stack parity):
+`probe_temp.py` sweeps or binary-searches the starting full-stack height `T` (with fine step `delta`, default `0.5`, and `n = round(T / delta)` coupons) for the whole board position and subtracts the exact discrete alternating-sum stack baseline $B(T, \delta, n)$ ($T/2$ for even stack parity, $(T + \delta)/2$ for odd stack parity):
 
 * Left wall (Black to move): $L(T) = \text{score}_B(T) - B(T, \delta, n)$
 * Right wall (White to move): $R(T) = \text{score}_W(T) + B(T, \delta, n)$
 
+Switch-point temperature is combined as $\min(T_B, T_W)$, which prevents upward bias on single-sente positions where one player has a score-tied sente move above the true temperature. Full sweeps also compute `wall_temperature` from consecutive-pair averaged wall convergence to detect where $L(T)$ and $R(T)$ meet—including double-sente or symmetric canceling positions where *both* players have score-tied moves above $T^*$.
+
+> **CGT caveats:** Because `score()` includes `-komi`, $L(T)$ and $R(T)$ represent the global thermograph of $G - \text{komi}$ (to measure an isolated local thermograph, construct a position with only that local subgame active), and `mean_value` equals the CGT mean only when $T_{\max} \ge T^*$. Pass `--score-only` to `./roost gtp` so MCTS maximizes expected score rather than winrate; finite coupon step $\delta$ introduces $O(\delta)$ staircase discretization below the mast and $O(\delta)$ alternating wall oscillation above the mast for non-grid temperatures (canceled by pair-averaging in `wall_temperature` and by $\frac{1}{2}(L(T) + R(T))$ in `mean_value`), `--binary-search` assumes monotonicity in `T`, and classical loop-free thermography is approximate in positions with active ko.
+
 ```bash
-# Full thermograph sweep across T in [0, 15] with step 0.5:
+# Full thermograph sweep across T in [0, 15] with step 0.5 (score-only MCTS):
 python3 probe_temp.py \
-  --engine-cmd "./cpp/build-release/roost gtp checkpoints/envgo_0.pt 250" \
+  --engine-cmd "./cpp/build-release/roost gtp checkpoints/envgo_0.pt 250 --score-only" \
   --moves "B D4, W E5" \
   --komi 7.5 \
   --t-min 0 --t-max 15 --step 0.5
 
 # Fast binary search for Black and White switch temperatures (JSON output):
 python3 probe_temp.py \
-  --engine-cmd "./cpp/build-release/roost gtp checkpoints/envgo_0.pt 250" \
+  --engine-cmd "./cpp/build-release/roost gtp checkpoints/envgo_0.pt 250 --score-only" \
   --moves "B D4, W E5" \
   --komi 7.5 \
   --binary-search --json

@@ -11,5 +11,6 @@ inline constexpr int kTemp0MoveNumTrain = 20;
 inline constexpr int kTemp0MoveNumVal = 16;
 inline constexpr float kDefaultScoreUtilityWeight = 0.15f;
 inline constexpr float kScoreUtilityScale = 20.0f;
+inline constexpr int kDefaultSelfPlayMinPassStones = 32;
 
 #endif  // ROOST_PLAYER_MCTS_DEFS_H_

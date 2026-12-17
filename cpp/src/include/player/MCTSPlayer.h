@@ -6,6 +6,7 @@
 #include <random>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "game/Action.h"
 #include "game/GameState.h"
@@ -26,6 +27,9 @@ class MCTSPlayer : public AbstractPlayer {
     int total_visits = 0;
     float mean_win = 0.0f;
     float mean_score = 0.0f;
+    // Raw evaluator leaf prediction saved at expansion for uncorrupted FPU.
+    float nn_win = 0.0f;
+    float nn_score = 0.0f;
   };
 
  public:
@@ -33,7 +37,7 @@ class MCTSPlayer : public AbstractPlayer {
                       bool eval_mode = false, bool use_pcr = false,
                       int pcr_small = 0, int pcr_big = 0,
                       float c_score = kDefaultScoreUtilityWeight,
-                      bool score_only = false);
+                      bool score_only = false, int min_pass_stones = 0);
 
   game::Action get_move(game::GameState state,
                         std::string* playout_log) override;
@@ -51,6 +55,8 @@ class MCTSPlayer : public AbstractPlayer {
 
   static float ComputeUtility(float win_value, float total_score_points,
                               float c_score, bool score_only = false);
+  [[nodiscard]] std::vector<int> GetSearchActions(
+      const game::GameState& state) const;
   BackupResult Visit(const game::GameState& state, int depth = 0);
   void ApplyDirichletNoise(const game::GameState& state);
 
@@ -65,6 +71,7 @@ class MCTSPlayer : public AbstractPlayer {
   int pcr_big_;
   float c_score_;
   bool score_only_;
+  int min_pass_stones_;
   double eval_time_ = 0.0;
 };
 

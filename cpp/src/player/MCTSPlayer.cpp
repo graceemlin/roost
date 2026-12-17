@@ -20,9 +20,24 @@
 #include "player/Evaluator.h"
 #include "player/MCTS_defs.h"
 
+namespace {
+
+int CountBoardStones(const game::GameState& state) {
+  const game::Color* board = state.get_board(0);
+  int count = 0;
+  for (int i = 0; i < game::kNumBoardPoints; ++i) {
+    if (board[i] != game::Color::kEmpty) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+}  // namespace
+
 MCTSPlayer::MCTSPlayer(std::shared_ptr<Evaluator> evaluator, int playouts,
                        bool eval_mode, bool use_pcr, int pcr_small, int pcr_big,
-                       float c_score, bool score_only)
+                       float c_score, bool score_only, int min_pass_stones)
     : evaluator_(std::move(evaluator)),
       gen_(rd_()),
       playouts_(playouts),
@@ -31,12 +46,17 @@ MCTSPlayer::MCTSPlayer(std::shared_ptr<Evaluator> evaluator, int playouts,
       pcr_small_(pcr_small),
       pcr_big_(pcr_big),
       c_score_(c_score),
-      score_only_(score_only) {
+      score_only_(score_only),
+      min_pass_stones_(min_pass_stones) {
   if (evaluator_ == nullptr) {
     throw std::invalid_argument("MCTSPlayer requires a non-null evaluator");
   }
   if (!std::isfinite(c_score_) || c_score_ < 0.0f) {
     throw std::invalid_argument("c_score must be finite and non-negative");
+  }
+  if (min_pass_stones_ < 0 || min_pass_stones_ > game::kNumBoardPoints) {
+    throw std::invalid_argument(
+        "min_pass_stones must be in [0, kNumBoardPoints]");
   }
 }
 
@@ -50,6 +70,23 @@ float MCTSPlayer::ComputeUtility(float win_value, float total_score_points,
   }
   return win_value +
          c_score * std::tanh(total_score_points / kScoreUtilityScale);
+}
+
+std::vector<int> MCTSPlayer::GetSearchActions(
+    const game::GameState& state) const {
+  const std::vector<int>& legal = *state.get_legal_action_indexes();
+  if (min_pass_stones_ <= 0 || legal.size() <= 1 ||
+      CountBoardStones(state) >= min_pass_stones_) {
+    return legal;
+  }
+  std::vector<int> filtered;
+  filtered.reserve(legal.size());
+  for (const int idx : legal) {
+    if (idx != game::kPassActionIndex) {
+      filtered.push_back(idx);
+    }
+  }
+  return filtered.empty() ? legal : filtered;
 }
 
 game::Action MCTSPlayer::get_move(game::GameState state,
@@ -84,7 +121,7 @@ game::Action MCTSPlayer::get_move(game::GameState state,
     throw std::logic_error("map_ does not contain root state");
   }
   const MCTSNode& root = root_it->second;
-  const std::vector<int>& legal_actions = *state.get_legal_action_indexes();
+  const std::vector<int> legal_actions = GetSearchActions(state);
 
   if (playout_log != nullptr) {
     *playout_log = "C[";
@@ -108,8 +145,10 @@ game::Action MCTSPlayer::get_move(game::GameState state,
   const MCTSNode& pruned_root = map_.at(state);
   constexpr int kMaxPolicyIdx = game::kNumActions - 1;
   if (!eval_mode_ && state.get_num_turns() < kTemp0MoveNumTrain) {
-    const int total_visits = std::accumulate(pruned_root.visit_counts.begin(),
-                                             pruned_root.visit_counts.end(), 0);
+    int total_visits = 0;
+    for (const int legal_idx : legal_actions) {
+      total_visits += pruned_root.visit_counts[legal_idx];
+    }
     if (total_visits > 0) {
       std::uniform_int_distribution<> dist(1, total_visits);
       const int vis_num = dist(gen_);
@@ -184,7 +223,7 @@ MCTSPlayer::BackupResult MCTSPlayer::Visit(const game::GameState& state,
   }
 
   constexpr auto kPolicySize = static_cast<std::size_t>(game::kNumActions);
-  const std::vector<int>& legal_actions = *state.get_legal_action_indexes();
+  const std::vector<int> legal_actions = GetSearchActions(state);
   if (!map_.contains(state)) {
     const auto start = std::chrono::steady_clock::now();
     const Evaluator::Evaluation eval = evaluator_->Evaluate(state);
@@ -236,6 +275,8 @@ MCTSPlayer::BackupResult MCTSPlayer::Visit(const game::GameState& state,
     node.total_visits = 1;
     node.mean_win = eval.value;
     node.mean_score = total_score;
+    node.nn_win = eval.value;
+    node.nn_score = total_score;
     map_.emplace(state, node);
     return {eval.value, total_score};
   }
@@ -259,9 +300,14 @@ MCTSPlayer::BackupResult MCTSPlayer::Visit(const game::GameState& state,
       }
     }
     const float sign = (state.get_turn() == game::Color::kBlack) ? 1.0f : -1.0f;
-    const float parent_u = sign * ComputeUtility(node.mean_win, node.mean_score,
+    // Anchor FPU to the node's raw NN evaluation rather than its running mean
+    // so a single blundering high-prior child cannot poison sibling moves.
+    const float parent_u = sign * ComputeUtility(node.nn_win, node.nn_score,
                                                  c_score_, score_only_);
-    const float c_fpu_term = parent_u - kMctsCfpu * std::sqrt(explored_p);
+    float c_fpu_term = parent_u - kMctsCfpu * std::sqrt(explored_p);
+    if (!score_only_) {
+      c_fpu_term = std::max(c_fpu_term, -1.0f - c_score_);
+    }
 
     for (const int legal_idx : legal_actions) {
       float q_term = c_fpu_term;
@@ -320,7 +366,7 @@ void MCTSPlayer::ApplyDirichletNoise(const game::GameState& state) {
     return;
   }
   MCTSNode& node = it->second;
-  const std::vector<int>& legal_actions = *state.get_legal_action_indexes();
+  const std::vector<int> legal_actions = GetSearchActions(state);
   const std::size_t num_values = legal_actions.size();
   if (num_values == 0) {
     return;

@@ -10,6 +10,7 @@
 #include <thread>
 #include <vector>
 
+#include "game/game_defs.h"
 #include "play/GTP.h"
 #include "play/Match.h"
 #include "player/AbstractPlayer.h"
@@ -33,7 +34,7 @@ MatchConfig BuildSelfPlayConfig(const std::string& save_dir,
 
 void GenerateData(int num_threads, int games, int playouts,
                   const std::string& model_file, const std::string& save_dir,
-                  bool randomize_env) {
+                  bool randomize_env, int min_pass_stones) {
   std::shared_ptr<Evaluator> eval =
       std::make_shared<NNEvaluator<32>>(model_file);
   auto win_counter = std::make_shared<std::atomic<int>>(0);
@@ -42,12 +43,16 @@ void GenerateData(int num_threads, int games, int playouts,
   const MatchConfig match_cfg = BuildSelfPlayConfig(save_dir, randomize_env);
   fs::create_directories(save_dir);
 
-  auto task = [eval, num_threads, playouts, match_cfg, win_counter,
-               game_counter, start](int tid, int total_games) {
-    std::shared_ptr<AbstractPlayer> black =
-        std::make_shared<MCTSPlayer>(eval, playouts);
-    std::shared_ptr<AbstractPlayer> white =
-        std::make_shared<MCTSPlayer>(eval, playouts);
+  auto task = [eval, num_threads, playouts, match_cfg, min_pass_stones,
+               win_counter, game_counter, start](int tid, int total_games) {
+    std::shared_ptr<AbstractPlayer> black = std::make_shared<MCTSPlayer>(
+        eval, playouts, /*eval_mode=*/false, /*use_pcr=*/false, /*pcr_small=*/0,
+        /*pcr_big=*/0, kDefaultScoreUtilityWeight, /*score_only=*/false,
+        min_pass_stones);
+    std::shared_ptr<AbstractPlayer> white = std::make_shared<MCTSPlayer>(
+        eval, playouts, /*eval_mode=*/false, /*use_pcr=*/false, /*pcr_small=*/0,
+        /*pcr_big=*/0, kDefaultScoreUtilityWeight, /*score_only=*/false,
+        min_pass_stones);
     Match m(black, white, match_cfg);
 
     for (int i = tid; i < total_games; i += num_threads) {
@@ -76,7 +81,7 @@ void GenerateData(int num_threads, int games, int playouts,
 
 void GenerateDataPcr(int num_threads, int games, int small, int big,
                      const std::string& model_file, const std::string& save_dir,
-                     bool randomize_env) {
+                     bool randomize_env, int min_pass_stones) {
   std::shared_ptr<Evaluator> eval =
       std::make_shared<NNEvaluator<96>>(model_file);
   auto win_counter = std::make_shared<std::atomic<int>>(0);
@@ -85,12 +90,14 @@ void GenerateDataPcr(int num_threads, int games, int small, int big,
   const MatchConfig match_cfg = BuildSelfPlayConfig(save_dir, randomize_env);
   fs::create_directories(save_dir);
 
-  auto task = [eval, num_threads, small, big, match_cfg, win_counter,
-               game_counter, start](int tid, int total_games) {
-    std::shared_ptr<AbstractPlayer> black =
-        std::make_shared<MCTSPlayer>(eval, -1, false, true, small, big);
-    std::shared_ptr<AbstractPlayer> white =
-        std::make_shared<MCTSPlayer>(eval, -1, false, true, small, big);
+  auto task = [eval, num_threads, small, big, match_cfg, min_pass_stones,
+               win_counter, game_counter, start](int tid, int total_games) {
+    std::shared_ptr<AbstractPlayer> black = std::make_shared<MCTSPlayer>(
+        eval, -1, /*eval_mode=*/false, /*use_pcr=*/true, small, big,
+        kDefaultScoreUtilityWeight, /*score_only=*/false, min_pass_stones);
+    std::shared_ptr<AbstractPlayer> white = std::make_shared<MCTSPlayer>(
+        eval, -1, /*eval_mode=*/false, /*use_pcr=*/true, small, big,
+        kDefaultScoreUtilityWeight, /*score_only=*/false, min_pass_stones);
     Match m(black, white, match_cfg);
 
     for (int i = tid; i < total_games; i += num_threads) {
@@ -117,6 +124,39 @@ void GenerateDataPcr(int num_threads, int games, int small, int big,
   for (auto& worker : threads) {
     worker.join();
   }
+}
+
+bool ParseSelfPlayFlags(int argc, char* argv[], int start_idx, bool* randomize,
+                        int* min_pass_stones) {
+  for (int i = start_idx; i < argc; ++i) {
+    const std::string arg = argv[i];
+    if (arg == "--no-randomize") {
+      *randomize = false;
+    } else if (arg == "--min-pass-stones") {
+      if (i + 1 >= argc) {
+        std::cout << "--min-pass-stones requires an integer argument\n";
+        return false;
+      }
+      const std::string val_str = argv[++i];
+      try {
+        std::size_t pos = 0;
+        const int parsed = std::stoi(val_str, &pos);
+        if (pos != val_str.size() || parsed < 0 ||
+            parsed > game::kNumBoardPoints) {
+          std::cout << "Invalid --min-pass-stones value: " << val_str << "\n";
+          return false;
+        }
+        *min_pass_stones = parsed;
+      } catch (const std::exception&) {
+        std::cout << "Invalid --min-pass-stones value: " << val_str << "\n";
+        return false;
+      }
+    } else {
+      std::cout << "Unknown flag: " << arg << "\n";
+      return false;
+    }
+  }
+  return true;
 }
 
 int TestStrength(const std::string& model1_file, const std::string& model2_file,
@@ -187,41 +227,37 @@ int main(int argc, char* argv[]) {
   }
   const std::string command = argv[1];
   if (command == "generate_data") {
-    if (argc < 7 || argc > 8) {
+    if (argc < 7) {
       std::cout << "generate_data usage: ./roost generate_data <model_file> "
                    "<num_games> <num_threads> <playouts> <save_directory> "
-                   "[--no-randomize]\n";
+                   "[--no-randomize] [--min-pass-stones <int>]\n";
       return -1;
     }
     bool randomize = true;
-    if (argc == 8) {
-      if (std::string(argv[7]) != "--no-randomize") {
-        std::cout << "Unknown flag: " << argv[7] << "\n";
-        return -1;
-      }
-      randomize = false;
+    int min_pass_stones = kDefaultSelfPlayMinPassStones;
+    if (!ParseSelfPlayFlags(argc, argv, 7, &randomize, &min_pass_stones)) {
+      return -1;
     }
     GenerateData(std::stoi(argv[4]), std::stoi(argv[3]), std::stoi(argv[5]),
-                 argv[2], argv[6], randomize);
+                 argv[2], argv[6], randomize, min_pass_stones);
     return 0;
   }
   if (command == "generate_data_pcr") {
-    if (argc < 8 || argc > 9) {
+    if (argc < 8) {
       std::cout << "generate_data_pcr usage: ./roost generate_data_pcr "
                    "<model_file> <num_games> <num_threads> <n> <N> "
-                   "<save_directory> [--no-randomize]\n";
+                   "<save_directory> [--no-randomize] "
+                   "[--min-pass-stones <int>]\n";
       return -1;
     }
     bool randomize = true;
-    if (argc == 9) {
-      if (std::string(argv[8]) != "--no-randomize") {
-        std::cout << "Unknown flag: " << argv[8] << "\n";
-        return -1;
-      }
-      randomize = false;
+    int min_pass_stones = kDefaultSelfPlayMinPassStones;
+    if (!ParseSelfPlayFlags(argc, argv, 8, &randomize, &min_pass_stones)) {
+      return -1;
     }
     GenerateDataPcr(std::stoi(argv[4]), std::stoi(argv[3]), std::stoi(argv[5]),
-                    std::stoi(argv[6]), argv[2], argv[7], randomize);
+                    std::stoi(argv[6]), argv[2], argv[7], randomize,
+                    min_pass_stones);
     return 0;
   }
   if (command == "test_strength") {

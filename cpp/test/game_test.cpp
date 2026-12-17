@@ -1167,10 +1167,10 @@ TEST(GameTest, GtpHandlesEnvGoCommandsCouponsEvalStateAndFinalScore) {
       std::vector<float> policy(game::kNumActions, 0.0f);
       if (state.get_remaining_coupons() > 0) {
         policy[game::kCouponActionIndex] = 1.0f;
-      } else {
-        policy[game::kPassActionIndex] = 1.0f;
+        return {policy, 0.5f, 3.0f / game::kScoreScale};
       }
-      return {policy, 0.5f, 3.0f / game::kScoreScale};
+      policy[game::kPassActionIndex] = 1.0f;
+      return {policy, -1.0f, 0.0f};
     }
   };
 
@@ -1406,6 +1406,89 @@ TEST(GameTest, GtpShowboardUpdatesLiveWithStonesAndCouponStack) {
             std::string::npos);
   EXPECT_NE(responses[14].find("Diff:      0 (even)"), std::string::npos);
   EXPECT_NE(responses[14].find("Last move: none"), std::string::npos);
+}
+
+TEST(GameTest, MctsRawNnFpuEscapesHighPriorTerminalBlunder) {
+  // Reproduces the pass-collapse failure mode: Black has 1 stone on the board,
+  // so White passing allows Black to pass immediately for +81 Chinese area
+  // (terminal loss for White). Even when PASS has 43% prior (60x a board move)
+  // and even when the parent NN value is already pessimistic, raw-NN FPU +
+  // min-utility floor must abandon PASS quickly instead of locking into it.
+  class HighPassPriorEvaluator : public Evaluator {
+   public:
+    explicit HighPassPriorEvaluator(float raw_win) : raw_win_(raw_win) {}
+
+    Evaluation Evaluate(const game::GameState& /*state*/) override {
+      std::vector<float> policy(game::kNumActions, 1.0f);
+      policy[game::kPassActionIndex] = 60.0f;
+      return {policy, raw_win_, 0.0f};
+    }
+
+   private:
+    float raw_win_;
+  };
+
+  game::GameState after_b_e5(/*komi=*/7.5f);
+  after_b_e5.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 4, 4));
+
+  for (const float raw_win : {0.0f, 0.95f}) {
+    auto eval = std::make_shared<HighPassPriorEvaluator>(raw_win);
+    for (const int playouts : {24, 140}) {
+      MCTSPlayer white_player(eval, playouts, /*eval_mode=*/true);
+      const game::Action move = white_player.get_move(after_b_e5);
+      EXPECT_EQ(move.get_type(), game::ActionType::kPlay)
+          << "raw_win=" << raw_win << " playouts=" << playouts;
+    }
+  }
+}
+
+TEST(GameTest, MctsMinPassStonesGuardsEarlyPassAndReenablesLater) {
+  class PassBiasedEvaluator : public Evaluator {
+   public:
+    Evaluation Evaluate(const game::GameState& /*state*/) override {
+      std::vector<float> policy(game::kNumActions,
+                                0.01f / static_cast<float>(game::kNumActions));
+      policy[game::kPassActionIndex] = 0.99f;
+      return {policy, 0.0f, 0.0f};
+    }
+  };
+
+  auto eval = std::make_shared<PassBiasedEvaluator>();
+
+  // Invalid thresholds must be rejected.
+  EXPECT_THROW(MCTSPlayer(eval, 10, true, false, 0, 0,
+                          kDefaultScoreUtilityWeight, false, -1),
+               std::invalid_argument);
+  EXPECT_THROW(
+      MCTSPlayer(eval, 10, true, false, 0, 0, kDefaultScoreUtilityWeight, false,
+                 game::kNumBoardPoints + 1),
+      std::invalid_argument);
+
+  // Below threshold (1 stone < 4): PASS is masked from search and logs.
+  game::GameState sparse(/*komi=*/7.5f);
+  sparse.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 4, 4));
+  MCTSPlayer guarded(eval, /*playouts=*/30, /*eval_mode=*/true, false, 0, 0,
+                     kDefaultScoreUtilityWeight, false, /*min_pass_stones=*/4);
+  std::string sparse_log;
+  const game::Action sparse_move = guarded.get_move(sparse, &sparse_log);
+  EXPECT_EQ(sparse_move.get_type(), game::ActionType::kPlay);
+  EXPECT_EQ(sparse_log.find("81 "), std::string::npos);
+
+  // At threshold (4 stones >= 4): PASS is re-enabled and chosen.
+  game::GameState populated = sparse;
+  populated.move(
+      game::Action(game::Color::kWhite, game::ActionType::kPlay, 2, 2));
+  populated.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 6, 6));
+  populated.move(
+      game::Action(game::Color::kWhite, game::ActionType::kPlay, 2, 6));
+  guarded.reset();
+  std::string populated_log;
+  const game::Action populated_move =
+      guarded.get_move(populated, &populated_log);
+  EXPECT_EQ(populated_move.get_type(), game::ActionType::kPass);
+  EXPECT_NE(populated_log.find("81 "), std::string::npos);
 }
 
 }  // namespace

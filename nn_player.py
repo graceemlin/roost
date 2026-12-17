@@ -139,6 +139,7 @@ class NNPlayer(mcts_player.MCTSPlayer):
         c_score: float = mcts_player.DEFAULT_C_SCORE,
         eval_mode: bool = False,
         score_only: bool = False,
+        min_pass_stones: int = 0,
     ) -> None:
         if net is None:
             raise ImportError("PyTorch is required to instantiate NNPlayer.")
@@ -152,4 +153,5 @@ class NNPlayer(mcts_player.MCTSPlayer):
             c_score=c_score,
             eval_mode=eval_mode,
             score_only=score_only,
+            min_pass_stones=min_pass_stones,
         )

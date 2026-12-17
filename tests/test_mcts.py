@@ -515,3 +515,84 @@ def test_python_mcts_score_only_mode_and_komi_invariance() -> None:
     )
     with pytest.raises(ValueError, match="overflowed"):
         overflow_player.get_move(game.Game(board_size=9, komi=0.0, gui=False))
+
+
+def test_python_mcts_raw_nn_fpu_escapes_high_prior_pass_blunder() -> None:
+    """Verifies raw-NN FPU + floor abandons a 60x-prior instant-loss PASS."""
+    state = game.Game(board_size=9, komi=7.5, gui=False)
+    state.move(game.Action(macros.BLACK, macros.PLAY, 4, 4))
+
+    for raw_win in (0.0, 0.95):
+
+        def _make_eval(win_val: float) -> Any:
+            def _eval(unused_state: game.Game) -> tuple[Any, float, float]:
+                del unused_state
+                priors = np.ones((macros.NUM_ACTIONS,), dtype=np.float32)
+                priors[macros.PASS_ACTION_INDEX] = 60.0
+                return priors, win_val, 0.0
+
+            return _eval
+
+        for playouts in (24, 140):
+            white_player = mcts_player.MCTSPlayer(
+                9,
+                macros.WHITE,
+                _make_eval(raw_win),
+                playouts=playouts,
+                eval_mode=True,
+            )
+            move = white_player.get_move(state)
+            assert move.type == macros.PLAY
+
+
+def test_python_mcts_min_pass_stones_guard_and_validation() -> None:
+    """Verifies min_pass_stones masks PASS early and re-enables at threshold."""
+
+    def pass_biased_eval(
+        unused_state: game.Game,
+    ) -> tuple[Any, float, float]:
+        del unused_state
+        priors = np.full(
+            (macros.NUM_ACTIONS,),
+            0.01 / macros.NUM_ACTIONS,
+            dtype=np.float32,
+        )
+        priors[macros.PASS_ACTION_INDEX] = 0.99
+        return priors, 0.0, 0.0
+
+    for bad_min in (-1, macros.NUM_BOARD_POINTS + 1):
+        with pytest.raises(ValueError, match="min_pass_stones"):
+            mcts_player.MCTSPlayer(
+                9,
+                macros.WHITE,
+                pass_biased_eval,
+                playouts=10,
+                eval_mode=True,
+                min_pass_stones=bad_min,
+            )
+
+    sparse = game.Game(board_size=9, komi=7.5, gui=False)
+    sparse.move(game.Action(macros.BLACK, macros.PLAY, 4, 4))
+    guarded = mcts_player.MCTSPlayer(
+        9,
+        macros.WHITE,
+        pass_biased_eval,
+        playouts=30,
+        eval_mode=True,
+        min_pass_stones=4,
+    )
+    sparse_move = guarded.get_move(sparse)
+    assert sparse_move.type == macros.PLAY
+    assert guarded.last_root is not None
+    assert (
+        guarded.last_root.child_number_visits[macros.PASS_ACTION_INDEX] == 0.0
+    )
+
+    populated = game.Game.from_other(sparse)
+    populated.move(game.Action(macros.WHITE, macros.PLAY, 2, 2))
+    populated.move(game.Action(macros.BLACK, macros.PLAY, 6, 6))
+    populated.move(game.Action(macros.WHITE, macros.PLAY, 2, 6))
+    populated_move = guarded.get_move(populated)
+    assert populated_move.type == macros.PASS
+    assert guarded.last_root is not None
+    assert guarded.last_root.child_number_visits[macros.PASS_ACTION_INDEX] > 0.0

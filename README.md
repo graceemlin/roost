@@ -89,7 +89,8 @@ pytest -v tests/
    ./cpp/build-release/roost generate_data model.pt 1000 32 250 sgf_dir
    # Or with Playout Cap Randomization:
    ./cpp/build-release/roost generate_data_pcr model.pt 1000 96 100 600 sgf_dir
-   # Pass --no-randomize to keep fixed default komi/coupon settings.
+   # Optional flags: --no-randomize (fixed default komi/coupons),
+   # --min-pass-stones <N> (suppress early PASS during self-play; default 32, 0 disables).
    ```
 
 2. **Convert SGF Logs to 4-Tuple Training Shards with 8-Fold Dihedral Augmentation:**

@@ -104,6 +104,24 @@ class DummyNode:
         )
 
 
+def _count_board_stones(state: game.Game) -> int:
+    """Returns the number of non-empty intersections on ``state.board``."""
+    return sum(1 for row in state.board for cell in row if cell != macros.EMPTY)
+
+
+def _search_action_indices(state: game.Game, min_pass_stones: int) -> list[int]:
+    """Returns legal action indices, masking PASS early when requested."""
+    legal = state.action_idxs()
+    if (
+        min_pass_stones <= 0
+        or len(legal) <= 1
+        or _count_board_stones(state) >= min_pass_stones
+    ):
+        return legal
+    filtered = [idx for idx in legal if idx != macros.PASS_ACTION_INDEX]
+    return filtered if filtered else legal
+
+
 class UCTNode:
     """Single node in the Python dual-utility PUCT search tree."""
 
@@ -115,6 +133,7 @@ class UCTNode:
         c_score: float = DEFAULT_C_SCORE,
         eval_mode: bool = False,
         score_only: bool = False,
+        min_pass_stones: int = 0,
     ) -> None:
         self.game = state
         self.move = move
@@ -123,6 +142,9 @@ class UCTNode:
         self.c_score = c_score
         self.eval_mode = eval_mode
         self.score_only = score_only
+        self.min_pass_stones = min_pass_stones
+        self.nn_win: float = 0.0
+        self.nn_score: float = 0.0
         self.children: dict[int, UCTNode] = {}
         self.child_priors = np.zeros([macros.NUM_ACTIONS], dtype=np.float32)
         self.child_total_win = np.zeros([macros.NUM_ACTIONS], dtype=np.float32)
@@ -132,7 +154,7 @@ class UCTNode:
         self.child_number_visits = np.zeros(
             [macros.NUM_ACTIONS], dtype=np.float32
         )
-        self.action_idxes = self.game.action_idxs()
+        self.action_idxes = _search_action_indices(self.game, min_pass_stones)
 
     @property
     def number_visits(self) -> float:
@@ -191,10 +213,14 @@ class UCTNode:
             for idx in self.action_idxes
             if self.child_number_visits[idx] > 0.0
         )
+        # Anchor FPU to the node's raw NN evaluation rather than its backed-up
+        # mean so a single blundering high-prior child cannot poison siblings.
         parent_u = sign * compute_utility(
-            self.mean_win(), self.mean_score(), self.c_score, self.score_only
+            self.nn_win, self.nn_score, self.c_score, self.score_only
         )
         fpu_term = parent_u - DEFAULT_C_FPU * math.sqrt(explored_p)
+        if not self.score_only:
+            fpu_term = max(fpu_term, -1.0 - self.c_score)
 
         best_idx = self.action_idxes[0]
         best_u = -math.inf
@@ -234,10 +260,17 @@ class UCTNode:
         child_priors[action_idxs] = 0.75 * valid_priors + 0.25 * noise
         return child_priors
 
-    def expand(self, child_priors: Any) -> None:
+    def expand(
+        self,
+        child_priors: Any,
+        win_val: float = 0.0,
+        total_score: float = 0.0,
+    ) -> None:
         """Expands this leaf node with masked and normalized legal priors."""
         action_idxs = self.action_idxes
         self.is_expanded = bool(action_idxs)
+        self.nn_win = float(win_val)
+        self.nn_score = float(total_score)
 
         raw = np.asarray(child_priors, dtype=np.float32)
         if raw.shape != (macros.NUM_ACTIONS,):
@@ -275,6 +308,7 @@ class UCTNode:
                 c_score=self.c_score,
                 eval_mode=self.eval_mode,
                 score_only=self.score_only,
+                min_pass_stones=self.min_pass_stones,
             )
         return self.children[move]
 
@@ -300,17 +334,25 @@ class MCTSPlayer(player.Player):
         c_score: float = DEFAULT_C_SCORE,
         eval_mode: bool = False,
         score_only: bool = False,
+        min_pass_stones: int = 0,
     ) -> None:
         if playouts < 1:
             raise ValueError("playouts must be >= 1.")
         if not math.isfinite(c_score) or c_score < 0.0:
             raise ValueError("c_score must be finite and non-negative.")
+        max_stones = board_size * board_size
+        if min_pass_stones < 0 or min_pass_stones > max_stones:
+            raise ValueError(
+                f"min_pass_stones must be in [0, {max_stones}], "
+                f"got {min_pass_stones}."
+            )
         super().__init__(board_size, color)
         self.evaluator = evaluator
         self.playouts = playouts
         self.c_score = c_score
         self.eval_mode = eval_mode
         self.score_only = score_only
+        self.min_pass_stones = min_pass_stones
         self.last_root: UCTNode | None = None
 
     def _evaluate_leaf(self, state: game.Game) -> tuple[Any, float, float]:
@@ -359,6 +401,7 @@ class MCTSPlayer(player.Player):
             c_score=self.c_score,
             eval_mode=self.eval_mode,
             score_only=self.score_only,
+            min_pass_stones=self.min_pass_stones,
         )
         for _ in range(self.playouts):
             leaf = root.select_leaf()
@@ -366,7 +409,7 @@ class MCTSPlayer(player.Player):
             if leaf.game.done:
                 leaf.backup(win_val, total_score)
                 continue
-            leaf.expand(child_priors)
+            leaf.expand(child_priors, win_val, total_score)
             leaf.backup(win_val, total_score)
         self.last_root = root
         return root

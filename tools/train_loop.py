@@ -707,6 +707,8 @@ def main() -> None:
     if not ROOST_BIN.exists():
         raise SystemExit(f"Missing engine binary {ROOST_BIN}; build it first.")
     init_pth = pathlib.Path(args.init_pth) if args.init_pth else None
+    # checkpoints/ is gitignored, so fresh clones (e.g. Kaggle) lack it.
+    CKPT_DIR.mkdir(parents=True, exist_ok=True)
     state = load_state(cfg, init_pth, args.init_gen)
     save_state(cfg, state)
 

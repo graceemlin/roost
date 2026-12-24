@@ -111,6 +111,47 @@ pytest -v tests/
    ```
    Optionally pass `--checkpoint checkpoints/envgo_0.pth` to resume from an existing checkpoint.
 
+### Continuous Self-Play Training Loop (`tools/train_loop.py`)
+
+`tools/train_loop.py` chains steps 1–3 into a resumable, indefinite
+generation loop. Each generation it runs PCR self-play, writes an atomic
+shard, audits health (Black win rate, pass/coupon prior mass), trains on a
+sliding replay window, and promotes the best-validation epoch to
+`checkpoints/<prefix>_genNNNN.pt`, `<prefix>_latest.pt`, and `envgo_0.pt`.
+State lives in `<run-dir>/state.json`, so re-running the same command resumes.
+
+```bash
+python3 tools/train_loop.py --run-dir runs/gpu \
+  --init-pth seeds/seed_gen0006.pth --init-gen 6 \
+  --games-scale 4 --selfplay-procs 2
+```
+
+Key flags: `--games-scale` (games per generation and samples per epoch),
+`--selfplay-procs` (parallel `generate_data_pcr` processes, to keep a GPU fed),
+`--threads` (per process, must be greater than the NN batch size of 96),
+`--max-gens` / `--max-hours` (0 = run forever), and `--no-promote-envgo`.
+
+### Training on a Rented GPU
+
+`seeds/seed_gen0006.pth` is a small bootstrap checkpoint (4×48 net, 960
+self-play games). On a rented Linux GPU machine with a PyTorch **devel**
+CUDA image (the CUDA toolkit / `nvcc` is needed to build the engine against
+CUDA LibTorch):
+
+```bash
+git clone https://github.com/graceemlin/roost && cd roost
+scripts/rent_setup.sh            # deps, CUDA engine build, ctest, train in tmux
+tmux attach -t roost             # watch; Ctrl-b d to detach
+tail -f runs/gpu/train.log
+```
+
+`scripts/rent_setup.sh` is idempotent (re-run it to resume after a reboot),
+falls back to a CPU build when no GPU is present (`--cpu-only` forces it), and
+forwards anything after `--` to `train_loop.py`. A `Dockerfile` wraps the
+same flow: `docker build -t roost-train . && docker run --gpus all -v
+$PWD/runs:/roost/runs -v $PWD/checkpoints:/roost/checkpoints roost-train`.
+Copy `checkpoints/gpu_latest.pth` back to continue training elsewhere.
+
 ---
 
 ## GTP Extensions & Temperature / Thermograph Probing

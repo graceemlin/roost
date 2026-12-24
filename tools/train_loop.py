@@ -1,0 +1,716 @@
+"""Resumable indefinite Environmental Go PCR self-play & training loop.
+
+Portable version of the local weekend orchestrator, intended for rented
+GPU or many-core machines. Each generation:
+
+  1. Runs ``roost generate_data_pcr`` self-play (optionally several processes
+     in parallel) until ``target_games`` complete SGFs exist.
+  2. Converts SGFs into an atomic NumPy shard via ``generate_data.py``.
+  3. Audits shard health (B win rate, pass / coupon prior mass, score).
+  4. Builds a sliding replay window over the most recent shards.
+  5. Trains with ``train_net.py`` and promotes the best-validation epoch to
+     ``checkpoints/<prefix>_genNNNN``, ``<prefix>_latest`` and ``envgo_0``.
+
+State lives in ``<run-dir>/state.json`` so the loop resumes after restarts.
+A fresh run can be seeded from an existing ``.pth`` state dict
+(``--init-pth``); its TorchScript ``.pt`` is re-exported with the local
+PyTorch so the C++ engine can always load it.
+
+Example:
+    python3 tools/train_loop.py --run-dir runs/gpu --init-pth \
+        checkpoints/seed_gen0006.pth --init-gen 6 --games-scale 4 \
+        --selfplay-procs 2
+"""
+
+import argparse
+import dataclasses
+import json
+import os
+import pathlib
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from typing import Any
+
+import numpy as np
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+CKPT_DIR = REPO_ROOT / "checkpoints"
+ROOST_BIN = REPO_ROOT / "cpp" / "build-release" / "roost"
+
+CHANNELS = 48
+NUM_BLOCKS = 4
+BATCH_SIZE = 256
+LAMBDA_SCORE = 0.5
+# Bounds on-disk shard retention so indefinite runs never fill the disk.
+MAX_KEPT_SHARDS = 24
+_COMPLETE_SGF_MIN_BYTES = 20
+_SHUTDOWN_TIMEOUT_SEC = 10
+_PROGRESS_LOG_EVERY = 40
+
+_VAL_RE = re.compile(
+    r"val epoch (\d+): total=([0-9.eE+-]+) policy=([0-9.eE+-]+) "
+    r"win=([0-9.eE+-]+) score=([0-9.eE+-]+)"
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class GenSchedule:
+    """Curriculum hyperparameters for a single training generation."""
+
+    target_games: int
+    pcr_small: int
+    pcr_big: int
+    min_playouts: int
+    min_pass_stones: int
+    window_gens: int
+    lr: float
+    epochs: int
+    samples_per_epoch: int
+
+
+@dataclasses.dataclass(frozen=True)
+class RunConfig:
+    """Machine / run level settings resolved from the command line."""
+
+    run_dir: pathlib.Path
+    ckpt_prefix: str
+    threads: int
+    selfplay_procs: int
+    games_scale: float
+    cpu_workers: int
+    max_window_bytes: int
+    promote_envgo: bool = True
+
+    @property
+    def shards_dir(self) -> pathlib.Path:
+        """Directory holding per-generation NumPy shards."""
+        return self.run_dir / "shards"
+
+    @property
+    def window_dir(self) -> pathlib.Path:
+        """Directory of symlinks forming the current replay window."""
+        return self.run_dir / "window"
+
+    @property
+    def sgf_root(self) -> pathlib.Path:
+        """Root directory for per-generation self-play SGFs."""
+        return self.run_dir / "sgf"
+
+    @property
+    def tmp_ckpt_dir(self) -> pathlib.Path:
+        """Scratch directory for per-epoch training checkpoints."""
+        return self.run_dir / "tmp_ckpt"
+
+    @property
+    def state_path(self) -> pathlib.Path:
+        """Resumable orchestrator state JSON path."""
+        return self.run_dir / "state.json"
+
+    @property
+    def metrics_path(self) -> pathlib.Path:
+        """Append-only per-generation metrics JSONL path."""
+        return self.run_dir / "metrics.jsonl"
+
+
+def schedule_for_gen(gen: int, games_scale: float = 1.0) -> GenSchedule:
+    """Returns the curriculum schedule for 1-indexed generation ``gen``.
+
+    Args:
+        gen: 1-indexed generation number.
+        games_scale: Multiplier on games per generation (and proportionally
+            on training samples per epoch, keeping sample reuse constant).
+
+    Returns:
+        The generation's ``GenSchedule``.
+    """
+    if gen <= 10:
+        base = GenSchedule(160, 20, 100, 80, 40, 4, 1e-3, 2, 350)
+    elif gen <= 35:
+        base = GenSchedule(220, 24, 140, 120, 32, 8, 5e-4, 2, 450)
+    elif gen <= 80:
+        base = GenSchedule(260, 32, 180, 150, 24, 12, 2.5e-4, 2, 500)
+    else:
+        base = GenSchedule(300, 32, 220, 180, 16, 16, 1e-4, 2, 600)
+    return dataclasses.replace(
+        base,
+        target_games=max(1, round(base.target_games * games_scale)),
+        samples_per_epoch=max(1, round(base.samples_per_epoch * games_scale)),
+    )
+
+
+def log(msg: str) -> None:
+    """Prints a timestamped log line immediately."""
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
+
+
+def _is_complete_sgf(path: pathlib.Path) -> bool:
+    """Returns True if an SGF file exists, is non-empty, and ends with ')'."""
+    try:
+        size = path.stat().st_size
+        if size < _COMPLETE_SGF_MIN_BYTES:
+            return False
+        with path.open("rb") as fin:
+            fin.seek(max(0, size - 8))
+            tail = fin.read(8).strip()
+        return tail.endswith(b")")
+    except OSError:
+        return False
+
+
+def _count_complete_sgfs(sgf_dir: pathlib.Path) -> int:
+    """Counts completed SGF files anywhere under ``sgf_dir``."""
+    if not sgf_dir.exists():
+        return 0
+    return sum(1 for p in sgf_dir.rglob("*.sgf") if _is_complete_sgf(p))
+
+
+def _atomic_copy(src: pathlib.Path, dst: pathlib.Path) -> None:
+    """Atomically copies ``src`` to ``dst`` via temp file + os.replace."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".tmp")
+    shutil.copy2(src, tmp)
+    os.replace(tmp, dst)
+
+
+def _audit_shard(shard_path: pathlib.Path) -> dict[str, float]:
+    """Computes quick health telemetry (B win rate, pass mass, score)."""
+    wins: list[float] = []
+    pass_ps: list[np.ndarray] = []
+    coupon_ps: list[np.ndarray] = []
+    scores: list[float] = []
+    with shard_path.open("rb") as fin:
+        while fin.peek(1):
+            try:
+                np.load(fin, allow_pickle=False)
+                pol = np.load(fin, allow_pickle=False)
+                w = np.load(fin, allow_pickle=False)
+                sc = np.load(fin, allow_pickle=False)
+            except EOFError:
+                break
+            wins.append(float(w[0]))
+            scores.append(float(sc[0]))
+            pass_ps.append(pol[:, 81])
+            coupon_ps.append(pol[:, 82])
+    if not wins:
+        return {
+            "b_win_rate": 0.0,
+            "mean_pass_p": 0.0,
+            "mean_coupon_p": 0.0,
+            "mean_score_norm": 0.0,
+        }
+    wins_arr = np.array(wins, dtype=np.float32)
+    return {
+        "b_win_rate": round(float(np.mean(wins_arr > 0.0)), 4),
+        "mean_pass_p": round(float(np.concatenate(pass_ps).mean()), 4),
+        "mean_coupon_p": round(float(np.concatenate(coupon_ps).mean()), 4),
+        "mean_score_norm": round(float(np.mean(scores)), 4),
+    }
+
+
+def export_seed_checkpoint(
+    init_pth: pathlib.Path, out_pth: pathlib.Path, out_pt: pathlib.Path
+) -> None:
+    """Copies a seed ``.pth`` and re-exports TorchScript with local PyTorch.
+
+    Re-exporting avoids TorchScript format mismatches when the seed was
+    produced by a different PyTorch version than the rented machine's.
+
+    Args:
+        init_pth: Source state-dict checkpoint.
+        out_pth: Destination state-dict path.
+        out_pt: Destination TorchScript path.
+    """
+    sys.path.insert(0, str(REPO_ROOT))
+    import torch  # noqa: PLC0415
+
+    import macros  # noqa: PLC0415
+    import net  # noqa: PLC0415
+
+    model = net.Net(macros.BOARD_SIZE, CHANNELS, NUM_BLOCKS)
+    state_dict = torch.load(init_pth, map_location="cpu", weights_only=True)
+    model.load_state_dict(state_dict)
+    model.eval()
+    out_pth.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(model.state_dict(), out_pth)
+    tmp_pt = out_pt.with_name(out_pt.name + ".tmp")
+    torch.jit.script(model).save(str(tmp_pt))
+    os.replace(tmp_pt, out_pt)
+
+
+def load_state(
+    cfg: RunConfig, init_pth: pathlib.Path | None, init_gen: int
+) -> dict[str, Any]:
+    """Loads resumable state, or initializes it from a seed checkpoint."""
+    if cfg.state_path.exists():
+        return json.loads(cfg.state_path.read_text(encoding="utf-8"))
+    if init_pth is None:
+        default = CKPT_DIR / f"{cfg.ckpt_prefix}_gen{init_gen:04d}.pth"
+        if not default.exists():
+            raise FileNotFoundError(
+                f"No {cfg.state_path} and no --init-pth; expected {default}."
+            )
+        init_pth = default
+    seed_pth = CKPT_DIR / f"{cfg.ckpt_prefix}_gen{init_gen:04d}.pth"
+    seed_pt = CKPT_DIR / f"{cfg.ckpt_prefix}_gen{init_gen:04d}.pt"
+    tmp_pth = seed_pth.with_name(seed_pth.name + ".seed")
+    shutil.copy2(init_pth, tmp_pth)
+    export_seed_checkpoint(tmp_pth, seed_pth, seed_pt)
+    tmp_pth.unlink(missing_ok=True)
+    log(f"Seeded gen {init_gen} from {init_pth} -> {seed_pt}")
+    return {
+        "completed_gen": init_gen,
+        "total_games": 0,
+        "latest_pt": str(seed_pt),
+        "latest_pth": str(seed_pth),
+        "started_at": time.time(),
+    }
+
+
+def save_state(cfg: RunConfig, state: dict[str, Any]) -> None:
+    """Atomically persists orchestrator state JSON."""
+    cfg.state_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cfg.state_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, cfg.state_path)
+
+
+def _stop_procs(procs: list[subprocess.Popen[bytes]]) -> None:
+    """Terminates self-play processes, escalating to SIGKILL if needed."""
+    for proc in procs:
+        if proc.poll() is None:
+            proc.send_signal(signal.SIGTERM)
+    for proc in procs:
+        try:
+            proc.wait(timeout=_SHUTDOWN_TIMEOUT_SEC)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
+def harvest_selfplay(
+    cfg: RunConfig,
+    model_pt: str,
+    sgf_dir: pathlib.Path,
+    sched: GenSchedule,
+) -> tuple[int, float]:
+    """Runs PCR self-play until ``sched.target_games`` complete SGFs exist.
+
+    Each process writes into its own ``p<k>`` subdirectory (game indices
+    restart per process); files are flattened afterwards with a ``p<k>_``
+    prefix so ``generate_data.py`` sees unique names.
+    """
+    if sgf_dir.exists():
+        shutil.rmtree(sgf_dir)
+    sgf_dir.mkdir(parents=True, exist_ok=True)
+
+    env = os.environ.copy()
+    env["OMP_NUM_THREADS"] = "1"
+    env["MKL_NUM_THREADS"] = "1"
+    env["OPENBLAS_NUM_THREADS"] = "1"
+
+    t0 = time.monotonic()
+    procs: list[subprocess.Popen[bytes]] = []
+    for k in range(cfg.selfplay_procs):
+        sub = sgf_dir / f"p{k}"
+        sub.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            str(ROOST_BIN),
+            "generate_data_pcr",
+            model_pt,
+            "1000000",
+            str(cfg.threads),
+            str(sched.pcr_small),
+            str(sched.pcr_big),
+            str(sub),
+            "--min-pass-stones",
+            str(sched.min_pass_stones),
+        ]
+        procs.append(
+            subprocess.Popen(
+                cmd,
+                cwd=str(REPO_ROOT),
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        )
+    last_log_count = 0
+    try:
+        while True:
+            count = _count_complete_sgfs(sgf_dir)
+            if count >= sched.target_games:
+                break
+            dead = [p.returncode for p in procs if p.poll() is not None]
+            if dead:
+                raise RuntimeError(
+                    f"generate_data_pcr exited early (rc={dead}) with "
+                    f"{count}/{sched.target_games} games."
+                )
+            if count - last_log_count >= _PROGRESS_LOG_EVERY:
+                elapsed = time.monotonic() - t0
+                rate = count / max(elapsed / 3600.0, 1e-6)
+                log(
+                    f"  self-play progress: {count}/{sched.target_games} "
+                    f"games ({elapsed:.0f}s, {rate:.0f} games/hr)"
+                )
+                last_log_count = count
+            time.sleep(2.0)
+    finally:
+        _stop_procs(procs)
+
+    kept = 0
+    for k in range(cfg.selfplay_procs):
+        sub = sgf_dir / f"p{k}"
+        for sgf_path in list(sub.glob("*.sgf")):
+            if _is_complete_sgf(sgf_path):
+                sgf_path.rename(sgf_dir / f"p{k}_{sgf_path.name}")
+                kept += 1
+        shutil.rmtree(sub, ignore_errors=True)
+    return kept, time.monotonic() - t0
+
+
+def build_replay_window(cfg: RunConfig, window_gens: int) -> tuple[int, float]:
+    """Updates the symlink replay window, prunes shards, sets include prob."""
+    cfg.shards_dir.mkdir(parents=True, exist_ok=True)
+    if cfg.window_dir.exists():
+        shutil.rmtree(cfg.window_dir)
+    cfg.window_dir.mkdir(parents=True, exist_ok=True)
+
+    shards = sorted(cfg.shards_dir.glob("gen_*.npy"))
+    if len(shards) > MAX_KEPT_SHARDS:
+        for stale in shards[:-MAX_KEPT_SHARDS]:
+            stale.unlink(missing_ok=True)
+        shards = shards[-MAX_KEPT_SHARDS:]
+
+    selected = shards[-window_gens:]
+    total_bytes = 0
+    for shard in selected:
+        total_bytes += shard.stat().st_size
+        (cfg.window_dir / shard.name).symlink_to(shard.resolve())
+    include_prob = (
+        1.0
+        if total_bytes <= cfg.max_window_bytes
+        else max(0.15, round(cfg.max_window_bytes / total_bytes, 4))
+    )
+    return len(selected), include_prob
+
+
+def train_generation(
+    cfg: RunConfig,
+    gen: int,
+    prev_pth: str,
+    sched: GenSchedule,
+    include_prob: float,
+) -> tuple[pathlib.Path, pathlib.Path, dict[str, float], float]:
+    """Runs train_net.py on the replay window and promotes the best epoch."""
+    cfg.tmp_ckpt_dir.mkdir(parents=True, exist_ok=True)
+    prefix = cfg.tmp_ckpt_dir / f"gen_{gen:04d}_e"
+    env = os.environ.copy()
+    env["OMP_NUM_THREADS"] = str(cfg.cpu_workers)
+    env["MKL_NUM_THREADS"] = str(cfg.cpu_workers)
+
+    cmd = [
+        sys.executable,
+        str(REPO_ROOT / "train_net.py"),
+        "--data-dir",
+        str(cfg.window_dir),
+        "--save-name",
+        str(prefix),
+        "--checkpoint",
+        prev_pth,
+        "--channels",
+        str(CHANNELS),
+        "--num-blocks",
+        str(NUM_BLOCKS),
+        "--epochs",
+        str(sched.epochs),
+        "--batch-size",
+        str(BATCH_SIZE),
+        "--lr",
+        f"{sched.lr:g}",
+        "--lambda-score",
+        str(LAMBDA_SCORE),
+        "--samples-per-epoch",
+        str(sched.samples_per_epoch),
+        "--sample-include-prob",
+        str(include_prob),
+        "--seed",
+        str(1000 + gen),
+        "--log-dir",
+        str(cfg.run_dir / "tb"),
+    ]
+    t0 = time.monotonic()
+    res = subprocess.run(
+        cmd,
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    elapsed = time.monotonic() - t0
+
+    best_epoch = sched.epochs - 1
+    best_metrics: dict[str, float] = {}
+    for line in res.stdout.splitlines():
+        match = _VAL_RE.search(line)
+        if match:
+            ep = int(match.group(1))
+            metrics = {
+                "val_total": float(match.group(2)),
+                "val_policy": float(match.group(3)),
+                "val_win": float(match.group(4)),
+                "val_score": float(match.group(5)),
+                "best_epoch": float(ep),
+            }
+            if (
+                not best_metrics
+                or metrics["val_total"] < best_metrics["val_total"]
+            ):
+                best_epoch = ep
+                best_metrics = metrics
+
+    best_pt = pathlib.Path(f"{prefix}{best_epoch}.pt")
+    best_pth = pathlib.Path(f"{prefix}{best_epoch}.pth")
+    if not best_pt.exists() or not best_pth.exists():
+        raise RuntimeError(f"Expected checkpoint missing: {best_pt}")
+
+    pfx = cfg.ckpt_prefix
+    out_pt = CKPT_DIR / f"{pfx}_gen{gen:04d}.pt"
+    out_pth = CKPT_DIR / f"{pfx}_gen{gen:04d}.pth"
+    _atomic_copy(best_pt, out_pt)
+    _atomic_copy(best_pth, out_pth)
+    _atomic_copy(out_pt, CKPT_DIR / f"{pfx}_latest.pt")
+    _atomic_copy(out_pth, CKPT_DIR / f"{pfx}_latest.pth")
+    if cfg.promote_envgo:
+        _atomic_copy(out_pt, CKPT_DIR / "envgo_0.pt")
+        _atomic_copy(out_pth, CKPT_DIR / "envgo_0.pth")
+
+    # Drop per-epoch scratch files; keep every 5th generation as a milestone.
+    for ep in range(sched.epochs):
+        pathlib.Path(f"{prefix}{ep}.pt").unlink(missing_ok=True)
+        pathlib.Path(f"{prefix}{ep}.pth").unlink(missing_ok=True)
+    old_gen = gen - 3
+    if old_gen > 0 and old_gen % 5 != 0:
+        (CKPT_DIR / f"{pfx}_gen{old_gen:04d}.pt").unlink(missing_ok=True)
+        (CKPT_DIR / f"{pfx}_gen{old_gen:04d}.pth").unlink(missing_ok=True)
+
+    return out_pt, out_pth, best_metrics, elapsed
+
+
+def run_generation(cfg: RunConfig, state: dict[str, Any]) -> dict[str, Any]:
+    """Runs one full self-play -> shard -> train generation."""
+    gen = int(state["completed_gen"]) + 1
+    sched = schedule_for_gen(gen, cfg.games_scale)
+    sgf_dir = cfg.sgf_root / f"gen_{gen:04d}"
+    shard_path = cfg.shards_dir / f"gen_{gen:04d}.npy"
+    shard_tmp = cfg.shards_dir / f"gen_{gen:04d}.npy.tmp"
+
+    log(
+        f"=== Gen {gen:04d}: harvesting {sched.target_games} PCR games "
+        f"(small={sched.pcr_small}, big={sched.pcr_big}, "
+        f"min_p={sched.min_playouts}, min_pass={sched.min_pass_stones}, "
+        f"lr={sched.lr:g}, procs={cfg.selfplay_procs}x{cfg.threads}) ==="
+    )
+    n_games, sp_secs = harvest_selfplay(cfg, state["latest_pt"], sgf_dir, sched)
+    sp_rate = n_games / max(sp_secs / 3600.0, 1e-6)
+    log(
+        f"Gen {gen:04d} self-play done: {n_games} games in {sp_secs:.1f}s "
+        f"({sp_rate:.0f} games/hr)"
+    )
+
+    # Fresh shard file per generation so restarts never append duplicates.
+    cfg.shards_dir.mkdir(parents=True, exist_ok=True)
+    shard_tmp.unlink(missing_ok=True)
+    sh_t0 = time.monotonic()
+    subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "generate_data.py"),
+            "read_from_sgf",
+            str(sgf_dir),
+            str(shard_tmp),
+            "--min-playouts",
+            str(sched.min_playouts),
+            "--max-workers",
+            str(cfg.cpu_workers),
+        ],
+        cwd=str(REPO_ROOT),
+        check=True,
+    )
+    os.replace(shard_tmp, shard_path)
+    sh_secs = time.monotonic() - sh_t0
+    shutil.rmtree(sgf_dir, ignore_errors=True)
+
+    health = _audit_shard(shard_path)
+    win_count, inc_prob = build_replay_window(cfg, sched.window_gens)
+    log(
+        f"Gen {gen:04d} sharded in {sh_secs:.1f}s "
+        f"({shard_path.stat().st_size / 1e6:.1f} MB | "
+        f"B_win={health['b_win_rate']:.1%}, "
+        f"pass_p={health['mean_pass_p']:.3f}, "
+        f"coupon_p={health['mean_coupon_p']:.3f}); "
+        f"training on {win_count}-gen window (include_prob={inc_prob})"
+    )
+
+    out_pt, out_pth, metrics, tr_secs = train_generation(
+        cfg, gen, state["latest_pth"], sched, inc_prob
+    )
+
+    state["completed_gen"] = gen
+    state["total_games"] = int(state["total_games"]) + n_games
+    state["latest_pt"] = str(out_pt)
+    state["latest_pth"] = str(out_pth)
+    save_state(cfg, state)
+
+    record = {
+        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "gen": gen,
+        "games_added": n_games,
+        "total_games": state["total_games"],
+        "selfplay_sec": round(sp_secs, 1),
+        "shard_sec": round(sh_secs, 1),
+        "train_sec": round(tr_secs, 1),
+        "games_per_hr": round(sp_rate, 1),
+        "min_pass_stones": sched.min_pass_stones,
+        "window_gens": win_count,
+        "include_prob": inc_prob,
+        "lr": sched.lr,
+        **health,
+        **metrics,
+    }
+    with cfg.metrics_path.open("a", encoding="utf-8") as fout:
+        fout.write(json.dumps(record) + "\n")
+
+    log(
+        f"Gen {gen:04d} COMPLETE | total_games={state['total_games']} | "
+        f"val_total={metrics.get('val_total', -1):.4f} "
+        f"(pol={metrics.get('val_policy', -1):.4f}, "
+        f"win={metrics.get('val_win', -1):.4f}, "
+        f"score={metrics.get('val_score', -1):.4f}) | "
+        f"B_win={health['b_win_rate']:.1%}, "
+        f"pass_p={health['mean_pass_p']:.3f} | train={tr_secs:.1f}s"
+    )
+    return state
+
+
+def _parse_args() -> argparse.Namespace:
+    """Parses command-line flags."""
+    parser = argparse.ArgumentParser(description="Roost indefinite trainer.")
+    parser.add_argument("--run-dir", default="runs/gpu")
+    parser.add_argument(
+        "--ckpt-prefix",
+        default="gpu",
+        help="Checkpoint name prefix: checkpoints/<prefix>_genNNNN.pt.",
+    )
+    parser.add_argument(
+        "--init-pth",
+        default=None,
+        help="Seed .pth state dict used only when run-dir has no state.json.",
+    )
+    parser.add_argument(
+        "--init-gen",
+        type=int,
+        default=0,
+        help="Generation number of the seed checkpoint.",
+    )
+    parser.add_argument(
+        "--threads",
+        type=int,
+        default=104,
+        help="Self-play threads per process (must exceed NN batch of 96).",
+    )
+    parser.add_argument(
+        "--selfplay-procs",
+        type=int,
+        default=1,
+        help="Parallel generate_data_pcr processes (more = busier GPU).",
+    )
+    parser.add_argument(
+        "--games-scale",
+        type=float,
+        default=1.0,
+        help="Multiplier on games/generation and samples/epoch.",
+    )
+    parser.add_argument(
+        "--cpu-workers",
+        type=int,
+        default=os.cpu_count() or 2,
+        help="Workers for SGF sharding and CPU training threads.",
+    )
+    parser.add_argument(
+        "--max-window-gb",
+        type=float,
+        default=1.1,
+        help="On-disk replay window budget before subsampling (GB).",
+    )
+    parser.add_argument(
+        "--max-gens",
+        type=int,
+        default=0,
+        help="Stop after this many additional generations (0=infinite).",
+    )
+    parser.add_argument(
+        "--max-hours",
+        type=float,
+        default=0.0,
+        help="Wall-clock budget in hours (0=unlimited).",
+    )
+    parser.add_argument(
+        "--no-promote-envgo",
+        action="store_true",
+        help="Do not overwrite checkpoints/envgo_0.* (side/smoke runs).",
+    )
+    return parser.parse_args()
+
+
+def main() -> None:
+    """Runs the continuous resumable PCR self-play + training loop."""
+    args = _parse_args()
+    if args.threads <= 96:
+        raise SystemExit("--threads must exceed the NN batch size of 96.")
+    run_dir = pathlib.Path(args.run_dir)
+    if not run_dir.is_absolute():
+        run_dir = REPO_ROOT / run_dir
+    cfg = RunConfig(
+        run_dir=run_dir,
+        ckpt_prefix=args.ckpt_prefix,
+        threads=args.threads,
+        selfplay_procs=max(1, args.selfplay_procs),
+        games_scale=args.games_scale,
+        cpu_workers=max(1, args.cpu_workers),
+        max_window_bytes=int(args.max_window_gb * 1e9),
+        promote_envgo=not args.no_promote_envgo,
+    )
+    if not ROOST_BIN.exists():
+        raise SystemExit(f"Missing engine binary {ROOST_BIN}; build it first.")
+    init_pth = pathlib.Path(args.init_pth) if args.init_pth else None
+    state = load_state(cfg, init_pth, args.init_gen)
+    save_state(cfg, state)
+
+    log(
+        f"Starting trainer at gen {state['completed_gen']} "
+        f"(total_games={state['total_games']}, model={state['latest_pt']}, "
+        f"run_dir={cfg.run_dir})"
+    )
+    run_start = time.monotonic()
+    gens_this_run = 0
+    while True:
+        if args.max_gens > 0 and gens_this_run >= args.max_gens:
+            log(f"Reached --max-gens={args.max_gens}. Stopping cleanly.")
+            break
+        hours = (time.monotonic() - run_start) / 3600.0
+        if args.max_hours > 0 and hours >= args.max_hours:
+            log(f"Reached --max-hours={args.max_hours}. Stopping cleanly.")
+            break
+        state = run_generation(cfg, state)
+        gens_this_run += 1
+
+
+if __name__ == "__main__":
+    main()

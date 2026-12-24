@@ -1,6 +1,8 @@
 *.npy
 *.pth
 *.pt
+# Small seed checkpoints used to bootstrap training on rented machines.
+!seeds/*.pth
 __pycache__/
 .idea/
 runs/

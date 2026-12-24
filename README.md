@@ -152,6 +152,22 @@ same flow: `docker build -t roost-train . && docker run --gpus all -v
 $PWD/runs:/roost/runs -v $PWD/checkpoints:/roost/checkpoints roost-train`.
 Copy `checkpoints/gpu_latest.pth` back to continue training elsewhere.
 
+### Free Training on Kaggle (Chained 12-Hour Sessions)
+
+[`kaggle/roost_train.ipynb`](kaggle/roost_train.ipynb) runs one time-boxed
+session on Kaggle's free GPUs (2× T4, about 30 GPU-hours per week, 12-hour
+session cap) via `tools/kaggle_session.py`:
+restore the newest `roost_state.tar.gz` under `/kaggle/input`, then train
+until a soft budget (`--hours`, default 10.5) with a hard stop (`--hard-hours`),
+then package state, metrics, recent shards, and `gpu_latest.pt/.pth` into
+`/kaggle/working`.
+
+1. Kaggle → **Create → Import Notebook** → upload `kaggle/roost_train.ipynb`.
+2. Settings: **Accelerator `GPU T4 x2`**, **Internet On** (phone-verified account).
+3. **Save Version → Save & Run All (Commit)**; it runs in the background.
+4. Before the next session: **Add Input → Your Work → this notebook**, then
+   commit again. Each session resumes from the latest finished version's output.
+
 ---
 
 ## GTP Extensions & Temperature / Thermograph Probing

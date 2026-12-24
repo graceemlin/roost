@@ -131,9 +131,12 @@ fi
 # 5. Sensible defaults per machine; caller flags (after --) override.
 NCPU="$(nproc)"
 if [[ "${USE_CUDA}" -eq 1 ]]; then
-  # Roughly one self-play process per 8 vCPUs keeps the GPU fed.
-  PROCS=$(( NCPU / 8 )); (( PROCS < 1 )) && PROCS=1; (( PROCS > 4 )) && PROCS=4
-  DEFAULTS=(--games-scale 4 --selfplay-procs "${PROCS}")
+  # Roughly one self-play process per 8 vCPUs, and at least one per GPU.
+  NGPU="$(nvidia-smi -L 2>/dev/null | grep -c '^GPU' || true)"
+  (( NGPU < 1 )) && NGPU=1
+  PROCS=$(( NCPU / 8 )); (( PROCS < NGPU )) && PROCS="${NGPU}"
+  (( PROCS > 4 )) && PROCS=4
+  DEFAULTS=(--games-scale 4 --selfplay-procs "${PROCS}" --gpus "${NGPU}")
 else
   PROCS=$(( NCPU / 16 )); (( PROCS < 1 )) && PROCS=1
   DEFAULTS=(--games-scale 2 --selfplay-procs "${PROCS}")

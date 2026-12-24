@@ -84,6 +84,7 @@ class RunConfig:
     cpu_workers: int
     max_window_bytes: int
     promote_envgo: bool = True
+    gpus: int = 0
 
     @property
     def shards_dir(self) -> pathlib.Path:
@@ -247,7 +248,13 @@ def load_state(
 ) -> dict[str, Any]:
     """Loads resumable state, or initializes it from a seed checkpoint."""
     if cfg.state_path.exists():
-        return json.loads(cfg.state_path.read_text(encoding="utf-8"))
+        state = json.loads(cfg.state_path.read_text(encoding="utf-8"))
+        # Restored on another machine/path: relocate into this CKPT_DIR.
+        for key in ("latest_pt", "latest_pth"):
+            path = pathlib.Path(state[key])
+            if not path.exists() and (CKPT_DIR / path.name).exists():
+                state[key] = str(CKPT_DIR / path.name)
+        return state
     if init_pth is None:
         default = CKPT_DIR / f"{cfg.ckpt_prefix}_gen{init_gen:04d}.pth"
         if not default.exists():
@@ -330,11 +337,14 @@ def harvest_selfplay(
             "--min-pass-stones",
             str(sched.min_pass_stones),
         ]
+        proc_env = dict(env)
+        if cfg.gpus > 0:
+            proc_env["CUDA_VISIBLE_DEVICES"] = str(k % cfg.gpus)
         procs.append(
             subprocess.Popen(
                 cmd,
                 cwd=str(REPO_ROOT),
-                env=env,
+                env=proc_env,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -666,6 +676,12 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="Do not overwrite checkpoints/envgo_0.* (side/smoke runs).",
     )
+    parser.add_argument(
+        "--gpus",
+        type=int,
+        default=0,
+        help="Pin self-play process k to GPU k %% N (0 = leave CUDA default).",
+    )
     return parser.parse_args()
 
 
@@ -686,6 +702,7 @@ def main() -> None:
         cpu_workers=max(1, args.cpu_workers),
         max_window_bytes=int(args.max_window_gb * 1e9),
         promote_envgo=not args.no_promote_envgo,
+        gpus=max(0, args.gpus),
     )
     if not ROOST_BIN.exists():
         raise SystemExit(f"Missing engine binary {ROOST_BIN}; build it first.")

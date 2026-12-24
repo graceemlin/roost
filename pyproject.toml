@@ -2,7 +2,7 @@
 target-version = "py312"
 line-length = 80
 indent-width = 4
-extend-exclude = ["cpp/build", "cpp/build-*", "archive", "runs"]
+extend-exclude = ["cpp/build", "cpp/build-*", "archive", "runs", "kaggle"]
 
 [tool.ruff.format]
 quote-style = "double"

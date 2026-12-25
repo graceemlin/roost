@@ -6,6 +6,10 @@ inline constexpr float kDirichletEpsilonTrain = 0.25f;
 inline constexpr float kDirichletEpsilonVal = 0.1f;
 inline constexpr float kMctsCpuct = 1.1f;
 inline constexpr float kMctsCfpu = 0.2f;
+// Lighter FPU reduction at the search root (matches KataGo's
+// rootFpuReductionMax = 0.1 vs internal 0.2): keeps sibling exploration active
+// on fast PCR searches while still concentrating visits after a blunder.
+inline constexpr float kMctsRootCfpu = 0.1f;
 inline constexpr float kPcrProbability = 0.25f;
 inline constexpr int kTemp0MoveNumTrain = 20;
 inline constexpr int kTemp0MoveNumVal = 16;

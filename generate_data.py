@@ -275,6 +275,7 @@ def save(
     min_playouts: int = SAMPLE_PLAYOUT_NUM + 1,
     augment: bool = False,
     skip_resign: bool = True,
+    skip_after_pass: bool = False,
 ) -> tuple[Any, Any, Any, Any]:
     """Parses one C++-generated Environmental Go SGF file into training arrays.
 
@@ -286,6 +287,11 @@ def save(
             symmetries.
         skip_resign: If True, returns empty arrays when ``RE[...]`` is a
             resignation (lacking an exact numeric score target).
+        skip_after_pass: If True, omits positions where ``state.passes >= 1``
+            (opponent just passed). Because the 9-channel NN input lacks a
+            pass-count plane while MCTS already evaluates a game-ending second
+            pass exactly, excluding these prevents ``passes == 1`` winning
+            pass targets from leaking high PASS priors onto ``passes == 0``.
 
     Returns:
         4-tuple ``(states, policies, wins, remaining_scores)`` of float32 NumPy
@@ -330,7 +336,7 @@ def save(
                 f"Illegal move ;{color_ch}[{coord}] in {filename} "
                 f"at turn {state.turns}."
             )
-        if comment is not None:
+        if comment is not None and not (skip_after_pass and state.passes >= 1):
             counts, num_playouts = parse_playout_comment(comment)
             if num_playouts >= min_playouts:
                 encoded = nn_player.get_nn_input(state)
@@ -365,15 +371,16 @@ def save(
 
 
 def _save_worker(
-    args: tuple[str, int, bool, bool],
+    args: tuple[str, int, bool, bool, bool],
 ) -> tuple[Any, Any, Any, Any]:
     """Process-pool worker wrapper for ``save``."""
-    filepath, min_playouts, augment, skip_resign = args
+    filepath, min_playouts, augment, skip_resign, skip_after_pass = args
     return save(
         filepath,
         min_playouts=min_playouts,
         augment=augment,
         skip_resign=skip_resign,
+        skip_after_pass=skip_after_pass,
     )
 
 
@@ -384,6 +391,7 @@ def read_from_sgf(
     augment: bool = True,
     skip_resign: bool = True,
     max_workers: int | None = None,
+    skip_after_pass: bool = False,
 ) -> int:
     """Converts a directory of SGF files into appended 4-tuple NumPy shards.
 
@@ -394,6 +402,7 @@ def read_from_sgf(
         augment: Whether to apply 8-fold dihedral symmetry augmentation.
         skip_resign: Whether to skip games ending by resignation.
         max_workers: Optional worker count; ``1`` runs in-process.
+        skip_after_pass: Whether to skip ``state.passes >= 1`` positions.
 
     Returns:
         Total number of training examples written across all SGF files.
@@ -418,6 +427,7 @@ def read_from_sgf(
                     min_playouts=min_playouts,
                     augment=augment,
                     skip_resign=skip_resign,
+                    skip_after_pass=skip_after_pass,
                 )
                 for path in _progress(sgf_paths)
             )
@@ -431,7 +441,8 @@ def read_from_sgf(
                 total_written += len(states)
         else:
             tasks = [
-                (path, min_playouts, augment, skip_resign) for path in sgf_paths
+                (path, min_playouts, augment, skip_resign, skip_after_pass)
+                for path in sgf_paths
             ]
             with concurrent.futures.ProcessPoolExecutor(
                 max_workers=max_workers
@@ -541,6 +552,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Number of worker processes (1 runs in-process).",
     )
+    sgf_parser.add_argument(
+        "--skip-after-pass",
+        action="store_true",
+        help="Omit targets when passes >= 1 (exact terminal pass).",
+    )
 
     selfplay_parser = subparsers.add_parser(
         "generate_training_data",
@@ -566,6 +582,7 @@ def main(argv: list[str] | None = None) -> None:
             augment=not args.no_augment,
             skip_resign=not args.include_resign,
             max_workers=args.max_workers,
+            skip_after_pass=args.skip_after_pass,
         )
     elif args.command == "generate_training_data":
         generate_training_data(

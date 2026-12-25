@@ -683,6 +683,7 @@ def run_generation(cfg: RunConfig, state: dict[str, Any]) -> dict[str, Any]:
             str(sched.min_playouts),
             "--max-workers",
             str(cfg.cpu_workers),
+            "--skip-after-pass",
         ],
         cwd=str(REPO_ROOT),
         check=True,

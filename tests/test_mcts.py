@@ -669,3 +669,49 @@ def test_python_mcts_dynamic_score_utility_in_decided_game() -> None:
         9, macros.BLACK, decided_eval, playouts=400, eval_mode=True
     )
     assert static_player.get_move(empty).to_index() != target
+
+
+def test_python_mcts_root_fpu_breaks_turn_oscillation_pass_lockout() -> None:
+    """Mirrors C++ MctsRootFpuBreaksTurnOscillationPassLockout."""
+    center = 4 * macros.BOARD_SIZE + 4
+
+    def turn_oscillation_eval(state: game.Game) -> tuple[Any, float, float]:
+        priors = np.ones((macros.NUM_ACTIONS,), dtype=np.float32)
+        priors[center] = 1.2
+        priors[macros.PASS_ACTION_INDEX] = 4.5
+        has_center = state.board[4][4] == macros.BLACK
+        base = -8.0 if state.turn == macros.WHITE else -20.0
+        remaining_pts = base + (10.0 if has_center else 0.0)
+        return priors, 1.0, remaining_pts / macros.SCORE_SCALE
+
+    state = game.Game(board_size=9, komi=-40.0, gui=False)
+    state.move(game.Action(macros.BLACK, macros.PLAY, 2, 2))
+    state.move(game.Action(macros.WHITE, macros.PLAY, 6, 6))
+
+    small_player = mcts_player.MCTSPlayer(
+        9,
+        macros.BLACK,
+        turn_oscillation_eval,
+        playouts=20,
+        eval_mode=True,
+        c_score_dynamic=mcts_player.DEFAULT_C_SCORE_DYNAMIC,
+    )
+    small_player.get_move(state)
+    assert small_player.last_root is not None
+    visits = small_player.last_root.child_number_visits
+    board_visits = float(np.sum(visits[: macros.NUM_BOARD_POINTS]))
+    pass_visits = float(visits[macros.PASS_ACTION_INDEX])
+    assert board_visits > 0.0
+    assert pass_visits < 19.0
+
+    larger_player = mcts_player.MCTSPlayer(
+        9,
+        macros.BLACK,
+        turn_oscillation_eval,
+        playouts=300,
+        eval_mode=True,
+        c_score_dynamic=mcts_player.DEFAULT_C_SCORE_DYNAMIC,
+    )
+    move = larger_player.get_move(state)
+    assert move.type == macros.PLAY
+    assert move.to_index() == center

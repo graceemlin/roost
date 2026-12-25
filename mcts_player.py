@@ -14,6 +14,7 @@ import player
 DEFAULT_C_SCORE: float = 0.15
 DEFAULT_C_PUCT: float = 1.1
 DEFAULT_C_FPU: float = 0.2
+DEFAULT_ROOT_C_FPU: float = 0.1
 # Mirrors kDefaultDynamicScoreUtilityWeight / kDynamicScoreUtilityScale (C++).
 DEFAULT_C_SCORE_DYNAMIC: float = 0.3
 DYNAMIC_SCORE_UTILITY_SCALE: float = 10.0
@@ -249,10 +250,16 @@ class UCTNode:
             for idx in self.action_idxes
             if self.child_number_visits[idx] > 0.0
         )
-        # Anchor FPU to the node's raw NN evaluation rather than its backed-up
-        # mean so a single blundering high-prior child cannot poison siblings.
-        parent_u = sign * self._utility(self.nn_win, self.nn_score)
-        fpu_term = parent_u - DEFAULT_C_FPU * math.sqrt(explored_p)
+        # Anchor FPU to max(raw NN, running mean): a blundering child cannot
+        # drag sibling FPU down, while an upward turn-flip jump cannot freeze
+        # FPU below children and lock out siblings. Use lighter (non-zero) FPU
+        # reduction at root so PCR explores siblings without spraying 1 each.
+        parent_nn_u = sign * self._utility(self.nn_win, self.nn_score)
+        node_mean_u = sign * self._utility(self.mean_win(), self.mean_score())
+        fpu_base = max(parent_nn_u, node_mean_u)
+        is_root = self.parent is None or isinstance(self.parent, DummyNode)
+        c_fpu = DEFAULT_ROOT_C_FPU if is_root else DEFAULT_C_FPU
+        fpu_term = fpu_base - c_fpu * math.sqrt(explored_p)
         if not self.score_only:
             fpu_term = max(fpu_term, -1.0 - self.c_score - self.c_score_dynamic)
 

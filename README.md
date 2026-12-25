@@ -143,9 +143,13 @@ cannot silently burn compute.
 
 Self-play and GTP search add a *dynamic* score utility,
 `0.3 · tanh((score − root_score) / 10)`, centered on the root's expected score
-so moves keep a score gradient even in decided games. They also value an
-unvisited game-ending pass reply exactly from the terminal score instead of
-the FPU guess. Together these target the observed cause of a slow
+so moves keep a score gradient even in decided games, anchor FPU to
+`max(raw NN, running mean)` with lighter root reduction (`0.1` vs `0.2`) so
+fast PCR searches still explore siblings across noisy turn-flip jumps, and
+value an unvisited game-ending pass reply exactly from the terminal score.
+`tools/train_loop.py` also passes `--skip-after-pass` to `generate_data.py` so
+`passes >= 1` terminal-pass targets cannot leak high `PASS` priors onto
+`passes == 0` positions. Together these target the observed cause of a slow
 Black-win-rate collapse: the side ahead off-board passing repeatedly into a
 loss.
 

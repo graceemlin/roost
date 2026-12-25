@@ -327,10 +327,18 @@ MCTSPlayer::BackupResult MCTSPlayer::Visit(const game::GameState& state,
       }
     }
     const float sign = (state.get_turn() == game::Color::kBlack) ? 1.0f : -1.0f;
-    // Anchor FPU to the node's raw NN evaluation rather than its running mean
-    // so a single blundering high-prior child cannot poison sibling moves.
-    const float parent_u = sign * SearchUtility(node.nn_win, node.nn_score);
-    float c_fpu_term = parent_u - kMctsCfpu * std::sqrt(explored_p);
+    // Anchor FPU to the stronger of the node's raw NN evaluation and its
+    // backed-up mean: a single blundering high-prior child cannot drag FPU
+    // below raw NN, while an upward turn-flip jump in child evaluations cannot
+    // leave FPU stuck below all children and lock out siblings. Use lighter
+    // (but non-zero) FPU reduction at root so fast PCR searches explore
+    // siblings while still concentrating visits after escaping a blunder.
+    const float parent_nn_u = sign * SearchUtility(node.nn_win, node.nn_score);
+    const float node_mean_u =
+        sign * SearchUtility(node.mean_win, node.mean_score);
+    const float fpu_base = std::max(parent_nn_u, node_mean_u);
+    const float c_fpu = (depth == 0) ? kMctsRootCfpu : kMctsCfpu;
+    float c_fpu_term = fpu_base - c_fpu * std::sqrt(explored_p);
     if (!score_only_) {
       c_fpu_term = std::max(c_fpu_term, -1.0f - c_score_ - c_score_dynamic_);
     }

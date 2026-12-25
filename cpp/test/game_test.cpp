@@ -1587,4 +1587,75 @@ TEST(GameTest, MctsDynamicScoreUtilityKeepsGradientInDecidedGames) {
   EXPECT_FALSE(static_move.get_x() == 2 && static_move.get_y() == 2);
 }
 
+TEST(GameTest, MctsRootFpuBreaksTurnOscillationPassLockout) {
+  // Reproduces the Gen 3 pcr_small lockout: Black is far ahead on komi
+  // (win saturated at +1), PASS has a 4.5x prior over board moves, and the
+  // young net's score estimate jumps +12 pts upward whenever the turn flips to
+  // White. Anchoring FPU to max(raw NN, running mean) lets a 20-playout search
+  // escape PASS and explore board siblings, and lets a deeper search choose
+  // the genuinely superior board move (E5) over PASS.
+  constexpr int kCenter = 4 * game::kBoardSize + 4;
+  class TurnOscillationPassEvaluator : public Evaluator {
+   public:
+    Evaluation Evaluate(const game::GameState& state) override {
+      std::vector<float> policy(game::kNumActions, 1.0f);
+      policy[kCenter] = 1.2f;
+      policy[game::kPassActionIndex] = 4.5f;
+      const game::Color* board = state.get_board(0);
+      const bool has_center = board[kCenter] == game::Color::kBlack;
+      const float base =
+          (state.get_turn() == game::Color::kWhite) ? -8.0f : -20.0f;
+      const float remaining_pts = base + (has_center ? 10.0f : 0.0f);
+      return {policy, 1.0f, remaining_pts / game::kScoreScale};
+    }
+  };
+
+  auto eval = std::make_shared<TurnOscillationPassEvaluator>();
+  game::GameState state(/*komi=*/-40.0f);
+  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 2, 2));
+  state.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 6, 6));
+  ASSERT_EQ(state.get_turn(), game::Color::kBlack);
+
+  // At pcr_small (20 playouts, no Dirichlet noise), PASS must not capture all
+  // visits; sibling board moves must be explored.
+  MCTSPlayer small_player(eval, /*playouts=*/20, /*eval_mode=*/true, false, 0,
+                          0, kDefaultScoreUtilityWeight, false, 0,
+                          kDefaultDynamicScoreUtilityWeight);
+  std::string small_log;
+  small_player.get_move(state, &small_log);
+  const std::size_t open = small_log.find("C[");
+  const std::size_t close = small_log.find(']', open);
+  ASSERT_NE(open, std::string::npos);
+  ASSERT_NE(close, std::string::npos);
+  const std::string body = small_log.substr(open + 2, close - open - 2);
+  int pass_visits = 0;
+  int board_visits = 0;
+  std::istringstream ss(body);
+  std::string token;
+  while (std::getline(ss, token, ',')) {
+    if (token.empty()) {
+      continue;
+    }
+    int idx = -1;
+    int count = 0;
+    std::istringstream pair_ss(token);
+    ASSERT_TRUE(pair_ss >> idx >> count);
+    if (idx == game::kPassActionIndex) {
+      pass_visits += count;
+    } else if (idx < game::kNumBoardPoints) {
+      board_visits += count;
+    }
+  }
+  EXPECT_GT(board_visits, 0) << "log=" << small_log;
+  EXPECT_LT(pass_visits, 19) << "log=" << small_log;
+
+  // With enough playouts to sample E5, the superior board move beats PASS.
+  MCTSPlayer larger_player(eval, /*playouts=*/300, /*eval_mode=*/true, false, 0,
+                           0, kDefaultScoreUtilityWeight, false, 0,
+                           kDefaultDynamicScoreUtilityWeight);
+  const game::Action move = larger_player.get_move(state);
+  EXPECT_EQ(move.get_type(), game::ActionType::kPlay);
+  EXPECT_EQ(move.get_index(), kCenter);
+}
+
 }  // namespace

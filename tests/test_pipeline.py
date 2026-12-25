@@ -502,3 +502,74 @@ def test_train_net_cli_and_source_contracts() -> None:
     assert "net10.pth" not in train_source
     assert "next(iterator)" in train_source
     assert "torch.jit.script" in train_source
+
+
+def test_skip_after_pass_omits_passes_ge_one_targets(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verifies skip_after_pass drops passes >= 1 rows in save/read/CLI."""
+    sgf_dir = tmp_path / "sgfs"
+    sgf_dir.mkdir()
+    sgf_path = sgf_dir / "0.sgf"
+    sgf_path.write_text(
+        "(;GM[1]SZ[9]KM[0]\n"
+        ";B[cc]C[20 50,]\n"
+        ";W[]C[81 50,]\n"
+        ";B[ee]C[40 50,]\n"
+        ";W[]C[81 50,]\n"
+        ";B[]C[81 50,]\n"
+        "RE[B+81])\n",
+        encoding="utf-8",
+    )
+
+    # Default keeps all 5 plies (passes == 0, 0, 1, 0, 1).
+    all_s, _, _, _ = generate_data.save(
+        str(sgf_path), min_playouts=1, augment=False
+    )
+    assert all_s.shape[0] == 5
+
+    # skip_after_pass=True omits plies 2 (;B[ee] after ;W[]) and 4 (;B[] after
+    # ;W[]), keeping plies 0, 1, and 3.
+    filt_s, filt_p, filt_w, filt_sc = generate_data.save(
+        str(sgf_path), min_playouts=1, augment=False, skip_after_pass=True
+    )
+    assert filt_s.shape[0] == 3
+    assert filt_p.shape[0] == 3
+    assert filt_w.shape[0] == 3
+    assert filt_sc.shape[0] == 3
+    assert filt_p[0, 20] == pytest.approx(1.0)
+    assert filt_p[1, macros.PASS_ACTION_INDEX] == pytest.approx(1.0)
+    assert filt_p[2, macros.PASS_ACTION_INDEX] == pytest.approx(1.0)
+    assert np.allclose(filt_p[:, 40], 0.0)
+
+    # Both single-process and multi-process read_from_sgf honor skip_after_pass.
+    for workers in (1, 2):
+        out_path = tmp_path / f"shard_w{workers}.npy"
+        written = generate_data.read_from_sgf(
+            str(sgf_dir),
+            str(out_path),
+            min_playouts=1,
+            augment=True,
+            max_workers=workers,
+            skip_after_pass=True,
+        )
+        assert written == 3 * 8
+
+    # CLI --skip-after-pass wires through end-to-end.
+    cli_out = tmp_path / "cli_shard.npy"
+    generate_data.main(
+        [
+            "read_from_sgf",
+            str(sgf_dir),
+            str(cli_out),
+            "--min-playouts",
+            "1",
+            "--no-augment",
+            "--max-workers",
+            "1",
+            "--skip-after-pass",
+        ]
+    )
+    with cli_out.open("rb") as fin:
+        cli_states = np.load(fin)
+    assert cli_states.shape[0] == 3

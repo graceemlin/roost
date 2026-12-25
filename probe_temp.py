@@ -355,21 +355,24 @@ class GtpProbeClient:
         """Sends one GTP command and returns the response payload."""
         if self._in is None or self._out is None:
             raise RuntimeError("GTP client streams are closed.")
-        self._in.write(command.strip() + "\n")
-        self._in.flush()
-        lines: list[str] = []
-        while True:
-            line = self._out.readline()
-            if line == "":
-                raise RuntimeError(
-                    f"Unexpected EOF from GTP engine after {command!r}."
-                )
-            stripped = line.rstrip("\r\n")
-            if stripped == "":
-                if lines:
-                    break
-                continue
-            lines.append(stripped)
+        try:
+            self._in.write(command.strip() + "\n")
+            self._in.flush()
+            lines: list[str] = []
+            while True:
+                line = self._out.readline()
+                if line == "":
+                    raise RuntimeError(
+                        f"Unexpected EOF from GTP engine after {command!r}."
+                    )
+                stripped = line.rstrip("\r\n")
+                if stripped == "":
+                    if lines:
+                        break
+                    continue
+                lines.append(stripped)
+        except OSError as exc:
+            raise RuntimeError(f"GTP I/O error on {command!r}: {exc}") from exc
         header = lines[0]
         if header.startswith("?"):
             raise RuntimeError(f"GTP error for {command!r}: {header}")

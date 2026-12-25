@@ -14,10 +14,14 @@ import dataclasses
 import http.server
 import json
 import math
+import os
 import pathlib
+import shlex
+import socket
 import sys
 import threading
 from typing import Any
+import urllib.parse
 
 import game
 import macros
@@ -28,6 +32,9 @@ _STAR_POINTS = frozenset({(2, 2), (2, 6), (4, 4), (6, 2), (6, 6)})
 _HTML_PATH = pathlib.Path(__file__).with_name("envgo_board.html")
 _MAX_BODY_BYTES = 65536
 _COUPON_ZERO_SNAP_EPS = 1e-4
+_REQUEST_TIMEOUT_SEC = 10.0
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "[::1]"})
+_WILDCARD_HOSTS = frozenset({"0.0.0.0", "::", ""})
 
 
 @dataclasses.dataclass(frozen=True)
@@ -68,6 +75,44 @@ def _coupon_stack_values(state: game.Game, max_items: int = 12) -> list[float]:
     return values
 
 
+def _format_engine_label(
+    engine_cmd: str | None, has_gtp_client: bool, python_playouts: int
+) -> str:
+    """Formats the UI engine label using only the engine binary basename."""
+    if engine_cmd is not None:
+        try:
+            parts = shlex.split(engine_cmd)
+        except ValueError:
+            parts = [engine_cmd]
+        binary = os.path.basename(parts[0]) if parts else "engine"
+        return f"GTP: {binary or 'engine'}"
+    if has_gtp_client:
+        return "GTP client"
+    return f"Python MCTS ({python_playouts} playouts)"
+
+
+def _is_loopback_host(host: str) -> bool:
+    """Returns True when ``host`` is a loopback address or hostname."""
+    return host.strip().lower() in _LOOPBACK_HOSTS
+
+
+def _allowed_host_headers(host: str, port: int) -> frozenset[str] | None:
+    """Returns allowed ``Host`` values, or None for wildcard binds."""
+    norm = host.strip().lower()
+    if norm in _WILDCARD_HOSTS:
+        return None
+    if norm in _LOOPBACK_HOSTS:
+        bases = ("127.0.0.1", "localhost", "[::1]")
+    elif ":" in norm and not norm.startswith("["):
+        bases = (f"[{norm}]",)
+    else:
+        bases = (norm,)
+    allowed: set[str] = {f"{base}:{port}" for base in bases}
+    if port == 80:
+        allowed.update(bases)
+    return frozenset(allowed)
+
+
 class LiveEnvGoSession:
     """Stateful Environmental Go game controller with live panel snapshots."""
 
@@ -93,14 +138,8 @@ class LiveEnvGoSession:
         self._gtp: probe_temp.GtpProbeClient | None = None
         self._python_playouts = python_playouts
         self._c_score = c_score
-        self.engine_label = (
-            f"GTP: {engine_cmd}"
-            if engine_cmd is not None
-            else (
-                "GTP client"
-                if gtp_client is not None
-                else f"Python MCTS ({python_playouts} playouts)"
-            )
+        self.engine_label = _format_engine_label(
+            engine_cmd, gtp_client is not None, python_playouts
         )
 
         # Validate side, komi, and coupon_config before spawning any subprocess.
@@ -326,6 +365,7 @@ class LiveEnvGoSession:
                     playouts=self._python_playouts,
                     score_only=True,
                 ).evaluate
+            failed = False
             try:
                 b_temp = probe_temp.binary_search_temperature(
                     evaluator,
@@ -345,8 +385,15 @@ class LiveEnvGoSession:
                     t_max=t_max,
                     step=step,
                 )
+            except Exception:
+                failed = True
+                raise
             finally:
-                self._sync_gtp()
+                if failed:
+                    with contextlib.suppress(RuntimeError, OSError):
+                        self._sync_gtp()
+                else:
+                    self._sync_gtp()
             return {
                 "black_temperature": b_temp,
                 "white_temperature": w_temp,
@@ -363,7 +410,13 @@ class LiveEnvGoSession:
                     break
             if last_human_idx < 0:
                 return self._snapshot_locked()
-            self._rebuild_locked(self.moves[:last_human_idx])
+            prev_moves = list(self.moves)
+            prev_eval = self.last_eval
+            try:
+                self._rebuild_locked(self.moves[:last_human_idx])
+            except Exception:
+                self._restore_locked(prev_moves, prev_eval)
+                raise
             return self._snapshot_locked()
 
     def new_game(
@@ -650,33 +703,33 @@ def _handle_terminal_command(
         return True, ""
 
     msg = ""
-    if cmd in {"u", "undo"}:
-        session.undo()
-        msg = "Undid last turn."
-    elif cmd in {"e", "eval"}:
-        session.evaluate_current()
-        msg = "Updated engine evaluation."
-    elif cmd in {"t", "temp"}:
-        try:
+    try:
+        if cmd in {"u", "undo"}:
+            session.undo()
+            msg = "Undid last turn."
+        elif cmd in {"e", "eval"}:
+            session.evaluate_current()
+            msg = "Updated engine evaluation."
+        elif cmd in {"t", "temp"}:
             res = session.probe_current_temperature()
             msg = (
                 f"Estimated T* = {res['estimated_temperature']:.2f} "
                 f"(Black={res['black_temperature']:.2f}, "
                 f"White={res['white_temperature']:.2f})"
             )
-        except (ValueError, RuntimeError) as exc:
-            msg = f"Temp probe error: {exc}"
-    elif cmd == "new":
-        session.new_game(
-            session.human_color, session.komi, session.initial_coupons
-        )
-        msg = "Started new game."
-    else:
-        move_tok = "COUPON" if cmd == "c" else ("PASS" if cmd == "p" else raw)
-        try:
+        elif cmd == "new":
+            session.new_game(
+                session.human_color, session.komi, session.initial_coupons
+            )
+            msg = "Started new game."
+        else:
+            move_tok = (
+                "COUPON" if cmd == "c" else ("PASS" if cmd == "p" else raw)
+            )
             session.play_human_and_reply(move_tok)
-        except (ValueError, RuntimeError) as exc:
-            msg = f"Error: {exc}"
+    except (ValueError, RuntimeError) as exc:
+        prefix = "Temp probe error" if cmd in {"t", "temp"} else "Error"
+        msg = f"{prefix}: {exc}"
     return False, msg
 
 
@@ -710,16 +763,63 @@ def run_terminal_ui(
             break
 
 
+def _dispatch_post_action(
+    session: LiveEnvGoSession, path: str, body: dict[str, Any]
+) -> tuple[int, dict[str, Any]]:
+    """Dispatches one validated POST API request to ``session``."""
+    if path == "/api/move":
+        move_tok = str(body.get("move", "")).strip()
+        if not move_tok:
+            raise ValueError("Missing 'move' field.")
+        return 200, session.play_human_and_reply(move_tok)
+    if path == "/api/eval":
+        return 200, session.evaluate_current()
+    if path == "/api/probe_temp":
+        return 200, session.probe_current_temperature()
+    if path == "/api/undo":
+        return 200, session.undo()
+    if path == "/api/new_game":
+        cfg = game.CouponConfig(
+            top_coupon=_parse_float_field(body, "top_coupon", 12.0),
+            coupon_step=_parse_float_field(body, "coupon_step", 0.5),
+            num_coupons=_parse_int_field(body, "num_coupons", 24),
+        )
+        snap = session.new_game(
+            human_color=str(body.get("human_color", "b")),
+            komi=_parse_float_field(body, "komi", 7.5),
+            coupon_config=cfg,
+        )
+        return 200, snap
+    return 404, {"error": "Not found"}
+
+
+class _IPv6ThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    """ThreadingHTTPServer bound to IPv6 sockets."""
+
+    address_family = socket.AF_INET6
+
+
 def create_web_server(
     session: LiveEnvGoSession,
     host: str = "127.0.0.1",
     port: int = 8765,
 ) -> http.server.ThreadingHTTPServer:
     """Creates a local HTTP server serving the live web Goban + coupon panel."""
+    if not _is_loopback_host(host):
+        print(
+            f"Warning: binding web server to non-loopback host {host!r} "
+            "exposes unauthenticated game controls.",
+            file=sys.stderr,
+            flush=True,
+        )
     html_bytes = _HTML_PATH.read_bytes()
+    compute_lock = threading.Lock()
+    bound_port: list[int] = [port]
 
     class _Handler(http.server.BaseHTTPRequestHandler):
         """Serves the live Goban HTML page and JSON move/panel endpoints."""
+
+        timeout = _REQUEST_TIMEOUT_SEC
 
         # pylint: disable-next=arguments-differ
         def log_message(self, *args: Any) -> None:
@@ -734,6 +834,34 @@ def create_web_server(
             self.send_header("Content-Length", str(len(encoded)))
             self.end_headers()
             self.wfile.write(encoded)
+
+        def _check_host_and_origin(self, check_origin: bool) -> bool:
+            """Validates ``Host`` and optional ``Origin`` headers."""
+            allowed = _allowed_host_headers(host, bound_port[0])
+            raw_host = (self.headers.get("Host") or "").strip().lower()
+            if allowed is not None and raw_host not in allowed:
+                self._send_json(403, {"error": "Forbidden Host header."})
+                return False
+            origin = self.headers.get("Origin") if check_origin else None
+            if origin is not None:
+                parsed = urllib.parse.urlsplit(origin)
+                origin_host = parsed.netloc.lower()
+                valid_scheme = parsed.scheme in {"http", "https"}
+                valid_host = (
+                    origin_host in allowed
+                    if allowed is not None
+                    else origin_host == raw_host
+                )
+                if (
+                    not valid_scheme
+                    or not valid_host
+                    or parsed.path not in {"", "/"}
+                    or parsed.query
+                    or parsed.fragment
+                ):
+                    self._send_json(403, {"error": "Forbidden Origin header."})
+                    return False
+            return True
 
         def _read_json(self) -> dict[str, Any]:
             """Reads and validates a bounded JSON request object."""
@@ -751,6 +879,8 @@ def create_web_server(
 
         def do_GET(self) -> None:  # pylint: disable=invalid-name
             """Handles GET requests for the HTML page and current game state."""
+            if not self._check_host_and_origin(check_origin=False):
+                return
             if self.path in {"/", "/index.html"}:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -765,46 +895,55 @@ def create_web_server(
 
         def do_POST(self) -> None:  # pylint: disable=invalid-name
             """Handles POST actions (move, eval, probe_temp, undo, new_game)."""
+            if not self._check_host_and_origin(check_origin=True):
+                return
+            raw_ct = self.headers.get("Content-Type", "")
+            media_type = raw_ct.split(";", 1)[0].strip().lower()
+            if media_type != "application/json":
+                self._send_json(
+                    415, {"error": "Content-Type must be application/json."}
+                )
+                return
             try:
                 body = self._read_json()
-                if self.path == "/api/move":
-                    move_tok = str(body.get("move", "")).strip()
-                    if not move_tok:
-                        raise ValueError("Missing 'move' field.")
-                    self._send_json(200, session.play_human_and_reply(move_tok))
-                elif self.path == "/api/eval":
-                    self._send_json(200, session.evaluate_current())
-                elif self.path == "/api/probe_temp":
-                    self._send_json(200, session.probe_current_temperature())
-                elif self.path == "/api/undo":
-                    self._send_json(200, session.undo())
-                elif self.path == "/api/new_game":
-                    cfg = game.CouponConfig(
-                        top_coupon=_parse_float_field(body, "top_coupon", 12.0),
-                        coupon_step=_parse_float_field(
-                            body, "coupon_step", 0.5
-                        ),
-                        num_coupons=_parse_int_field(body, "num_coupons", 24),
-                    )
-                    snap = session.new_game(
-                        human_color=str(body.get("human_color", "b")),
-                        komi=_parse_float_field(body, "komi", 7.5),
-                        coupon_config=cfg,
-                    )
-                    self._send_json(200, snap)
-                else:
-                    self._send_json(404, {"error": "Not found"})
+            except (
+                OverflowError,
+                TypeError,
+                ValueError,
+                UnicodeDecodeError,
+                json.JSONDecodeError,
+            ) as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            if not compute_lock.acquire(blocking=False):
+                self._send_json(
+                    429, {"error": "Server is busy handling another request."}
+                )
+                return
+            try:
+                code, payload = _dispatch_post_action(session, self.path, body)
+                self._send_json(code, payload)
             except (
                 OverflowError,
                 TypeError,
                 ValueError,
                 RuntimeError,
-                UnicodeDecodeError,
-                json.JSONDecodeError,
             ) as exc:
                 self._send_json(400, {"error": str(exc)})
+            finally:
+                compute_lock.release()
 
-    return http.server.ThreadingHTTPServer((host, port), _Handler)
+    bind_host = (
+        host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    )
+    server_cls: type[http.server.ThreadingHTTPServer] = (
+        _IPv6ThreadingHTTPServer
+        if ":" in bind_host
+        else http.server.ThreadingHTTPServer
+    )
+    server = server_cls((bind_host, port), _Handler)
+    bound_port[0] = int(server.server_address[1])
+    return server
 
 
 def build_arg_parser() -> argparse.ArgumentParser:

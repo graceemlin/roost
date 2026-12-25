@@ -1,6 +1,8 @@
 """Unit tests for live Environmental Go board display and coupon stack UI."""
 
+import http.client
 import json
+import socket
 import threading
 from typing import Any
 import urllib.error
@@ -456,3 +458,201 @@ def test_input_player_supports_coupon_and_enforces_pass_legality(
     monkeypatch.setattr("builtins.input", lambda: next(white_inputs))
     white_act = white_human.get_move(state)
     assert white_act.type == macros.PASS
+
+
+def test_web_server_enforces_content_type_host_origin_and_concurrency() -> None:
+    """Verifies 415/403 header guards and 429 concurrency limit on POST."""
+    gate = threading.Event()
+    entered = threading.Event()
+
+    class _SlowGtp(_FakeGtpClient):
+        """GTP stub that blocks inside eval_state until gate is set."""
+
+        def send_command(self, command: str) -> str:
+            if command == "eval_state":
+                entered.set()
+                gate.wait(timeout=5)
+                return "winrate 0.5 score_mean 0.0 best_move E5"
+            return super().send_command(command)
+
+    cfg = game.CouponConfig(top_coupon=6.0, coupon_step=0.5, num_coupons=4)
+    session = play_envgo.LiveEnvGoSession(
+        komi=7.5,
+        coupon_config=cfg,
+        human_color="b",
+        gtp_client=_SlowGtp([]),  # type: ignore[arg-type]
+    )
+    server = play_envgo.create_web_server(session, host="127.0.0.1", port=0)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def _raw_request(
+        method: str, path: str, headers: dict[str, str], body: bytes = b""
+    ) -> tuple[int, dict[str, Any]]:
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+        finally:
+            conn.close()
+
+    try:
+        # Missing or non-JSON Content-Type returns 415.
+        code, _ = _raw_request(
+            "POST", "/api/eval", {"Content-Type": "text/plain"}, b"{}"
+        )
+        assert code == 415
+
+        # Mismatched Host header returns 403 on GET and POST.
+        code, _ = _raw_request(
+            "GET", "/api/state", {"Host": "evil.example:8765"}
+        )
+        assert code == 403
+
+        # Mismatched Origin header returns 403.
+        code, _ = _raw_request(
+            "POST",
+            "/api/eval",
+            {
+                "Content-Type": "application/json",
+                "Origin": "https://evil.example",
+            },
+            b"{}",
+        )
+        assert code == 403
+
+        # Concurrent POST while an eval is running returns 429.
+        first_status: list[int] = []
+
+        def _first_eval() -> None:
+            st, _ = _raw_request(
+                "POST",
+                "/api/eval",
+                {
+                    "Content-Type": "application/json; charset=utf-8",
+                    "Origin": f"http://localhost:{port}",
+                },
+                b"{}",
+            )
+            first_status.append(st)
+
+        worker = threading.Thread(target=_first_eval)
+        worker.start()
+        assert entered.wait(timeout=5)
+        bad_code, _ = _raw_request(
+            "POST",
+            "/api/eval",
+            {"Content-Type": "application/json"},
+            b"{",
+        )
+        assert bad_code == 400
+        busy_code, _ = _raw_request(
+            "POST",
+            "/api/eval",
+            {"Content-Type": "application/json"},
+            b"{}",
+        )
+        assert busy_code == 429
+        gate.set()
+        worker.join(timeout=5)
+        assert first_status == [200]
+
+        # A slow client mid-body must not hold the compute lock.
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as slow:
+            slow.sendall(
+                f"POST /api/eval HTTP/1.1\r\n"
+                f"Host: 127.0.0.1:{port}\r\n"
+                "Content-Type: application/json\r\n"
+                "Content-Length: 2\r\n\r\n{".encode()
+            )
+            ok_code, _ = _raw_request(
+                "POST",
+                "/api/eval",
+                {"Content-Type": "application/json"},
+                b"{}",
+            )
+            assert ok_code == 200
+    finally:
+        gate.set()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_engine_label_basename_and_terminal_and_probe_error_handling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Checks basename-only engine label, GTP OSError, and terminal errors."""
+    real_gtp_cls = probe_temp.GtpProbeClient
+    monkeypatch.setattr(
+        probe_temp,
+        "GtpProbeClient",
+        lambda *unused_a, **unused_kw: _FakeGtpClient([]),
+    )
+    session = play_envgo.LiveEnvGoSession(
+        engine_cmd="/opt/private/roost gtp /secret/model.pt 400"
+    )
+    assert session.engine_label == "GTP: roost"
+    assert "/opt/private" not in session.engine_label
+    assert "/secret/model.pt" not in session.engine_label
+
+    # Broken GTP streams convert OSError to RuntimeError.
+    class _BrokenStream:
+        """Stream stub raising BrokenPipeError on write."""
+
+        def write(self, unused_data: str) -> int:
+            del unused_data
+            raise BrokenPipeError("pipe closed")
+
+        def flush(self) -> None:
+            return None
+
+        def readline(self) -> str:
+            return ""
+
+    broken = real_gtp_cls(
+        stdin_stream=_BrokenStream(), stdout_stream=_BrokenStream()
+    )
+    with pytest.raises(RuntimeError, match="GTP I/O error"):
+        broken.send_command("clear_board")
+
+    # Terminal UI wraps RuntimeError on undo, eval, and new without crashing.
+    class _FailingClient(_FakeGtpClient):
+        """GTP stub failing commands when armed and always failing probes."""
+
+        def __init__(self) -> None:
+            super().__init__([])
+            self.fail = False
+
+        def send_command(self, command: str) -> str:
+            if self.fail:
+                raise RuntimeError("engine died")
+            return super().send_command(command)
+
+        def evaluate(
+            self,
+            moves: list[tuple[str, str]],
+            komi: float,
+            coupon_config: game.CouponConfig,
+            side_to_move: str,
+        ) -> tuple[str, float, float]:
+            del moves, komi, coupon_config, side_to_move
+            raise RuntimeError("primary probe error")
+
+    failing = _FailingClient()
+    err_session = play_envgo.LiveEnvGoSession(
+        gtp_client=failing,  # type: ignore[arg-type]
+    )
+    err_session.moves.append(("b", "E5"))
+    failing.fail = True
+    for cmd in ("undo", "eval", "new"):
+        should_quit, msg = play_envgo._handle_terminal_command(err_session, cmd)
+        assert should_quit is False
+        assert msg.startswith("Error: engine died")
+
+    # probe_current_temperature does not mask primary error with sync error.
+    err_session.moves.clear()
+    with pytest.raises(RuntimeError, match="primary probe error"):
+        err_session.probe_current_temperature()

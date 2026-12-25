@@ -8,6 +8,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # Torch is optional so pure C++ core + MCTS unit tests can build and run in
 # CPU-only or CI environments without LibTorch installed.
 find_package(Torch QUIET)
+find_package(Threads REQUIRED)
 
 set(ROOST_WARNING_FLAGS -fPIC -Wall -Wextra -Werror)
 set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3")
@@ -28,6 +29,7 @@ set(CORE_SOURCES
 
 add_library(roost_core STATIC ${CORE_SOURCES})
 target_include_directories(roost_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/include)
+target_link_libraries(roost_core PUBLIC Threads::Threads)
 target_compile_options(roost_core PUBLIC ${ROOST_WARNING_FLAGS})
 if(CMAKE_BUILD_TYPE STREQUAL "Debug")
   target_link_options(roost_core PUBLIC -fsanitize=address,undefined)
@@ -72,9 +74,16 @@ if(NOT GTest_FOUND)
   )
   set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
   FetchContent_MakeAvailable(googletest)
+  if(NOT TARGET GTest::gtest_main AND TARGET gtest_main)
+    add_library(GTest::gtest_main ALIAS gtest_main)
+  endif()
 endif()
 
-add_executable(core_unit_tests test/game_test.cpp)
+add_executable(
+  core_unit_tests
+  test/batching_evaluator_test.cpp
+  test/game_test.cpp
+)
 target_link_libraries(core_unit_tests PRIVATE roost_core GTest::gtest_main)
 add_test(NAME core_unit_tests COMMAND core_unit_tests)
 

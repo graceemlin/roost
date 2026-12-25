@@ -34,7 +34,7 @@ class Action {
   // Internally represented by a signed integer from 1 to kResignActionIndex + 1
   // (positive for Black, negative for White). Moves 1..81 are plays; 82 is
   // pass; 83 is coupon; 84 is resign.
-  int value_;
+  int value_ = 0;
 };
 
 }  // namespace game

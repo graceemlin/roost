@@ -5,7 +5,9 @@
 #include <memory>
 #include <random>
 #include <string>
+#include <vector>
 
+#include "game/Action.h"
 #include "game/game_defs.h"
 #include "player/AbstractPlayer.h"
 
@@ -27,6 +29,9 @@ struct MatchConfig {
   float max_top_coupon = 15.0f;
   float coupon_step = 0.5f;
   float empty_stack_prob = 0.2f;
+  // Optional fixed opening moves played before alternating search (e.g. for
+  // color-paired strength evaluation matches).
+  std::vector<game::Action> opening_moves;
   // Resignation defaults to disabled so self-play records exact numeric scores
   // for training the score-margin head.
   bool resign_enabled = false;

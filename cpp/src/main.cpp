@@ -6,10 +6,13 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <random>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
+#include "game/Action.h"
 #include "game/game_defs.h"
 #include "play/GTP.h"
 #include "play/Match.h"
@@ -165,28 +168,61 @@ int TestStrength(const std::string& model1_file, const std::string& model2_file,
                  int num_threads, int games, int playouts,
                  const std::string& save_dir) {
   std::shared_ptr<Evaluator> model1_eval =
-      std::make_shared<NNEvaluator<48>>(model1_file);
+      std::make_shared<NNEvaluator<16>>(model1_file);
   std::shared_ptr<Evaluator> model2_eval =
-      std::make_shared<NNEvaluator<48>>(model2_file);
+      std::make_shared<NNEvaluator<16>>(model2_file);
   auto win_counter = std::make_shared<std::atomic<int>>(0);
   auto game_counter = std::make_shared<std::atomic<int>>(0);
   const auto start = std::chrono::system_clock::now();
-  MatchConfig match_cfg;
-  match_cfg.resign_enabled = false;
-  match_cfg.output_dir = save_dir;
   fs::create_directories(save_dir);
 
-  auto task = [model1_eval, model2_eval, num_threads, match_cfg, win_counter,
-               game_counter,
+  // Build deterministic, color-paired Environmental Go opening setups so every
+  // pair (2p, 2p+1) tests both models on the exact same coupon stack and 2-ply
+  // inner-5x5 opening with swapped colors (avoiding duplicate deterministic
+  // games while keeping full-strength argmax eval_mode=true).
+  const int num_pairs = (games + 1) / 2;
+  std::vector<MatchConfig> pair_configs;
+  pair_configs.reserve(static_cast<std::size_t>(num_pairs));
+  std::mt19937 rng(2026);
+  std::uniform_int_distribution<int> coord_dist(2, 6);
+  std::uniform_int_distribution<int> stack_steps_dist(4, 28);
+  std::uniform_real_distribution<float> unit_dist(0.0f, 1.0f);
+  for (int p = 0; p < num_pairs; ++p) {
+    MatchConfig cfg;
+    cfg.komi = kDefaultMatchKomi;
+    cfg.resign_enabled = false;
+    cfg.output_dir = save_dir;
+    if (unit_dist(rng) >= 0.25f) {
+      const int steps = stack_steps_dist(rng);
+      cfg.coupon_config =
+          game::CouponConfig{static_cast<float>(steps) * 0.5f, 0.5f, steps};
+    }
+    const int bx = coord_dist(rng);
+    const int by = coord_dist(rng);
+    int wx = coord_dist(rng);
+    int wy = coord_dist(rng);
+    while (wx == bx && wy == by) {
+      wx = coord_dist(rng);
+      wy = coord_dist(rng);
+    }
+    cfg.opening_moves = {
+        game::Action(game::Color::kBlack, game::ActionType::kPlay, bx, by),
+        game::Action(game::Color::kWhite, game::ActionType::kPlay, wx, wy),
+    };
+    pair_configs.push_back(std::move(cfg));
+  }
+
+  auto task = [model1_eval, model2_eval, num_threads, &pair_configs,
+               win_counter, game_counter,
                start](int tid, int total_games, int num_playouts) {
     std::shared_ptr<AbstractPlayer> player1 =
         std::make_shared<MCTSPlayer>(model1_eval, num_playouts, true);
     std::shared_ptr<AbstractPlayer> player2 =
         std::make_shared<MCTSPlayer>(model2_eval, num_playouts, true);
-    Match m(player1, player2, match_cfg);
-    Match m2(player2, player1, match_cfg);
     for (int i = tid; i < total_games; i += num_threads) {
-      const float res = (i % 2 == 0) ? m.run(i) : m2.run(i);
+      const MatchConfig& cfg = pair_configs[static_cast<std::size_t>(i / 2)];
+      const float res = (i % 2 == 0) ? Match(player1, player2, cfg).run(i)
+                                     : Match(player2, player1, cfg).run(i);
       const int done_games = game_counter->fetch_add(1) + 1;
       if ((i % 2 == 0 && res > 0.0f) || (i % 2 == 1 && res < 0.0f)) {
         win_counter->fetch_add(1);

@@ -2595,4 +2595,57 @@ TEST(GameTest, MctsGetSearchActionsZeroCopyFilterAndNullGuard) {
   EXPECT_TRUE(guarded.GetSearchActions(finished, &scratch).empty());
 }
 
+TEST(GameTest, MatchReplaysOpeningMovesAndRejectsIllegalOpenings) {
+  class PassImmediatelyPlayer : public AbstractPlayer {
+   public:
+    game::Action get_move(game::GameState state,
+                          std::string* playout_log) override {
+      if (playout_log != nullptr) {
+        playout_log->clear();
+      }
+      return {state.get_turn(), game::ActionType::kPass};
+    }
+    game::Action get_move(game::GameState state) override {
+      return get_move(std::move(state), nullptr);
+    }
+    float get_wr(game::GameState /*state*/) override { return 0.5f; }
+  };
+
+  const auto stamp =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path() /
+      ("roost_opening_test_" + std::to_string(stamp));
+  std::filesystem::create_directories(tmp_dir);
+
+  auto p1 = std::make_shared<PassImmediatelyPlayer>();
+  auto p2 = std::make_shared<PassImmediatelyPlayer>();
+  MatchConfig cfg;
+  cfg.komi = 0.0f;
+  cfg.output_dir = tmp_dir.string();
+  cfg.opening_moves = {
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 2, 2),
+      game::Action(game::Color::kWhite, game::ActionType::kPlay, 6, 6),
+  };
+  Match match(p1, p2, cfg);
+  EXPECT_NEAR(match.run(0), 0.0f, 1e-4f);
+  {
+    const std::ifstream sgf_in(tmp_dir / "0.sgf");
+    std::ostringstream buf;
+    buf << sgf_in.rdbuf();
+    const std::string sgf = buf.str();
+    EXPECT_NE(sgf.find(";B[cc]\n;W[gg]\n"), std::string::npos);
+  }
+
+  // Duplicate square in opening_moves must throw std::invalid_argument.
+  MatchConfig bad_cfg = cfg;
+  bad_cfg.opening_moves = {
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 4, 4),
+      game::Action(game::Color::kWhite, game::ActionType::kPlay, 4, 4),
+  };
+  Match bad_match(p1, p2, bad_cfg);
+  EXPECT_THROW(bad_match.run(1), std::invalid_argument);
+  std::filesystem::remove_all(tmp_dir);
+}
+
 }  // namespace

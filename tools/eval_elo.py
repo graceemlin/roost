@@ -18,6 +18,7 @@ import argparse
 import dataclasses
 import json
 import math
+import os
 import pathlib
 import re
 import subprocess
@@ -50,6 +51,8 @@ class EloRow:
     elo: float | None
     elo_lo: float | None
     elo_hi: float | None
+    opponent_label: str = "Gen 0"
+    cumulative_elo: float | None = None
 
 
 def wilson_interval(
@@ -131,8 +134,15 @@ def run_match(
     roost_bin: pathlib.Path = ROOST_BIN,
 ) -> tuple[int, int, int]:
     """Runs ``roost test_strength`` in a temp directory and parses results."""
-    if threads <= 48:
-        raise ValueError("--threads must exceed TestStrength NN batch of 48.")
+    if threads <= 32:
+        raise ValueError(
+            "--threads must exceed 2 * 16 = 32 to fill both TestStrength "
+            "NNEvaluator<16> batches."
+        )
+    env = os.environ.copy()
+    env["OMP_NUM_THREADS"] = "1"
+    env["MKL_NUM_THREADS"] = "1"
+    env["OPENBLAS_NUM_THREADS"] = "1"
     with tempfile.TemporaryDirectory(prefix="roost_elo_") as tmp:
         tmp_path = pathlib.Path(tmp)
         cmd = [
@@ -147,6 +157,7 @@ def run_match(
         subprocess.run(
             cmd,
             cwd=str(tmp_path),
+            env=env,
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -161,6 +172,8 @@ def build_row(
     draws: int,
     losses: int,
     metrics: dict[int, dict[str, int | float]],
+    opponent_label: str = "Gen 0",
+    cumulative_elo: float | None = None,
 ) -> EloRow:
     """Constructs an ``EloRow`` with Wilson CI and optional training metrics."""
     total = wins + draws + losses
@@ -190,6 +203,8 @@ def build_row(
         elo=elo,
         elo_lo=elo_lo,
         elo_hi=elo_hi,
+        opponent_label=opponent_label,
+        cumulative_elo=cumulative_elo,
     )
 
 
@@ -208,13 +223,24 @@ def format_elo(row: EloRow) -> str:
     return f"`{row.elo:+.0f}` (`[{lo_s}, {hi_s}]`)"
 
 
-def format_markdown(rows: list[EloRow], playouts: int) -> str:
+def format_markdown(
+    rows: list[EloRow], playouts: int, ladder: bool = False
+) -> str:
     """Formats Elo evaluation rows as a GitHub-flavored Markdown table."""
-    lines = [
-        "| Checkpoint | Self-Play Games | Val Loss | "
-        f"W-D-L vs Gen 0 ({playouts}p) | Score | Elo (95% CI) |",
-        "|---|---:|---:|:---:|---:|---:|",
-    ]
+    if ladder:
+        lines = [
+            "| Checkpoint | Self-Play Games | Val Loss | "
+            f"W-D-L vs Prev ({playouts}p) | Score | Step Elo (95% CI) | "
+            "Cumulative Elo |",
+            "|---|---:|---:|:---:|---:|---:|---:|",
+        ]
+    else:
+        base_label = rows[0].label if rows else "Gen 0"
+        lines = [
+            "| Checkpoint | Self-Play Games | Val Loss | "
+            f"W-D-L vs {base_label} ({playouts}p) | Score | Elo (95% CI) |",
+            "|---|---:|---:|:---:|---:|---:|",
+        ]
     for row in rows:
         games_s = f"`{row.total_games}`" if row.total_games is not None else "—"
         val_s = f"`{row.val_total:.3f}`" if row.val_total is not None else "—"
@@ -224,10 +250,25 @@ def format_markdown(rows: list[EloRow], playouts: int) -> str:
         else:
             wdl_s = f"`{row.wins}-{row.draws}-{row.losses}`"
             score_s = f"`{row.score_rate:.1%}`"
-        lines.append(
-            f"| {row.label} | {games_s} | {val_s} | {wdl_s} | "
-            f"{score_s} | {format_elo(row)} |"
-        )
+        if ladder:
+            cum_s = (
+                "`0` (anchor)"
+                if row.wins + row.draws + row.losses == 0
+                else (
+                    f"`{row.cumulative_elo:+.0f}`"
+                    if row.cumulative_elo is not None
+                    else "—"
+                )
+            )
+            lines.append(
+                f"| {row.label} | {games_s} | {val_s} | {wdl_s} | "
+                f"{score_s} | {format_elo(row)} | {cum_s} |"
+            )
+        else:
+            lines.append(
+                f"| {row.label} | {games_s} | {val_s} | {wdl_s} | "
+                f"{score_s} | {format_elo(row)} |"
+            )
     return "\n".join(lines)
 
 
@@ -253,8 +294,13 @@ def main(argv: list[str] | None = None) -> None:
         help="Optional metrics.jsonl path for self-play games and val_total.",
     )
     parser.add_argument("--games", type=int, default=64)
-    parser.add_argument("--threads", type=int, default=56)
+    parser.add_argument("--threads", type=int, default=48)
     parser.add_argument("--playouts", type=int, default=100)
+    parser.add_argument(
+        "--ladder",
+        action="store_true",
+        help="Evaluate each checkpoint against the previous milestone.",
+    )
     parser.add_argument("--markdown", action="store_true")
     parser.add_argument("--json", action="store_true", dest="as_json")
     args = parser.parse_args(argv)
@@ -264,29 +310,61 @@ def main(argv: list[str] | None = None) -> None:
         load_metrics_by_gen(pathlib.Path(args.metrics)) if args.metrics else {}
     )
     base_gen = infer_gen(baseline)
+    base_label = f"Gen {base_gen}" if base_gen is not None else baseline.stem
     rows = [
         build_row(
-            f"Gen {base_gen}" if base_gen is not None else baseline.stem,
+            base_label,
             base_gen,
             0,
             0,
             0,
             metrics,
+            opponent_label=base_label,
+            cumulative_elo=0.0,
         )
     ]
+    prev_ckpt = baseline
+    prev_label = base_label
+    cum_elo: float | None = 0.0
     for raw_ckpt in args.checkpoints:
         ckpt = pathlib.Path(raw_ckpt)
         gen = infer_gen(ckpt)
+        opponent = prev_ckpt if args.ladder else baseline
+        opp_label = prev_label if args.ladder else base_label
         wins, draws, losses = run_match(
-            ckpt, baseline, args.games, args.threads, args.playouts
+            ckpt, opponent, args.games, args.threads, args.playouts
         )
         label = f"Gen {gen}" if gen is not None else ckpt.stem
-        rows.append(build_row(label, gen, wins, draws, losses, metrics))
+        step_row = build_row(
+            label,
+            gen,
+            wins,
+            draws,
+            losses,
+            metrics,
+            opponent_label=opp_label,
+        )
+        if args.ladder:
+            if cum_elo is not None and step_row.elo is not None:
+                cum_elo += step_row.elo
+            else:
+                cum_elo = None
+            step_row = dataclasses.replace(step_row, cumulative_elo=cum_elo)
+            prev_ckpt = ckpt
+            prev_label = label
+        print(
+            f"[eval_elo] {label} vs {opp_label}: "
+            f"{wins}-{draws}-{losses} ({step_row.score_rate:.1%}, "
+            f"{format_elo(step_row)})",
+            file=sys.stderr,
+            flush=True,
+        )
+        rows.append(step_row)
 
     if args.as_json:
         print(json.dumps([dataclasses.asdict(r) for r in rows], indent=2))
     elif args.markdown:
-        print(format_markdown(rows, playouts=args.playouts))
+        print(format_markdown(rows, playouts=args.playouts, ladder=args.ladder))
     else:
         for row in rows:
             wdl = f"{row.wins:3d}-{row.draws:2d}-{row.losses:3d}"

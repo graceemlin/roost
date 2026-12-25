@@ -289,6 +289,30 @@ Sample thermograph trace — **Black Sente** (`{{+9 | +1} | -5}`, vertical left 
 | `5.0` | `+0.00` | `+0.00` | `COUPON` | `COUPON` |
 | `6.0` | `+0.00` | `+0.00` | `COUPON` | `COUPON` |
 
+### Self-Play Training Progression (4×48 ResNet, 10.5 h on Kaggle 2× T4)
+
+Fresh zero-knowledge run from random Gen 0 weights (`--games-scale 2 --selfplay-procs 2 --gpus 2`, `71,132` PCR self-play games over 135 generations, `B_win` staying balanced at `58–65%` and `pass_p` around `0.029`). Each milestone was evaluated against the previous milestone using `tools/eval_elo.py --ladder` across 48 deterministic color-paired 9×9 Environmental Go games (24 paired inner-5×5 openings and coupon stacks, `eval_mode=true`, 50 playouts/move):
+
+| Checkpoint | Self-Play Games | Val Loss | W-D-L vs Prev (50p) | Score | Step Elo (95% CI) | Cumulative Elo |
+|---|---:|---:|:---:|---:|---:|---:|
+| Gen 0 | `0` | — | — | — | `0` (anchor) | `0` (anchor) |
+| Gen 5 | `1,631` | `4.752` | `36-4-8` | `79.2%` | `+232` (`[+113, +351]`) | `+232` |
+| Gen 20 | `7,741` | `3.816` | `47-0-1` | `97.9%` | `+669` (`[+365, +973]`) | `+901` |
+| Gen 50 | `22,254` | `3.154` | `46-0-2` | `95.8%` | `+545` (`[+316, +774]`) | `+1,446` |
+| Gen 90 | `44,014` | `3.002` | `43-0-5` | `89.6%` | `+374` (`[+218, +529]`) | `+1,820` |
+| Gen 135 | `71,132` | `2.904` | `24-1-23` | `51.0%` | `+7` (`[-90, +104]`) | `+1,827` |
+
+- **Direct baseline check:** Gen 135 vs Gen 0 scored `48-0-0` (`100.0%`, `>+439` single-match 95% lower bound).
+- **Learned opening temperature:** On an empty 9×9 board (`komi = 7.5`), Gen 135's raw policy prefers Tengen (`E5`: `89.6%` at `T = 10.0`, `66.3%` at `T = 11.0`) and switches sharply to `COUPON` (`90.1%` at `T = 12.0`, `97.9%` at `T = 13.0`), recovering an opening temperature near $T^* \approx 11.3$ purely from self-play.
+- **Reproduce on your own checkpoints:**
+  ```bash
+  python3 tools/eval_elo.py --ladder --markdown \
+    --baseline checkpoints/gpu_gen0000.pt \
+    --checkpoints checkpoints/gpu_gen0005.pt checkpoints/gpu_gen0020.pt \
+      checkpoints/gpu_gen0050.pt checkpoints/gpu_gen0090.pt checkpoints/gpu_gen0135.pt \
+    --metrics runs/gpu/metrics.jsonl --games 48 --threads 48 --playouts 50
+  ```
+
 ---
 
 ## Code Style

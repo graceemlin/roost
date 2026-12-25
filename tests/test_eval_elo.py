@@ -45,3 +45,13 @@ def test_parse_match_sgfs_color_alternation_and_markdown(
     md = eval_elo.format_markdown(rows, playouts=100)
     assert "Gen 0" in md and "anchor" in md
     assert "Gen 5" in md and "`75-0-25`" in md and "`+191`" in md
+
+    ladder_rows = [
+        eval_elo.build_row("Gen 0", 0, 0, 0, 0, metrics, cumulative_elo=0.0),
+        eval_elo.build_row(
+            "Gen 5", 5, 75, 0, 25, metrics, cumulative_elo=190.85
+        ),
+    ]
+    ladder_md = eval_elo.format_markdown(ladder_rows, playouts=100, ladder=True)
+    assert "Cumulative Elo" in ladder_md
+    assert "`+191`" in ladder_md

@@ -213,6 +213,14 @@ float Match::run(int game_id) {
                 std::to_string(state.get_remaining_coupons()) + "]\n";
   sgf_string += "PW[White]PB[Black]\n";
 
+  for (const game::Action& opening_move : config_.opening_moves) {
+    if (state.done() || !state.is_legal_action(opening_move)) {
+      throw std::invalid_argument("MatchConfig contains illegal opening move");
+    }
+    state.move(opening_move);
+    sgf_string += opening_move.to_sgf_string() + "\n";
+  }
+
   std::string temp_string;
   int black_resign_moves = 0;
   int white_resign_moves = 0;

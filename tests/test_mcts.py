@@ -596,3 +596,76 @@ def test_python_mcts_min_pass_stones_guard_and_validation() -> None:
     assert populated_move.type == macros.PASS
     assert guarded.last_root is not None
     assert guarded.last_root.child_number_visits[macros.PASS_ACTION_INDEX] > 0.0
+
+
+def test_python_mcts_sees_opponent_game_ending_pass() -> None:
+    """Mirrors C++ MctsSeesOpponentGameEndingPassBeforeVisitingIt."""
+
+    def overconfident_black_pass_eval(
+        state: game.Game,
+    ) -> tuple[Any, float, float]:
+        priors = np.ones((macros.NUM_ACTIONS,), dtype=np.float32)
+        priors[macros.PASS_ACTION_INDEX] = (
+            50.0 if state.turn == macros.BLACK else 1e-4
+        )
+        return priors, 0.9, 0.05
+
+    # Neutral board area: a double pass scores -komi, so White wins.
+    state = game.Game(board_size=9, komi=7.5, gui=False)
+    state.move(game.Action(macros.BLACK, macros.PLAY, 4, 4))
+    state.move(game.Action(macros.WHITE, macros.PLAY, 2, 2))
+    for playouts in (40, 200):
+        black_player = mcts_player.MCTSPlayer(
+            9,
+            macros.BLACK,
+            overconfident_black_pass_eval,
+            playouts=playouts,
+            eval_mode=True,
+        )
+        assert black_player.get_move(state).type == macros.PLAY, playouts
+
+    # After White passes, Black's own pass ends the game: win at komi 7.5,
+    # loss at komi 90.
+    for komi, expected in ((7.5, macros.PASS), (90.0, macros.PLAY)):
+        after_pass = game.Game(board_size=9, komi=komi, gui=False)
+        after_pass.move(game.Action(macros.BLACK, macros.PLAY, 4, 4))
+        after_pass.move(game.Action(macros.WHITE, macros.PASS))
+        player_obj = mcts_player.MCTSPlayer(
+            9,
+            macros.BLACK,
+            overconfident_black_pass_eval,
+            playouts=40,
+            eval_mode=True,
+        )
+        assert player_obj.get_move(after_pass).type == expected, komi
+
+
+def test_python_mcts_dynamic_score_utility_in_decided_game() -> None:
+    """Mirrors C++ MctsDynamicScoreUtilityKeepsGradientInDecidedGames."""
+    target = 2 * macros.BOARD_SIZE + 2
+    decoy = 6 * macros.BOARD_SIZE + 6
+
+    def decided_eval(state: game.Game) -> tuple[Any, float, float]:
+        priors = np.ones((macros.NUM_ACTIONS,), dtype=np.float32)
+        priors[decoy] = 10.0
+        has_c3 = state.board[2][2] == macros.BLACK
+        return priors, -1.0, -2.0 + (0.15 if has_c3 else 0.0)
+
+    empty = game.Game(board_size=9, komi=0.0, gui=False)
+    with pytest.raises(ValueError):
+        mcts_player.MCTSPlayer(
+            9, macros.BLACK, decided_eval, playouts=10, c_score_dynamic=-0.1
+        )
+    dynamic_player = mcts_player.MCTSPlayer(
+        9,
+        macros.BLACK,
+        decided_eval,
+        playouts=400,
+        eval_mode=True,
+        c_score_dynamic=mcts_player.DEFAULT_C_SCORE_DYNAMIC,
+    )
+    assert dynamic_player.get_move(empty).to_index() == target
+    static_player = mcts_player.MCTSPlayer(
+        9, macros.BLACK, decided_eval, playouts=400, eval_mode=True
+    )
+    assert static_player.get_move(empty).to_index() != target

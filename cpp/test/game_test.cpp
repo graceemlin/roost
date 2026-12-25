@@ -1491,4 +1491,100 @@ TEST(GameTest, MctsMinPassStonesGuardsEarlyPassAndReenablesLater) {
   EXPECT_NE(populated_log.find("81 "), std::string::npos);
 }
 
+TEST(GameTest, MctsSeesOpponentGameEndingPassBeforeVisitingIt) {
+  // Reproduces the self-play collapse: the side to move (Black) believes it is
+  // winning (NN says +0.9) and strongly prefers PASS, but if Black passes,
+  // White can pass too and win on komi. White's PASS prior is tiny, so with
+  // FPU alone White's game-ending pass is never explored inside Black's pass
+  // subtree and Black passes into a loss. Exact terminal valuation of the
+  // game-ending pass must expose the blunder.
+  class OverconfidentBlackPassEvaluator : public Evaluator {
+   public:
+    Evaluation Evaluate(const game::GameState& state) override {
+      std::vector<float> policy(game::kNumActions, 1.0f);
+      policy[game::kPassActionIndex] =
+          state.get_turn() == game::Color::kBlack ? 50.0f : 1e-4f;
+      return {policy, 0.9f, 0.05f};
+    }
+  };
+
+  // No coupons, so PASS is legal. Board area is neutral (both colors reach
+  // every empty point), so a double pass scores -komi: White wins.
+  game::GameState state(/*komi=*/7.5f);
+  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 4, 4));
+  state.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 2, 2));
+  ASSERT_EQ(state.get_turn(), game::Color::kBlack);
+  ASSERT_EQ(state.get_passes(), 0);
+
+  auto eval = std::make_shared<OverconfidentBlackPassEvaluator>();
+  for (const int playouts : {40, 200}) {
+    MCTSPlayer black_player(eval, playouts, /*eval_mode=*/true);
+    const game::Action move = black_player.get_move(state);
+    EXPECT_EQ(move.get_type(), game::ActionType::kPlay)
+        << "playouts=" << playouts;
+  }
+
+  // Symmetric check: once White has passed, Black's own game-ending pass is
+  // valued exactly, so Black does not pass into a terminal loss either.
+  game::GameState after_white_pass(/*komi=*/7.5f);
+  after_white_pass.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 4, 4));
+  after_white_pass.move(
+      game::Action(game::Color::kWhite, game::ActionType::kPass));
+  ASSERT_EQ(after_white_pass.get_passes(), 1);
+  // Black's lone stone owns the whole board (+81 - 7.5): passing wins.
+  MCTSPlayer winner(eval, /*playouts=*/40, /*eval_mode=*/true);
+  EXPECT_EQ(winner.get_move(after_white_pass).get_type(),
+            game::ActionType::kPass);
+
+  // Same position at komi 90 (+81 - 90 = -9): passing now loses, so Black
+  // must keep playing despite its overwhelming PASS prior.
+  game::GameState losing_pass(/*komi=*/90.0f);
+  losing_pass.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 4, 4));
+  losing_pass.move(game::Action(game::Color::kWhite, game::ActionType::kPass));
+  MCTSPlayer loser(eval, /*playouts=*/40, /*eval_mode=*/true);
+  EXPECT_EQ(loser.get_move(losing_pass).get_type(), game::ActionType::kPlay);
+}
+
+TEST(GameTest, MctsDynamicScoreUtilityKeepsGradientInDecidedGames) {
+  // Black is lost by ~40 points (win value saturated at -1, static tanh score
+  // term nearly flat). One move (C3) gains 3 points; a decoy (G7) has a 10x
+  // prior but gains nothing. Without the root-centered dynamic score utility
+  // the prior wins; with it the search must find and prefer C3.
+  class DecidedGameEvaluator : public Evaluator {
+   public:
+    Evaluation Evaluate(const game::GameState& state) override {
+      std::vector<float> policy(game::kNumActions, 1.0f);
+      policy[6 * game::kBoardSize + 6] = 10.0f;
+      const game::Color* board = state.get_board(0);
+      const bool has_c3 =
+          board[2 * game::kBoardSize + 2] == game::Color::kBlack;
+      const float remaining = -2.0f + (has_c3 ? 0.15f : 0.0f);
+      return {policy, -1.0f, remaining};
+    }
+  };
+  auto eval = std::make_shared<DecidedGameEvaluator>();
+  const game::GameState empty(/*komi=*/0.0f);
+
+  EXPECT_THROW(MCTSPlayer(eval, 10, true, false, 0, 0,
+                          kDefaultScoreUtilityWeight, false, 0, -0.1f),
+               std::invalid_argument);
+
+  MCTSPlayer dynamic_player(eval, /*playouts=*/400, /*eval_mode=*/true, false,
+                            0, 0, kDefaultScoreUtilityWeight, false, 0,
+                            kDefaultDynamicScoreUtilityWeight);
+  std::string log;
+  const game::Action move = dynamic_player.get_move(empty, &log);
+  EXPECT_EQ(move.get_type(), game::ActionType::kPlay);
+  EXPECT_EQ(move.get_x(), 2);
+  EXPECT_EQ(move.get_y(), 2);
+
+  // Control: static-only utility is too flat at -40 and follows the decoy.
+  MCTSPlayer static_player(eval, /*playouts=*/400, /*eval_mode=*/true, false, 0,
+                           0, kDefaultScoreUtilityWeight, false, 0, 0.0f);
+  const game::Action static_move = static_player.get_move(empty);
+  EXPECT_FALSE(static_move.get_x() == 2 && static_move.get_y() == 2);
+}
+
 }  // namespace

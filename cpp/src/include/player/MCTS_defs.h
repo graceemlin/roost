@@ -11,6 +11,13 @@ inline constexpr int kTemp0MoveNumTrain = 20;
 inline constexpr int kTemp0MoveNumVal = 16;
 inline constexpr float kDefaultScoreUtilityWeight = 0.15f;
 inline constexpr float kScoreUtilityScale = 20.0f;
+// KataGo-style dynamic score utility: tanh((score - center) / scale) where the
+// center is the root's expected score at the start of each search. Unlike the
+// static term it never saturates when one side is far ahead or behind, so the
+// search keeps preferring moves that gain points (and keeps refusing to pass
+// while the opponent is still scoring) in decided games.
+inline constexpr float kDefaultDynamicScoreUtilityWeight = 0.3f;
+inline constexpr float kDynamicScoreUtilityScale = 10.0f;
 inline constexpr int kDefaultSelfPlayMinPassStones = 32;
 
 #endif  // ROOST_PLAYER_MCTS_DEFS_H_

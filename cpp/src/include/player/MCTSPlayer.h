@@ -37,7 +37,8 @@ class MCTSPlayer : public AbstractPlayer {
                       bool eval_mode = false, bool use_pcr = false,
                       int pcr_small = 0, int pcr_big = 0,
                       float c_score = kDefaultScoreUtilityWeight,
-                      bool score_only = false, int min_pass_stones = 0);
+                      bool score_only = false, int min_pass_stones = 0,
+                      float c_score_dynamic = 0.0f);
 
   game::Action get_move(game::GameState state,
                         std::string* playout_log) override;
@@ -55,6 +56,9 @@ class MCTSPlayer : public AbstractPlayer {
 
   static float ComputeUtility(float win_value, float total_score_points,
                               float c_score, bool score_only = false);
+  // Static utility plus the root-centered dynamic score term (if enabled).
+  [[nodiscard]] float SearchUtility(float win_value,
+                                    float total_score_points) const;
   [[nodiscard]] std::vector<int> GetSearchActions(
       const game::GameState& state) const;
   BackupResult Visit(const game::GameState& state, int depth = 0);
@@ -72,6 +76,10 @@ class MCTSPlayer : public AbstractPlayer {
   float c_score_;
   bool score_only_;
   int min_pass_stones_;
+  float c_score_dynamic_;
+  // Root expected score (points, Black view) frozen at the start of each
+  // get_move search; the center of the dynamic score utility.
+  float score_center_ = 0.0f;
   double eval_time_ = 0.0;
 };
 

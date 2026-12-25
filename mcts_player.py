@@ -14,6 +14,9 @@ import player
 DEFAULT_C_SCORE: float = 0.15
 DEFAULT_C_PUCT: float = 1.1
 DEFAULT_C_FPU: float = 0.2
+# Mirrors kDefaultDynamicScoreUtilityWeight / kDynamicScoreUtilityScale (C++).
+DEFAULT_C_SCORE_DYNAMIC: float = 0.3
+DYNAMIC_SCORE_UTILITY_SCALE: float = 10.0
 
 EvaluatorOutput = tuple[Any, float] | tuple[Any, float, float]
 
@@ -23,6 +26,8 @@ def compute_utility(
     total_score_points: float,
     c_score: float,
     score_only: bool = False,
+    c_score_dynamic: float = 0.0,
+    score_center: float = 0.0,
 ) -> float:
     """Computes KataGo-style dual utility or pure linear score utility.
 
@@ -32,17 +37,24 @@ def compute_utility(
         c_score: Non-negative weight on the bounded score-margin term.
         score_only: When True, ignores ``win_value`` and ``c_score`` and
             returns linear ``total_score_points / macros.SCORE_SCALE``.
+        c_score_dynamic: Non-negative weight on the root-centered dynamic
+            score term ``tanh((score - score_center) / 10)``.
+        score_center: Root expected score (points, Black view) frozen at the
+            start of the search.
 
     Returns:
         Scalar combined utility from Black's perspective.
     """
     if score_only:
         return total_score_points / macros.SCORE_SCALE
-    if c_score == 0.0:
-        return win_value
-    return win_value + c_score * math.tanh(
-        total_score_points / macros.SCORE_SCALE
-    )
+    utility = win_value
+    if c_score != 0.0:
+        utility += c_score * math.tanh(total_score_points / macros.SCORE_SCALE)
+    if c_score_dynamic > 0.0:
+        utility += c_score_dynamic * math.tanh(
+            (total_score_points - score_center) / DYNAMIC_SCORE_UTILITY_SCALE
+        )
+    return utility
 
 
 def to_action(move: int, turn: int) -> game.Action:
@@ -134,6 +146,8 @@ class UCTNode:
         eval_mode: bool = False,
         score_only: bool = False,
         min_pass_stones: int = 0,
+        c_score_dynamic: float = 0.0,
+        score_center: float = 0.0,
     ) -> None:
         self.game = state
         self.move = move
@@ -143,6 +157,8 @@ class UCTNode:
         self.eval_mode = eval_mode
         self.score_only = score_only
         self.min_pass_stones = min_pass_stones
+        self.c_score_dynamic = c_score_dynamic
+        self.score_center = score_center
         self.nn_win: float = 0.0
         self.nn_score: float = 0.0
         self.children: dict[int, UCTNode] = {}
@@ -193,14 +209,34 @@ class UCTNode:
         visits = self.number_visits
         return self.total_score / visits if visits > 0.0 else 0.0
 
+    def _utility(self, win_value: float, total_score: float) -> float:
+        """Black-perspective search utility incl. the dynamic score term."""
+        return compute_utility(
+            win_value,
+            total_score,
+            self.c_score,
+            self.score_only,
+            self.c_score_dynamic,
+            self.score_center,
+        )
+
     def _edge_utility(self, move_idx: int, sign: float) -> float:
         """Computes player-perspective mean Q-utility for a visited edge."""
         visits = float(self.child_number_visits[move_idx])
         q_win = float(self.child_total_win[move_idx]) / visits
         q_score = float(self.child_total_score[move_idx]) / visits
-        return sign * compute_utility(
-            q_win, q_score, self.c_score, self.score_only
-        )
+        return sign * self._utility(q_win, q_score)
+
+    def _terminal_pass_utility(self, sign: float) -> float:
+        """Exact player-perspective utility of a game-ending second pass."""
+        terminal = game.Game.from_other(self.game)
+        terminal.move(to_action(macros.PASS_ACTION_INDEX, terminal.turn))
+        win_val = 0.0
+        if terminal.winner == macros.BLACK:
+            win_val = 1.0
+        elif terminal.winner == macros.WHITE:
+            win_val = -1.0
+        return sign * self._utility(win_val, terminal.score())
 
     def best_child(self) -> int | None:
         """Selects the legal child index maximizing player-perspective PUCT."""
@@ -215,18 +251,22 @@ class UCTNode:
         )
         # Anchor FPU to the node's raw NN evaluation rather than its backed-up
         # mean so a single blundering high-prior child cannot poison siblings.
-        parent_u = sign * compute_utility(
-            self.nn_win, self.nn_score, self.c_score, self.score_only
-        )
+        parent_u = sign * self._utility(self.nn_win, self.nn_score)
         fpu_term = parent_u - DEFAULT_C_FPU * math.sqrt(explored_p)
         if not self.score_only:
-            fpu_term = max(fpu_term, -1.0 - self.c_score)
+            fpu_term = max(fpu_term, -1.0 - self.c_score - self.c_score_dynamic)
 
         best_idx = self.action_idxes[0]
         best_u = -math.inf
         for idx in self.action_idxes:
             visits = float(self.child_number_visits[idx])
-            q_term = self._edge_utility(idx, sign) if visits > 0.0 else fpu_term
+            if visits > 0.0:
+                q_term = self._edge_utility(idx, sign)
+            elif idx == macros.PASS_ACTION_INDEX and self.game.passes >= 1:
+                # A second consecutive pass ends the game: value it exactly.
+                q_term = self._terminal_pass_utility(sign)
+            else:
+                q_term = fpu_term
             u_val = q_term + DEFAULT_C_PUCT * float(
                 self.child_priors[idx]
             ) * sqrt_term / (1.0 + visits)
@@ -309,6 +349,8 @@ class UCTNode:
                 eval_mode=self.eval_mode,
                 score_only=self.score_only,
                 min_pass_stones=self.min_pass_stones,
+                c_score_dynamic=self.c_score_dynamic,
+                score_center=self.score_center,
             )
         return self.children[move]
 
@@ -335,11 +377,14 @@ class MCTSPlayer(player.Player):
         eval_mode: bool = False,
         score_only: bool = False,
         min_pass_stones: int = 0,
+        c_score_dynamic: float = 0.0,
     ) -> None:
         if playouts < 1:
             raise ValueError("playouts must be >= 1.")
         if not math.isfinite(c_score) or c_score < 0.0:
             raise ValueError("c_score must be finite and non-negative.")
+        if not math.isfinite(c_score_dynamic) or c_score_dynamic < 0.0:
+            raise ValueError("c_score_dynamic must be finite and non-negative.")
         max_stones = board_size * board_size
         if min_pass_stones < 0 or min_pass_stones > max_stones:
             raise ValueError(
@@ -353,6 +398,7 @@ class MCTSPlayer(player.Player):
         self.eval_mode = eval_mode
         self.score_only = score_only
         self.min_pass_stones = min_pass_stones
+        self.c_score_dynamic = c_score_dynamic
         self.last_root: UCTNode | None = None
 
     def _evaluate_leaf(self, state: game.Game) -> tuple[Any, float, float]:
@@ -402,8 +448,9 @@ class MCTSPlayer(player.Player):
             eval_mode=self.eval_mode,
             score_only=self.score_only,
             min_pass_stones=self.min_pass_stones,
+            c_score_dynamic=self.c_score_dynamic,
         )
-        for _ in range(self.playouts):
+        for playout in range(self.playouts):
             leaf = root.select_leaf()
             child_priors, win_val, total_score = self._evaluate_leaf(leaf.game)
             if leaf.game.done:
@@ -411,6 +458,11 @@ class MCTSPlayer(player.Player):
                 continue
             leaf.expand(child_priors, win_val, total_score)
             leaf.backup(win_val, total_score)
+            if playout == 0 and leaf is root:
+                # Freeze the dynamic-utility center at the root's expected
+                # score (matches C++ MCTSPlayer::get_move); children created
+                # afterwards inherit it.
+                root.score_center = root.nn_score
         self.last_root = root
         return root
 
@@ -428,11 +480,9 @@ class MCTSPlayer(player.Player):
             visits = float(node.child_number_visits[idx])
             tie_score = (
                 sign
-                * compute_utility(
+                * node._utility(
                     float(node.child_total_win[idx]) / visits,
                     float(node.child_total_score[idx]) / visits,
-                    self.c_score,
-                    self.score_only,
                 )
                 if visits > 0.0
                 else float(node.child_priors[idx])

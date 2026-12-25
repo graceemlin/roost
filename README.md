@@ -131,6 +131,22 @@ Key flags: `--games-scale` (games per generation and samples per epoch),
 `--threads` (per process, must be greater than the NN batch size of 96),
 `--max-gens` / `--max-hours` (0 = run forever), and `--no-promote-envgo`.
 
+**Collapse guard.** If the self-play Black win rate stays outside
+`[--collapse-min-bwin, 1 − --collapse-min-bwin]` (default 0.08) for
+`--collapse-patience` consecutive generations (default 6; 0 disables), the loop
+rolls `<prefix>_latest.pt/.pth` back to the last milestone checkpoint before
+the drift began, records the event in `state.json`, and exits with code 3.
+Restarting refuses to continue until you pass `--clear-collapse`, so a
+collapsed run cannot silently burn compute.
+
+Self-play and GTP search add a *dynamic* score utility,
+`0.3 · tanh((score − root_score) / 10)`, centered on the root's expected score
+so moves keep a score gradient even in decided games. They also value an
+unvisited game-ending pass reply exactly from the terminal score instead of
+the FPU guess. Together these target the observed cause of a slow
+Black-win-rate collapse: the side ahead off-board passing repeatedly into a
+loss.
+
 ### Training on a Rented GPU
 
 `seeds/seed_gen0006.pth` is a small bootstrap checkpoint (4×48 net, 960
@@ -167,6 +183,7 @@ then package state, metrics, recent shards, and `gpu_latest.pt/.pth` into
 3. **Save Version → Save & Run All (Commit)**; it runs in the background.
 4. Before the next session: **Add Input → Your Work → this notebook**, then
    commit again. Each session resumes from the latest finished version's output.
+   To start over from the seed, remove all inputs before committing.
 
 ---
 

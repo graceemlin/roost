@@ -226,6 +226,13 @@ def main() -> None:
                 args.extra,
             )
             log(f"Trainer exited with code {rc}.")
+            if rc == 3:
+                log(
+                    "COLLAPSE GUARD TRIPPED: Black win rate left the sane "
+                    "band. Latest weights were rolled back to a pre-collapse "
+                    "milestone. Inspect metrics.jsonl, then resume with "
+                    "--clear-collapse in TRAIN_ARGS."
+                )
     finally:
         package(run_dir, args.prefix, out_dir)
 

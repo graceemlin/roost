@@ -37,7 +37,8 @@ int CountBoardStones(const game::GameState& state) {
 
 MCTSPlayer::MCTSPlayer(std::shared_ptr<Evaluator> evaluator, int playouts,
                        bool eval_mode, bool use_pcr, int pcr_small, int pcr_big,
-                       float c_score, bool score_only, int min_pass_stones)
+                       float c_score, bool score_only, int min_pass_stones,
+                       float c_score_dynamic)
     : evaluator_(std::move(evaluator)),
       gen_(rd_()),
       playouts_(playouts),
@@ -47,12 +48,17 @@ MCTSPlayer::MCTSPlayer(std::shared_ptr<Evaluator> evaluator, int playouts,
       pcr_big_(pcr_big),
       c_score_(c_score),
       score_only_(score_only),
-      min_pass_stones_(min_pass_stones) {
+      min_pass_stones_(min_pass_stones),
+      c_score_dynamic_(c_score_dynamic) {
   if (evaluator_ == nullptr) {
     throw std::invalid_argument("MCTSPlayer requires a non-null evaluator");
   }
   if (!std::isfinite(c_score_) || c_score_ < 0.0f) {
     throw std::invalid_argument("c_score must be finite and non-negative");
+  }
+  if (!std::isfinite(c_score_dynamic_) || c_score_dynamic_ < 0.0f) {
+    throw std::invalid_argument(
+        "c_score_dynamic must be finite and non-negative");
   }
   if (min_pass_stones_ < 0 || min_pass_stones_ > game::kNumBoardPoints) {
     throw std::invalid_argument(
@@ -70,6 +76,18 @@ float MCTSPlayer::ComputeUtility(float win_value, float total_score_points,
   }
   return win_value +
          c_score * std::tanh(total_score_points / kScoreUtilityScale);
+}
+
+float MCTSPlayer::SearchUtility(float win_value,
+                                float total_score_points) const {
+  float utility =
+      ComputeUtility(win_value, total_score_points, c_score_, score_only_);
+  if (!score_only_ && c_score_dynamic_ > 0.0f) {
+    utility +=
+        c_score_dynamic_ * std::tanh((total_score_points - score_center_) /
+                                     kDynamicScoreUtilityScale);
+  }
+  return utility;
 }
 
 std::vector<int> MCTSPlayer::GetSearchActions(
@@ -94,7 +112,17 @@ game::Action MCTSPlayer::get_move(game::GameState state,
   if (state.done()) {
     throw std::logic_error("get_move called on finished game");
   }
-  Visit(state);
+  // Expand the root first (if new) so the dynamic score-utility center can be
+  // frozen at the root's expected score before any child selection happens.
+  const bool fresh_root = !map_.contains(state);
+  if (fresh_root) {
+    Visit(state);
+  }
+  score_center_ = map_.at(state).mean_score;
+  if (!fresh_root) {
+    Visit(state);
+  }
+
   if (!eval_mode_ && use_pcr_) {
     std::uniform_real_distribution<float> dist(0.0f, 1.0f);
     if (dist(gen_) < kPcrProbability) {
@@ -170,9 +198,8 @@ game::Action MCTSPlayer::get_move(game::GameState state,
   for (const int legal_idx : legal_actions) {
     const int visits = pruned_root.visit_counts[legal_idx];
     const float tie_score =
-        visits > 0 ? sign * ComputeUtility(pruned_root.q_win[legal_idx],
-                                           pruned_root.q_score[legal_idx],
-                                           c_score_, score_only_)
+        visits > 0 ? sign * SearchUtility(pruned_root.q_win[legal_idx],
+                                          pruned_root.q_score[legal_idx])
                    : pruned_root.priors[legal_idx];
     if (visits > max_visits || (visits == max_visits && tie_score > best_tie)) {
       best_action_idx = legal_idx;
@@ -302,19 +329,31 @@ MCTSPlayer::BackupResult MCTSPlayer::Visit(const game::GameState& state,
     const float sign = (state.get_turn() == game::Color::kBlack) ? 1.0f : -1.0f;
     // Anchor FPU to the node's raw NN evaluation rather than its running mean
     // so a single blundering high-prior child cannot poison sibling moves.
-    const float parent_u = sign * ComputeUtility(node.nn_win, node.nn_score,
-                                                 c_score_, score_only_);
+    const float parent_u = sign * SearchUtility(node.nn_win, node.nn_score);
     float c_fpu_term = parent_u - kMctsCfpu * std::sqrt(explored_p);
     if (!score_only_) {
-      c_fpu_term = std::max(c_fpu_term, -1.0f - c_score_);
+      c_fpu_term = std::max(c_fpu_term, -1.0f - c_score_ - c_score_dynamic_);
     }
 
     for (const int legal_idx : legal_actions) {
       float q_term = c_fpu_term;
       if (node.visit_counts[legal_idx] > 0) {
-        q_term = sign * ComputeUtility(node.q_win[legal_idx],
-                                       node.q_score[legal_idx], c_score_,
-                                       score_only_);
+        q_term = sign *
+                 SearchUtility(node.q_win[legal_idx], node.q_score[legal_idx]);
+      } else if (legal_idx == game::kPassActionIndex &&
+                 state.get_passes() >= 1) {
+        // A second consecutive pass ends the game: value it exactly from the
+        // terminal score rather than the FPU guess, so the side to move sees
+        // "if I pass now I win/lose by X" before its first visit.
+        game::GameState terminal = state;
+        terminal.move(game::Action(state.get_turn(), legal_idx));
+        float terminal_win = 0.0f;
+        if (terminal.winner() == game::Color::kBlack) {
+          terminal_win = 1.0f;
+        } else if (terminal.winner() == game::Color::kWhite) {
+          terminal_win = -1.0f;
+        }
+        q_term = sign * SearchUtility(terminal_win, terminal.score());
       }
       const float u =
           q_term + kMctsCpuct * node.priors[legal_idx] * sqrt_term /

@@ -286,6 +286,55 @@ def save_state(cfg: RunConfig, state: dict[str, Any]) -> None:
     os.replace(tmp, cfg.state_path)
 
 
+def detect_collapse(
+    cfg: RunConfig,
+    state: dict[str, Any],
+    patience: int,
+    min_bwin: float,
+) -> dict[str, Any] | None:
+    """Returns collapse details if B_win stayed one-sided for ``patience`` gens.
+
+    A healthy self-play run with komi sampled around zero keeps the Black win
+    rate well inside ``[min_bwin, 1 - min_bwin]``. A sustained streak outside
+    that band means one color has stopped contesting games (e.g. the Gen ~100
+    "Black passes, White fills the board" collapse) and further training only
+    reinforces it. Only generations after the last cleared collapse count.
+    """
+    if patience <= 0 or not cfg.metrics_path.exists():
+        return None
+    floor_gen = int(state.get("collapse_cleared_at_gen", -1))
+    records = []
+    for line in cfg.metrics_path.read_text(encoding="utf-8").splitlines():
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if int(rec.get("gen", -1)) > floor_gen and "b_win_rate" in rec:
+            records.append(rec)
+    if len(records) < patience:
+        return None
+    tail = records[-patience:]
+    max_bwin = 1.0 - min_bwin
+    if any(min_bwin <= float(r["b_win_rate"]) <= max_bwin for r in tail):
+        return None
+    first_bad = int(tail[0]["gen"])
+    # Gen g's checkpoint generated gen g+1's data, so roll back to a milestone
+    # strictly before the first one-sided generation.
+    rollback = None
+    for gen in range(first_bad - 1, -1, -1):
+        pt = CKPT_DIR / f"{cfg.ckpt_prefix}_gen{gen:04d}.pt"
+        pth = CKPT_DIR / f"{cfg.ckpt_prefix}_gen{gen:04d}.pth"
+        if pt.exists() and pth.exists():
+            rollback = {"gen": gen, "pt": str(pt), "pth": str(pth)}
+            break
+    return {
+        "detected_at_gen": int(tail[-1]["gen"]),
+        "first_bad_gen": first_bad,
+        "b_win_rates": [float(r["b_win_rate"]) for r in tail],
+        "rollback": rollback,
+    }
+
+
 def _stop_procs(procs: list[subprocess.Popen[bytes]]) -> None:
     """Terminates self-play processes, escalating to SIGKILL if needed."""
     for proc in procs:
@@ -682,6 +731,25 @@ def _parse_args() -> argparse.Namespace:
         default=0,
         help="Pin self-play process k to GPU k %% N (0 = leave CUDA default).",
     )
+    parser.add_argument(
+        "--collapse-patience",
+        type=int,
+        default=6,
+        help="Stop + roll back after this many consecutive one-sided gens "
+        "(0 disables the collapse guard).",
+    )
+    parser.add_argument(
+        "--collapse-min-bwin",
+        type=float,
+        default=0.08,
+        help="Healthy B_win band is [x, 1-x]; outside it a gen is one-sided.",
+    )
+    parser.add_argument(
+        "--clear-collapse",
+        action="store_true",
+        help="Resume a run the collapse guard stopped (from its rollback "
+        "checkpoint), after the underlying cause has been fixed.",
+    )
     return parser.parse_args()
 
 
@@ -710,6 +778,17 @@ def main() -> None:
     # checkpoints/ is gitignored, so fresh clones (e.g. Kaggle) lack it.
     CKPT_DIR.mkdir(parents=True, exist_ok=True)
     state = load_state(cfg, init_pth, args.init_gen)
+    if state.get("collapse"):
+        if not args.clear_collapse:
+            raise SystemExit(
+                f"Run {cfg.run_dir} was stopped by the collapse guard: "
+                f"{json.dumps(state['collapse'])}. Fix the cause, then resume "
+                "with --clear-collapse (continues from the rollback "
+                "checkpoint) or start a fresh --run-dir."
+            )
+        log(f"Clearing collapse flag; resuming from {state['latest_pt']}.")
+        state["collapse_cleared_at_gen"] = int(state["completed_gen"])
+        state.pop("collapse")
     save_state(cfg, state)
 
     log(
@@ -729,6 +808,32 @@ def main() -> None:
             break
         state = run_generation(cfg, state)
         gens_this_run += 1
+        collapse = detect_collapse(
+            cfg, state, args.collapse_patience, args.collapse_min_bwin
+        )
+        if collapse is not None:
+            rollback = collapse["rollback"]
+            if rollback is not None:
+                state["latest_pt"] = rollback["pt"]
+                state["latest_pth"] = rollback["pth"]
+            state["collapse"] = collapse
+            save_state(cfg, state)
+            log("!" * 72)
+            log(
+                f"COLLAPSE GUARD: B_win outside "
+                f"[{args.collapse_min_bwin:.0%}, "
+                f"{1 - args.collapse_min_bwin:.0%}] for "
+                f"{args.collapse_patience} gens "
+                f"(gens {collapse['first_bad_gen']}-"
+                f"{collapse['detected_at_gen']}: {collapse['b_win_rates']})."
+            )
+            log(
+                "Rolled state back to "
+                + (rollback["pt"] if rollback else "<no milestone found>")
+                + ". Training stopped; inspect, fix, then --clear-collapse."
+            )
+            log("!" * 72)
+            sys.exit(3)
 
 
 if __name__ == "__main__":

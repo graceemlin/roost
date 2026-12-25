@@ -48,11 +48,11 @@ void GenerateData(int num_threads, int games, int playouts,
     std::shared_ptr<AbstractPlayer> black = std::make_shared<MCTSPlayer>(
         eval, playouts, /*eval_mode=*/false, /*use_pcr=*/false, /*pcr_small=*/0,
         /*pcr_big=*/0, kDefaultScoreUtilityWeight, /*score_only=*/false,
-        min_pass_stones);
+        min_pass_stones, kDefaultDynamicScoreUtilityWeight);
     std::shared_ptr<AbstractPlayer> white = std::make_shared<MCTSPlayer>(
         eval, playouts, /*eval_mode=*/false, /*use_pcr=*/false, /*pcr_small=*/0,
         /*pcr_big=*/0, kDefaultScoreUtilityWeight, /*score_only=*/false,
-        min_pass_stones);
+        min_pass_stones, kDefaultDynamicScoreUtilityWeight);
     Match m(black, white, match_cfg);
 
     for (int i = tid; i < total_games; i += num_threads) {
@@ -94,10 +94,12 @@ void GenerateDataPcr(int num_threads, int games, int small, int big,
                win_counter, game_counter, start](int tid, int total_games) {
     std::shared_ptr<AbstractPlayer> black = std::make_shared<MCTSPlayer>(
         eval, -1, /*eval_mode=*/false, /*use_pcr=*/true, small, big,
-        kDefaultScoreUtilityWeight, /*score_only=*/false, min_pass_stones);
+        kDefaultScoreUtilityWeight, /*score_only=*/false, min_pass_stones,
+        kDefaultDynamicScoreUtilityWeight);
     std::shared_ptr<AbstractPlayer> white = std::make_shared<MCTSPlayer>(
         eval, -1, /*eval_mode=*/false, /*use_pcr=*/true, small, big,
-        kDefaultScoreUtilityWeight, /*score_only=*/false, min_pass_stones);
+        kDefaultScoreUtilityWeight, /*score_only=*/false, min_pass_stones,
+        kDefaultDynamicScoreUtilityWeight);
     Match m(black, white, match_cfg);
 
     for (int i = tid; i < total_games; i += num_threads) {
@@ -213,7 +215,8 @@ void RunGtp(const std::string& model_file, int playouts, float c_score,
       std::make_shared<NNEvaluator<1>>(model_file);
   std::shared_ptr<AbstractPlayer> engine = std::make_shared<MCTSPlayer>(
       eval, playouts, /*eval_mode=*/true, /*use_pcr=*/false, /*pcr_small=*/0,
-      /*pcr_big=*/0, c_score, score_only);
+      /*pcr_big=*/0, c_score, score_only, /*min_pass_stones=*/0,
+      kDefaultDynamicScoreUtilityWeight);
   GTP gtp_runner(engine);
   gtp_runner.run();
 }

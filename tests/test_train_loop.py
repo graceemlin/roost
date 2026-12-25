@@ -131,5 +131,109 @@ def test_load_state_initializes_fresh_gen0(
     state = train_loop.load_state(cfg, init_pth=None, init_gen=0)
     assert state["completed_gen"] == 0
     assert state["total_games"] == 0
+    assert state["channels"] == 48
+    assert state["num_blocks"] == 4
     assert pathlib.Path(state["latest_pt"]).exists()
     assert pathlib.Path(state["latest_pth"]).exists()
+    assert train_loop.checkpoint_arch(pathlib.Path(state["latest_pth"])) == (
+        48,
+        4,
+    )
+
+
+def test_schedule_for_gen_bumps_lr_after_arch_upgrade() -> None:
+    # Normally gen 136 runs at 1e-4.
+    assert train_loop.schedule_for_gen(136).lr == pytest.approx(1e-4)
+    # After an architecture upgrade at gen 135, lr stays at 2.5e-4 for 30 gens.
+    assert train_loop.schedule_for_gen(
+        136, arch_start_gen=135
+    ).lr == pytest.approx(2.5e-4)
+    assert train_loop.schedule_for_gen(
+        165, arch_start_gen=135
+    ).lr == pytest.approx(2.5e-4)
+    # Decays back to 1e-4 at gen 166.
+    assert train_loop.schedule_for_gen(
+        166, arch_start_gen=135
+    ).lr == pytest.approx(1e-4)
+
+
+def test_warm_start_architecture_and_arch_aware_rollback(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("torch")
+    import numpy as np  # noqa: PLC0415
+
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    monkeypatch.setattr(train_loop, "CKPT_DIR", ckpt)
+
+    # Start with an existing 4x48 checkpoint at Gen 135.
+    old_pth = ckpt / "t_gen0135.pth"
+    old_pt = ckpt / "t_gen0135.pt"
+    train_loop.init_fresh_checkpoint(old_pth, old_pt, channels=48, num_blocks=4)
+    assert train_loop.checkpoint_arch(old_pth) == (48, 4)
+
+    cfg_wide = train_loop.RunConfig(
+        run_dir=tmp_path / "run",
+        ckpt_prefix="t",
+        threads=104,
+        selfplay_procs=1,
+        games_scale=1.0,
+        cpu_workers=1,
+        max_window_bytes=10_000_000,
+        promote_envgo=False,
+        channels=64,
+        num_blocks=6,
+    )
+    state = {
+        "completed_gen": 135,
+        "total_games": 71132,
+        "latest_pt": str(old_pt),
+        "latest_pth": str(old_pth),
+    }
+
+    # Without shards, upgrading architecture must fail with a clear error.
+    with pytest.raises(RuntimeError, match="no shards"):
+        train_loop.warm_start_architecture(
+            cfg_wide, dict(state), epochs=1, lr=1e-3, samples_per_epoch=1
+        )
+
+    # Write a minimal replay shard so warm-start can train a fresh 6x64 model.
+    cfg_wide.shards_dir.mkdir(parents=True, exist_ok=True)
+    with (cfg_wide.shards_dir / "gen_0135.npy").open("wb") as fout:
+        for _ in range(4):
+            states = np.zeros((4, 9, 9, 9), dtype=np.float32)
+            pol = np.full((4, 83), 1.0 / 83.0, dtype=np.float32)
+            wins = np.ones((4,), dtype=np.float32)
+            scores = np.zeros((4,), dtype=np.float32)
+            np.save(fout, states)
+            np.save(fout, pol)
+            np.save(fout, wins)
+            np.save(fout, scores)
+
+    upgraded = train_loop.warm_start_architecture(
+        cfg_wide, state, epochs=1, lr=1e-3, samples_per_epoch=1
+    )
+    new_pth = pathlib.Path(upgraded["latest_pth"])
+    assert new_pth.name == "t_gen0135_b6c64.pth"
+    assert train_loop.checkpoint_arch(new_pth) == (64, 6)
+    assert train_loop.checkpoint_arch(old_pth) == (48, 4)
+    assert upgraded["arch_start_gen"] == 135
+    assert upgraded["channels"] == 64
+    assert upgraded["num_blocks"] == 6
+    assert len(upgraded["arch_upgrades"]) == 1
+
+    # Re-running warm_start_architecture is a no-op once shapes match.
+    same = train_loop.warm_start_architecture(
+        cfg_wide, upgraded, epochs=1, lr=1e-3, samples_per_epoch=1
+    )
+    assert len(same["arch_upgrades"]) == 1
+
+    # Collapse rollback on gens 136..141 skips old 4x48 gen0135 and picks the
+    # 6x64 upgrade anchor instead.
+    _write_metrics(cfg_wide, dict.fromkeys(range(136, 142), 0.01))
+    collapse = train_loop.detect_collapse(cfg_wide, upgraded, 6, 0.08)
+    assert collapse is not None
+    assert collapse["rollback"] is not None
+    assert collapse["rollback"]["gen"] == 135
+    assert collapse["rollback"]["pth"].endswith("t_gen0135_b6c64.pth")

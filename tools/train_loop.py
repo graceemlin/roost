@@ -84,6 +84,8 @@ class RunConfig:
     max_window_bytes: int
     promote_envgo: bool = True
     gpus: int = 0
+    channels: int = CHANNELS
+    num_blocks: int = NUM_BLOCKS
 
     @property
     def shards_dir(self) -> pathlib.Path:
@@ -116,13 +118,18 @@ class RunConfig:
         return self.run_dir / "metrics.jsonl"
 
 
-def schedule_for_gen(gen: int, games_scale: float = 1.0) -> GenSchedule:
+def schedule_for_gen(
+    gen: int, games_scale: float = 1.0, arch_start_gen: int = 0
+) -> GenSchedule:
     """Returns the curriculum schedule for 1-indexed generation ``gen``.
 
     Args:
         gen: 1-indexed generation number.
         games_scale: Multiplier on games per generation (and proportionally
             on training samples per epoch, keeping sample reuse constant).
+        arch_start_gen: Generation at which the current architecture was
+            warm-started (0 if unchanged from Gen 0). Keeps lr >= 2.5e-4 for
+            30 generations after an upgrade so the wider net adapts cleanly.
 
     Returns:
         The generation's ``GenSchedule``.
@@ -135,8 +142,12 @@ def schedule_for_gen(gen: int, games_scale: float = 1.0) -> GenSchedule:
         base = GenSchedule(260, 32, 180, 150, 24, 12, 2.5e-4, 2, 500)
     else:
         base = GenSchedule(300, 32, 220, 180, 16, 16, 1e-4, 2, 600)
+    lr = base.lr
+    if arch_start_gen > 0 and 1 <= gen - arch_start_gen <= 30:
+        lr = max(lr, 2.5e-4)
     return dataclasses.replace(
         base,
+        lr=lr,
         target_games=max(1, round(base.target_games * games_scale)),
         samples_per_epoch=max(1, round(base.samples_per_epoch * games_scale)),
     )
@@ -238,8 +249,36 @@ def _audit_shard(shard_path: pathlib.Path) -> dict[str, Any]:
     }
 
 
+def checkpoint_arch(pth_path: pathlib.Path) -> tuple[int, int] | None:
+    """Infers ``(channels, num_blocks)`` from a PyTorch ``.pth`` state dict."""
+    if not pth_path.exists():
+        return None
+    try:
+        import torch  # noqa: PLC0415
+
+        state_dict = torch.load(pth_path, map_location="cpu", weights_only=True)
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(state_dict, dict):
+        return None
+    stem = state_dict.get("conv_block.conv1.weight")
+    if stem is None or not hasattr(stem, "shape") or len(stem.shape) < 1:
+        return None
+    channels = int(stem.shape[0])
+    num_blocks = sum(
+        1
+        for key in state_dict
+        if re.fullmatch(r"res_blocks\.\d+\.conv1\.weight", str(key))
+    )
+    return (channels, num_blocks) if num_blocks > 0 else None
+
+
 def export_seed_checkpoint(
-    init_pth: pathlib.Path, out_pth: pathlib.Path, out_pt: pathlib.Path
+    init_pth: pathlib.Path,
+    out_pth: pathlib.Path,
+    out_pt: pathlib.Path,
+    channels: int = CHANNELS,
+    num_blocks: int = NUM_BLOCKS,
 ) -> None:
     """Copies a seed ``.pth`` and re-exports TorchScript with local PyTorch.
 
@@ -250,6 +289,8 @@ def export_seed_checkpoint(
         init_pth: Source state-dict checkpoint.
         out_pth: Destination state-dict path.
         out_pt: Destination TorchScript path.
+        channels: ResNet filter width.
+        num_blocks: Number of residual blocks.
     """
     sys.path.insert(0, str(REPO_ROOT))
     import torch  # noqa: PLC0415
@@ -257,7 +298,7 @@ def export_seed_checkpoint(
     import macros  # noqa: PLC0415
     import net  # noqa: PLC0415
 
-    model = net.Net(macros.BOARD_SIZE, CHANNELS, NUM_BLOCKS)
+    model = net.Net(macros.BOARD_SIZE, channels, num_blocks)
     state_dict = torch.load(init_pth, map_location="cpu", weights_only=True)
     model.load_state_dict(state_dict)
     model.eval()
@@ -269,14 +310,20 @@ def export_seed_checkpoint(
 
 
 def init_fresh_checkpoint(
-    out_pth: pathlib.Path, out_pt: pathlib.Path, seed: int = 42
+    out_pth: pathlib.Path,
+    out_pt: pathlib.Path,
+    seed: int = 42,
+    channels: int = CHANNELS,
+    num_blocks: int = NUM_BLOCKS,
 ) -> None:
-    """Initializes a fresh random 4x48 model and exports ``.pth`` and ``.pt``.
+    """Initializes a fresh random ResNet and exports ``.pth`` and ``.pt``.
 
     Args:
         out_pth: Destination state-dict path.
         out_pt: Destination TorchScript path.
         seed: PyTorch RNG seed for reproducible fresh initialization.
+        channels: ResNet filter width.
+        num_blocks: Number of residual blocks.
     """
     sys.path.insert(0, str(REPO_ROOT))
     import torch  # noqa: PLC0415
@@ -285,7 +332,7 @@ def init_fresh_checkpoint(
     import net  # noqa: PLC0415
 
     torch.manual_seed(seed)
-    model = net.Net(macros.BOARD_SIZE, CHANNELS, NUM_BLOCKS)
+    model = net.Net(macros.BOARD_SIZE, channels, num_blocks)
     model.eval()
     out_pth.parent.mkdir(parents=True, exist_ok=True)
     tmp_pth = out_pth.with_name(out_pth.name + ".tmp")
@@ -315,13 +362,23 @@ def load_state(
         elif init_gen == 0:
             seed_pth = CKPT_DIR / f"{cfg.ckpt_prefix}_gen0000.pth"
             seed_pt = CKPT_DIR / f"{cfg.ckpt_prefix}_gen0000.pt"
-            init_fresh_checkpoint(seed_pth, seed_pt)
-            log(f"Initialized fresh random Gen 0 model -> {seed_pt}")
+            init_fresh_checkpoint(
+                seed_pth,
+                seed_pt,
+                channels=cfg.channels,
+                num_blocks=cfg.num_blocks,
+            )
+            log(
+                f"Initialized fresh random {cfg.num_blocks}x{cfg.channels} "
+                f"Gen 0 model -> {seed_pt}"
+            )
             return {
                 "completed_gen": 0,
                 "total_games": 0,
                 "latest_pt": str(seed_pt),
                 "latest_pth": str(seed_pth),
+                "channels": cfg.channels,
+                "num_blocks": cfg.num_blocks,
                 "started_at": time.time(),
             }
         else:
@@ -332,14 +389,25 @@ def load_state(
     seed_pt = CKPT_DIR / f"{cfg.ckpt_prefix}_gen{init_gen:04d}.pt"
     tmp_pth = seed_pth.with_name(seed_pth.name + ".seed")
     shutil.copy2(init_pth, tmp_pth)
-    export_seed_checkpoint(tmp_pth, seed_pth, seed_pt)
+    export_seed_checkpoint(
+        tmp_pth,
+        seed_pth,
+        seed_pt,
+        channels=cfg.channels,
+        num_blocks=cfg.num_blocks,
+    )
     tmp_pth.unlink(missing_ok=True)
-    log(f"Seeded gen {init_gen} from {init_pth} -> {seed_pt}")
+    log(
+        f"Seeded gen {init_gen} ({cfg.num_blocks}x{cfg.channels}) "
+        f"from {init_pth} -> {seed_pt}"
+    )
     return {
         "completed_gen": init_gen,
         "total_games": 0,
         "latest_pt": str(seed_pt),
         "latest_pth": str(seed_pth),
+        "channels": cfg.channels,
+        "num_blocks": cfg.num_blocks,
         "started_at": time.time(),
     }
 
@@ -385,13 +453,35 @@ def detect_collapse(
         return None
     first_bad = int(tail[0]["gen"])
     # Gen g's checkpoint generated gen g+1's data, so roll back to a milestone
-    # strictly before the first one-sided generation.
+    # strictly before the first one-sided generation matching the active arch.
+    target_arch = (cfg.channels, cfg.num_blocks)
+    arch_start = int(state.get("arch_start_gen", 0))
     rollback = None
     for gen in range(first_bad - 1, -1, -1):
-        pt = CKPT_DIR / f"{cfg.ckpt_prefix}_gen{gen:04d}.pt"
-        pth = CKPT_DIR / f"{cfg.ckpt_prefix}_gen{gen:04d}.pth"
-        if pt.exists() and pth.exists():
+        candidates = [
+            (
+                CKPT_DIR / f"{cfg.ckpt_prefix}_gen{gen:04d}.pt",
+                CKPT_DIR / f"{cfg.ckpt_prefix}_gen{gen:04d}.pth",
+            )
+        ]
+        if arch_start > 0 and gen == arch_start:
+            tag = f"b{cfg.num_blocks}c{cfg.channels}"
+            candidates.insert(
+                0,
+                (
+                    CKPT_DIR / f"{cfg.ckpt_prefix}_gen{gen:04d}_{tag}.pt",
+                    CKPT_DIR / f"{cfg.ckpt_prefix}_gen{gen:04d}_{tag}.pth",
+                ),
+            )
+        for pt, pth in candidates:
+            if not (pt.exists() and pth.exists()):
+                continue
+            arch = checkpoint_arch(pth)
+            if arch is not None and arch != target_arch:
+                continue
             rollback = {"gen": gen, "pt": str(pt), "pth": str(pth)}
+            break
+        if rollback is not None:
             break
     return {
         "detected_at_gen": int(tail[-1]["gen"]),
@@ -544,16 +634,18 @@ def build_replay_window(cfg: RunConfig, window_gens: int) -> tuple[int, float]:
     return len(selected), include_prob
 
 
-def train_generation(
+def _run_train_net(
     cfg: RunConfig,
-    gen: int,
-    prev_pth: str,
-    sched: GenSchedule,
+    prefix: pathlib.Path,
+    prev_pth: str | None,
+    epochs: int,
+    lr: float,
+    samples_per_epoch: int,
     include_prob: float,
+    seed: int,
 ) -> tuple[pathlib.Path, pathlib.Path, dict[str, float], float]:
-    """Runs train_net.py on the replay window and promotes the best epoch."""
+    """Runs train_net.py on ``cfg.window_dir`` and returns best-epoch paths."""
     cfg.tmp_ckpt_dir.mkdir(parents=True, exist_ok=True)
-    prefix = cfg.tmp_ckpt_dir / f"gen_{gen:04d}_e"
     env = os.environ.copy()
     env["OMP_NUM_THREADS"] = str(cfg.cpu_workers)
     env["MKL_NUM_THREADS"] = str(cfg.cpu_workers)
@@ -565,29 +657,30 @@ def train_generation(
         str(cfg.window_dir),
         "--save-name",
         str(prefix),
-        "--checkpoint",
-        prev_pth,
         "--channels",
-        str(CHANNELS),
+        str(cfg.channels),
         "--num-blocks",
-        str(NUM_BLOCKS),
+        str(cfg.num_blocks),
         "--epochs",
-        str(sched.epochs),
+        str(epochs),
         "--batch-size",
         str(BATCH_SIZE),
         "--lr",
-        f"{sched.lr:g}",
+        f"{lr:g}",
         "--lambda-score",
         str(LAMBDA_SCORE),
         "--samples-per-epoch",
-        str(sched.samples_per_epoch),
+        str(samples_per_epoch),
         "--sample-include-prob",
         str(include_prob),
         "--seed",
-        str(1000 + gen),
+        str(seed),
         "--log-dir",
         str(cfg.run_dir / "tb"),
     ]
+    if prev_pth is not None:
+        cmd.extend(["--checkpoint", prev_pth])
+
     t0 = time.monotonic()
     res = subprocess.run(
         cmd,
@@ -599,7 +692,7 @@ def train_generation(
     )
     elapsed = time.monotonic() - t0
 
-    best_epoch = sched.epochs - 1
+    best_epoch = epochs - 1
     best_metrics: dict[str, float] = {}
     for line in res.stdout.splitlines():
         match = _VAL_RE.search(line)
@@ -623,10 +716,18 @@ def train_generation(
     best_pth = pathlib.Path(f"{prefix}{best_epoch}.pth")
     if not best_pt.exists() or not best_pth.exists():
         raise RuntimeError(f"Expected checkpoint missing: {best_pt}")
+    return best_pt, best_pth, best_metrics, elapsed
 
+
+def _promote_checkpoint(
+    cfg: RunConfig,
+    best_pt: pathlib.Path,
+    best_pth: pathlib.Path,
+    out_pt: pathlib.Path,
+    out_pth: pathlib.Path,
+) -> None:
+    """Atomically promotes a trained checkpoint to milestone/latest/envgo."""
     pfx = cfg.ckpt_prefix
-    out_pt = CKPT_DIR / f"{pfx}_gen{gen:04d}.pt"
-    out_pth = CKPT_DIR / f"{pfx}_gen{gen:04d}.pth"
     _atomic_copy(best_pt, out_pt)
     _atomic_copy(best_pth, out_pth)
     _atomic_copy(out_pt, CKPT_DIR / f"{pfx}_latest.pt")
@@ -634,6 +735,31 @@ def train_generation(
     if cfg.promote_envgo:
         _atomic_copy(out_pt, CKPT_DIR / "envgo_0.pt")
         _atomic_copy(out_pth, CKPT_DIR / "envgo_0.pth")
+
+
+def train_generation(
+    cfg: RunConfig,
+    gen: int,
+    prev_pth: str,
+    sched: GenSchedule,
+    include_prob: float,
+) -> tuple[pathlib.Path, pathlib.Path, dict[str, float], float]:
+    """Runs train_net.py on the replay window and promotes the best epoch."""
+    prefix = cfg.tmp_ckpt_dir / f"gen_{gen:04d}_e"
+    best_pt, best_pth, best_metrics, elapsed = _run_train_net(
+        cfg=cfg,
+        prefix=prefix,
+        prev_pth=prev_pth,
+        epochs=sched.epochs,
+        lr=sched.lr,
+        samples_per_epoch=sched.samples_per_epoch,
+        include_prob=include_prob,
+        seed=1000 + gen,
+    )
+    pfx = cfg.ckpt_prefix
+    out_pt = CKPT_DIR / f"{pfx}_gen{gen:04d}.pt"
+    out_pth = CKPT_DIR / f"{pfx}_gen{gen:04d}.pth"
+    _promote_checkpoint(cfg, best_pt, best_pth, out_pt, out_pth)
 
     # Drop per-epoch scratch files; keep every 5th generation as a milestone.
     for ep in range(sched.epochs):
@@ -647,19 +773,113 @@ def train_generation(
     return out_pt, out_pth, best_metrics, elapsed
 
 
+def warm_start_architecture(
+    cfg: RunConfig,
+    state: dict[str, Any],
+    epochs: int = 6,
+    lr: float = 1e-3,
+    samples_per_epoch: int | None = None,
+) -> dict[str, Any]:
+    """Warm-starts a resized network from existing replay shards when changed.
+
+    When resuming an existing run with a new ``--channels`` / ``--num-blocks``,
+    trains a fresh network of the target shape on all kept replay shards so it
+    inherits the prior model's playing strength before resuming self-play.
+    """
+    target_arch = (cfg.channels, cfg.num_blocks)
+    latest_pth = pathlib.Path(state["latest_pth"])
+    old_arch = checkpoint_arch(latest_pth)
+    if old_arch is None and "channels" in state and "num_blocks" in state:
+        old_arch = (int(state["channels"]), int(state["num_blocks"]))
+    if old_arch is None or old_arch == target_arch:
+        state["channels"] = cfg.channels
+        state["num_blocks"] = cfg.num_blocks
+        return state
+
+    gen = int(state["completed_gen"])
+    win_count, inc_prob = build_replay_window(cfg, MAX_KEPT_SHARDS)
+    if win_count == 0:
+        raise RuntimeError(
+            f"Cannot upgrade architecture from {old_arch[1]}x{old_arch[0]} to "
+            f"{cfg.num_blocks}x{cfg.channels}: no shards in {cfg.shards_dir}. "
+            "Attach prior shards or start a fresh --run-dir."
+        )
+    spe = (
+        samples_per_epoch
+        if samples_per_epoch is not None
+        else max(1, round(600 * cfg.games_scale))
+    )
+    log(
+        f"Architecture change detected ({old_arch[1]}x{old_arch[0]} -> "
+        f"{cfg.num_blocks}x{cfg.channels} at gen {gen:04d}): warm-starting on "
+        f"{win_count} replay shard(s) ({epochs} epochs, lr={lr:g}, "
+        f"samples/ep={spe}, include_prob={inc_prob})..."
+    )
+    prefix = cfg.tmp_ckpt_dir / f"upgrade_g{gen:04d}_e"
+    best_pt, best_pth, best_metrics, elapsed = _run_train_net(
+        cfg=cfg,
+        prefix=prefix,
+        prev_pth=None,
+        epochs=epochs,
+        lr=lr,
+        samples_per_epoch=spe,
+        include_prob=inc_prob,
+        seed=5000 + gen,
+    )
+    tag = f"b{cfg.num_blocks}c{cfg.channels}"
+    out_pt = CKPT_DIR / f"{cfg.ckpt_prefix}_gen{gen:04d}_{tag}.pt"
+    out_pth = CKPT_DIR / f"{cfg.ckpt_prefix}_gen{gen:04d}_{tag}.pth"
+    _promote_checkpoint(cfg, best_pt, best_pth, out_pt, out_pth)
+    for ep in range(epochs):
+        pathlib.Path(f"{prefix}{ep}.pt").unlink(missing_ok=True)
+        pathlib.Path(f"{prefix}{ep}.pth").unlink(missing_ok=True)
+
+    state["channels"] = cfg.channels
+    state["num_blocks"] = cfg.num_blocks
+    state["arch_start_gen"] = gen
+    state["latest_pt"] = str(out_pt)
+    state["latest_pth"] = str(out_pth)
+    upgrades = list(state.get("arch_upgrades", []))
+    upgrades.append(
+        {
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "at_gen": gen,
+            "from_arch": [old_arch[0], old_arch[1]],
+            "to_arch": [cfg.channels, cfg.num_blocks],
+            "shards": win_count,
+            "epochs": epochs,
+            "lr": lr,
+            "train_sec": round(elapsed, 1),
+            **best_metrics,
+        }
+    )
+    state["arch_upgrades"] = upgrades
+    log(
+        f"Warm-start {cfg.num_blocks}x{cfg.channels} COMPLETE in "
+        f"{elapsed:.1f}s -> {out_pt} | "
+        f"val_total={best_metrics.get('val_total', -1):.4f} "
+        f"(pol={best_metrics.get('val_policy', -1):.4f}, "
+        f"win={best_metrics.get('val_win', -1):.4f}, "
+        f"score={best_metrics.get('val_score', -1):.4f})"
+    )
+    return state
+
+
 def run_generation(cfg: RunConfig, state: dict[str, Any]) -> dict[str, Any]:
     """Runs one full self-play -> shard -> train generation."""
     gen = int(state["completed_gen"]) + 1
-    sched = schedule_for_gen(gen, cfg.games_scale)
+    arch_start = int(state.get("arch_start_gen", 0))
+    sched = schedule_for_gen(gen, cfg.games_scale, arch_start_gen=arch_start)
     sgf_dir = cfg.sgf_root / f"gen_{gen:04d}"
     shard_path = cfg.shards_dir / f"gen_{gen:04d}.npy"
     shard_tmp = cfg.shards_dir / f"gen_{gen:04d}.npy.tmp"
 
     log(
-        f"=== Gen {gen:04d}: harvesting {sched.target_games} PCR games "
-        f"(small={sched.pcr_small}, big={sched.pcr_big}, "
-        f"min_p={sched.min_playouts}, min_pass={sched.min_pass_stones}, "
-        f"lr={sched.lr:g}, procs={cfg.selfplay_procs}x{cfg.threads}) ==="
+        f"=== Gen {gen:04d} ({cfg.num_blocks}x{cfg.channels}): harvesting "
+        f"{sched.target_games} PCR games (small={sched.pcr_small}, "
+        f"big={sched.pcr_big}, min_p={sched.min_playouts}, "
+        f"min_pass={sched.min_pass_stones}, lr={sched.lr:g}, "
+        f"procs={cfg.selfplay_procs}x{cfg.threads}) ==="
     )
     n_games, sp_secs = harvest_selfplay(cfg, state["latest_pt"], sgf_dir, sched)
     sp_rate = n_games / max(sp_secs / 3600.0, 1e-6)
@@ -722,11 +942,15 @@ def run_generation(cfg: RunConfig, state: dict[str, Any]) -> dict[str, Any]:
     state["total_games"] = int(state["total_games"]) + n_games
     state["latest_pt"] = str(out_pt)
     state["latest_pth"] = str(out_pth)
+    state["channels"] = cfg.channels
+    state["num_blocks"] = cfg.num_blocks
     save_state(cfg, state)
 
     record = {
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "gen": gen,
+        "channels": cfg.channels,
+        "num_blocks": cfg.num_blocks,
         "games_added": n_games,
         "total_games": state["total_games"],
         "selfplay_sec": round(sp_secs, 1),
@@ -774,6 +998,30 @@ def _parse_args() -> argparse.Namespace:
         type=int,
         default=0,
         help="Generation number of the seed checkpoint.",
+    )
+    parser.add_argument(
+        "--channels",
+        type=int,
+        default=CHANNELS,
+        help="ResNet channel width (changing on resume triggers warm-start).",
+    )
+    parser.add_argument(
+        "--num-blocks",
+        type=int,
+        default=NUM_BLOCKS,
+        help="Residual block count (changing on resume triggers warm-start).",
+    )
+    parser.add_argument(
+        "--warm-start-epochs",
+        type=int,
+        default=6,
+        help="Supervised epochs on kept shards when scaling architecture.",
+    )
+    parser.add_argument(
+        "--warm-start-lr",
+        type=float,
+        default=1e-3,
+        help="Learning rate for architecture-upgrade warm-start.",
     )
     parser.add_argument(
         "--threads",
@@ -895,6 +1143,12 @@ def main() -> None:
     args = _parse_args()
     if args.threads <= 96:
         raise SystemExit("--threads must exceed the NN batch size of 96.")
+    if args.channels < 1 or args.num_blocks < 1:
+        raise SystemExit("--channels and --num-blocks must be >= 1.")
+    if args.warm_start_epochs < 1 or args.warm_start_lr <= 0.0:
+        raise SystemExit(
+            "--warm-start-epochs must be >= 1 and --warm-start-lr > 0."
+        )
     run_dir = pathlib.Path(args.run_dir)
     if not run_dir.is_absolute():
         run_dir = REPO_ROOT / run_dir
@@ -908,6 +1162,8 @@ def main() -> None:
         max_window_bytes=int(args.max_window_gb * 1e9),
         promote_envgo=not args.no_promote_envgo,
         gpus=max(0, args.gpus),
+        channels=args.channels,
+        num_blocks=args.num_blocks,
     )
     if not ROOST_BIN.exists():
         raise SystemExit(f"Missing engine binary {ROOST_BIN}; build it first.")
@@ -926,11 +1182,18 @@ def main() -> None:
         log(f"Clearing collapse flag; resuming from {state['latest_pt']}.")
         state["collapse_cleared_at_gen"] = int(state["completed_gen"])
         state.pop("collapse")
+    state = warm_start_architecture(
+        cfg,
+        state,
+        epochs=args.warm_start_epochs,
+        lr=args.warm_start_lr,
+    )
     save_state(cfg, state)
 
     log(
         f"Starting trainer at gen {state['completed_gen']} "
-        f"(total_games={state['total_games']}, model={state['latest_pt']}, "
+        f"({cfg.num_blocks}x{cfg.channels}, "
+        f"total_games={state['total_games']}, model={state['latest_pt']}, "
         f"run_dir={cfg.run_dir})"
     )
     run_start = time.monotonic()

@@ -157,8 +157,9 @@ def package(run_dir: pathlib.Path, prefix: str, out_dir: pathlib.Path) -> None:
             path = CKPT_DIR / path.name
         if path.exists():
             members.append(path)
-    # Keep milestone checkpoints too (every 5th generation).
+    # Keep milestone checkpoints (every 5th gen) and arch-upgrade anchors.
     members += sorted(CKPT_DIR.glob(f"{prefix}_gen*[05].pt*"))
+    members += sorted(CKPT_DIR.glob(f"{prefix}_gen*_b*c*.pt*"))
 
     tmp = out_dir / (STATE_TARBALL + ".tmp")
     with tarfile.open(tmp, "w:gz", compresslevel=1) as tar:

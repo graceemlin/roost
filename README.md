@@ -130,7 +130,11 @@ python3 tools/train_loop.py --run-dir runs/gpu \
 Key flags: `--games-scale` (games per generation and samples per epoch),
 `--selfplay-procs` (parallel `generate_data_pcr` processes, to keep a GPU fed),
 `--threads` (per process, must be greater than the NN batch size of 96),
-`--max-gens` / `--max-hours` (0 = run forever), and `--no-promote-envgo`.
+`--channels` / `--num-blocks` (ResNet width/depth, default `48`/`4`; changing
+them on a resumed run automatically warm-starts the wider network from the
+existing replay shards before continuing self-play, keeping `lr >= 2.5e-4` for
+30 generations), `--max-gens` / `--max-hours` (0 = run forever), and
+`--no-promote-envgo`.
 
 **Collapse guard.** If the self-play Black win rate stays outside
 `[--collapse-min-bwin, 1 − --collapse-min-bwin]` (default 0.08) for

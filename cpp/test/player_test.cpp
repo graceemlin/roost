@@ -180,4 +180,66 @@ TEST(NNEvaluatorTest, MctsAndGtpRunWithModel) {
   EXPECT_NE(output.find(" best_move "), std::string::npos);
 }
 
+TEST(NNEvaluatorTest, Float16PrecisionOnCudaReturnsValidOutputs) {
+#ifdef USE_CPU_ONLY
+  GTEST_SKIP() << "FP16 requires a CUDA build.";
+#else
+  if (!torch::cuda::is_available()) {
+    GTEST_SKIP() << "FP16 requires CUDA hardware.";
+  }
+  const std::string model_path = GetFixtureModelPath();
+  if (model_path.empty()) {
+    GTEST_SKIP() << "Set ROOST_TEST_MODEL_PT to run TorchScript model tests.";
+  }
+
+  NNEvaluator fp32_eval(
+      model_path,
+      {.max_batch_size = 2, .precision = NNEvaluator::Precision::kFloat32});
+  NNEvaluator fp16_eval(
+      model_path,
+      {.max_batch_size = 2, .precision = NNEvaluator::Precision::kFloat16});
+  EXPECT_FALSE(fp32_eval.uses_fp16());
+  EXPECT_TRUE(fp16_eval.uses_fp16());
+
+  game::GameState state(7.5f);
+  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 4, 4));
+  const Evaluator::Evaluation fp32_res = fp32_eval.Evaluate(state);
+  const Evaluator::Evaluation fp16_res = fp16_eval.Evaluate(state);
+  ASSERT_TRUE(CheckValidEvaluation(fp32_res));
+  ASSERT_TRUE(CheckValidEvaluation(fp16_res));
+  EXPECT_NEAR(fp16_res.value, fp32_res.value, 5e-2f);
+  EXPECT_NEAR(fp16_res.score_mean, fp32_res.score_mean, 5e-2f);
+#endif
+}
+
+TEST(NNEvaluatorTest, Float16RequestFallsBackToFloat32OnCpu) {
+#ifndef USE_CPU_ONLY
+  if (torch::cuda::is_available()) {
+    GTEST_SKIP() << "CPU fallback test runs only without CUDA.";
+  }
+#endif
+  const std::string model_path = GetFixtureModelPath();
+  if (model_path.empty()) {
+    GTEST_SKIP() << "Set ROOST_TEST_MODEL_PT to run TorchScript model tests.";
+  }
+
+  NNEvaluator fp32_eval(
+      model_path,
+      {.max_batch_size = 2, .precision = NNEvaluator::Precision::kFloat32});
+  NNEvaluator fp16_eval(
+      model_path,
+      {.max_batch_size = 2, .precision = NNEvaluator::Precision::kFloat16});
+  EXPECT_FALSE(fp32_eval.uses_fp16());
+  EXPECT_FALSE(fp16_eval.uses_fp16());
+
+  game::GameState state(7.5f);
+  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 4, 4));
+  const Evaluator::Evaluation fp32_res = fp32_eval.Evaluate(state);
+  const Evaluator::Evaluation fp16_res = fp16_eval.Evaluate(state);
+  ASSERT_TRUE(CheckValidEvaluation(fp32_res));
+  ASSERT_TRUE(CheckValidEvaluation(fp16_res));
+  EXPECT_NEAR(fp16_res.value, fp32_res.value, 1e-4f);
+  EXPECT_NEAR(fp16_res.score_mean, fp32_res.score_mean, 1e-4f);
+}
+
 }  // namespace

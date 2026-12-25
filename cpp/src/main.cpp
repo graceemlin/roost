@@ -130,10 +130,12 @@ MatchConfig BuildSelfPlayConfig(const std::string& save_dir,
 
 bool GenerateData(const int num_threads, const int games, const int playouts,
                   const std::string& model_file, const std::string& save_dir,
-                  const bool randomize_env, const int min_pass_stones) {
+                  const bool randomize_env, const int min_pass_stones,
+                  const NNEvaluator::Precision precision) {
   std::shared_ptr<Evaluator> eval = std::make_shared<NNEvaluator>(
       model_file,
-      NNEvaluator::Options{.max_batch_size = std::clamp(num_threads, 1, 32)});
+      NNEvaluator::Options{.max_batch_size = std::clamp(num_threads, 1, 32),
+                           .precision = precision});
   auto win_counter = std::make_shared<std::atomic<int>>(0);
   auto game_counter = std::make_shared<std::atomic<int>>(0);
   const auto start = std::chrono::system_clock::now();
@@ -175,10 +177,12 @@ bool GenerateData(const int num_threads, const int games, const int playouts,
 bool GenerateDataPcr(const int num_threads, const int games, const int small,
                      const int big, const std::string& model_file,
                      const std::string& save_dir, const bool randomize_env,
-                     const int min_pass_stones) {
+                     const int min_pass_stones,
+                     const NNEvaluator::Precision precision) {
   std::shared_ptr<Evaluator> eval = std::make_shared<NNEvaluator>(
       model_file,
-      NNEvaluator::Options{.max_batch_size = std::clamp(num_threads, 1, 96)});
+      NNEvaluator::Options{.max_batch_size = std::clamp(num_threads, 1, 96),
+                           .precision = precision});
   auto win_counter = std::make_shared<std::atomic<int>>(0);
   auto game_counter = std::make_shared<std::atomic<int>>(0);
   const auto start = std::chrono::system_clock::now();
@@ -219,11 +223,14 @@ bool GenerateDataPcr(const int num_threads, const int games, const int small,
 }
 
 bool ParseSelfPlayFlags(const int argc, char* argv[], const int start_idx,
-                        bool* const randomize, int* const min_pass_stones) {
+                        bool* const randomize, int* const min_pass_stones,
+                        NNEvaluator::Precision* const precision) {
   for (int i = start_idx; i < argc; ++i) {
     const std::string_view arg = argv[i];
     if (arg == "--no-randomize") {
       *randomize = false;
+    } else if (arg == "--fp16") {
+      *precision = NNEvaluator::Precision::kFloat16;
     } else if (arg == "--min-pass-stones") {
       if (i + 1 >= argc) {
         std::cerr << "--min-pass-stones requires an integer argument\n";
@@ -246,13 +253,15 @@ bool ParseSelfPlayFlags(const int argc, char* argv[], const int start_idx,
 std::optional<int> TestStrength(const std::string& model1_file,
                                 const std::string& model2_file,
                                 const int num_threads, const int games,
-                                const int playouts,
-                                const std::string& save_dir) {
+                                const int playouts, const std::string& save_dir,
+                                const NNEvaluator::Precision precision) {
   const int eval_batch_size = std::clamp(num_threads, 1, 16);
   std::shared_ptr<Evaluator> model1_eval = std::make_shared<NNEvaluator>(
-      model1_file, NNEvaluator::Options{.max_batch_size = eval_batch_size});
+      model1_file, NNEvaluator::Options{.max_batch_size = eval_batch_size,
+                                        .precision = precision});
   std::shared_ptr<Evaluator> model2_eval = std::make_shared<NNEvaluator>(
-      model2_file, NNEvaluator::Options{.max_batch_size = eval_batch_size});
+      model2_file, NNEvaluator::Options{.max_batch_size = eval_batch_size,
+                                        .precision = precision});
   auto win_counter = std::make_shared<std::atomic<int>>(0);
   auto game_counter = std::make_shared<std::atomic<int>>(0);
   const auto start = std::chrono::system_clock::now();
@@ -331,9 +340,11 @@ std::optional<int> TestStrength(const std::string& model1_file,
 }
 
 void RunGtp(const std::string& model_file, const int playouts,
-            const float c_score, const bool score_only) {
+            const float c_score, const bool score_only,
+            const NNEvaluator::Precision precision) {
   std::shared_ptr<Evaluator> eval = std::make_shared<NNEvaluator>(
-      model_file, NNEvaluator::Options{.max_batch_size = 1});
+      model_file,
+      NNEvaluator::Options{.max_batch_size = 1, .precision = precision});
   std::shared_ptr<AbstractPlayer> engine = std::make_shared<MCTSPlayer>(
       eval, playouts, /*eval_mode=*/true, /*use_pcr=*/false, /*pcr_small=*/0,
       /*pcr_big=*/0, c_score, score_only, /*min_pass_stones=*/0,
@@ -352,7 +363,7 @@ int RunMain(const int argc, char* argv[]) {
     if (argc < 7) {
       std::cerr << "generate_data usage: ./roost generate_data <model_file> "
                    "<num_games> <num_threads> <playouts> <save_directory> "
-                   "[--no-randomize] [--min-pass-stones <int>]\n";
+                   "[--no-randomize] [--min-pass-stones <int>] [--fp16]\n";
       return 1;
     }
     const std::optional<int> num_games =
@@ -367,11 +378,13 @@ int RunMain(const int argc, char* argv[]) {
     }
     bool randomize = true;
     int min_pass_stones = kDefaultSelfPlayMinPassStones;
-    if (!ParseSelfPlayFlags(argc, argv, 7, &randomize, &min_pass_stones)) {
+    NNEvaluator::Precision precision = NNEvaluator::Precision::kFloat32;
+    if (!ParseSelfPlayFlags(argc, argv, 7, &randomize, &min_pass_stones,
+                            &precision)) {
       return 1;
     }
     return GenerateData(*num_threads, *num_games, *playouts, argv[2], argv[6],
-                        randomize, min_pass_stones)
+                        randomize, min_pass_stones, precision)
                ? 0
                : 1;
   }
@@ -380,7 +393,7 @@ int RunMain(const int argc, char* argv[]) {
       std::cerr << "generate_data_pcr usage: ./roost generate_data_pcr "
                    "<model_file> <num_games> <num_threads> <n> <N> "
                    "<save_directory> [--no-randomize] "
-                   "[--min-pass-stones <int>]\n";
+                   "[--min-pass-stones <int>] [--fp16]\n";
       return 1;
     }
     const std::optional<int> num_games =
@@ -397,19 +410,22 @@ int RunMain(const int argc, char* argv[]) {
     }
     bool randomize = true;
     int min_pass_stones = kDefaultSelfPlayMinPassStones;
-    if (!ParseSelfPlayFlags(argc, argv, 8, &randomize, &min_pass_stones)) {
+    NNEvaluator::Precision precision = NNEvaluator::Precision::kFloat32;
+    if (!ParseSelfPlayFlags(argc, argv, 8, &randomize, &min_pass_stones,
+                            &precision)) {
       return 1;
     }
     return GenerateDataPcr(*num_threads, *num_games, *pcr_small, *pcr_big,
-                           argv[2], argv[7], randomize, min_pass_stones)
+                           argv[2], argv[7], randomize, min_pass_stones,
+                           precision)
                ? 0
                : 1;
   }
   if (command == "test_strength") {
-    if (argc != 7) {
+    if (argc < 7) {
       std::cerr << "test_strength usage: ./roost test_strength "
                    "<model_1_file> <model_2_file> <num_games> <num_threads> "
-                   "<num_playouts>\n";
+                   "<num_playouts> [--fp16]\n";
       return 1;
     }
     const std::optional<int> num_games =
@@ -422,9 +438,19 @@ int RunMain(const int argc, char* argv[]) {
         !num_playouts.has_value()) {
       return 1;
     }
+    NNEvaluator::Precision precision = NNEvaluator::Precision::kFloat32;
+    for (int i = 7; i < argc; ++i) {
+      const std::string_view arg = argv[i];
+      if (arg == "--fp16") {
+        precision = NNEvaluator::Precision::kFloat16;
+      } else {
+        std::cerr << "Unknown flag: " << arg << '\n';
+        return 1;
+      }
+    }
     const std::optional<int> wins =
         TestStrength(argv[2], argv[3], *num_threads, *num_games, *num_playouts,
-                     "test_strength");
+                     "test_strength", precision);
     if (!wins.has_value()) {
       return 1;
     }
@@ -434,7 +460,7 @@ int RunMain(const int argc, char* argv[]) {
   if (command == "gtp") {
     if (argc < 4) {
       std::cerr << "gtp usage: ./roost gtp <model_file> <playouts> "
-                   "[--c-score <float>] [--score-only]\n";
+                   "[--c-score <float>] [--score-only] [--fp16]\n";
       return 1;
     }
     const std::optional<int> playouts =
@@ -444,10 +470,13 @@ int RunMain(const int argc, char* argv[]) {
     }
     float c_score = kDefaultScoreUtilityWeight;
     bool score_only = false;
+    NNEvaluator::Precision precision = NNEvaluator::Precision::kFloat32;
     for (int i = 4; i < argc; ++i) {
       const std::string_view arg = argv[i];
       if (arg == "--score-only") {
         score_only = true;
+      } else if (arg == "--fp16") {
+        precision = NNEvaluator::Precision::kFloat16;
       } else if (arg == "--c-score") {
         if (i + 1 >= argc) {
           std::cerr << "--c-score requires a float argument\n";
@@ -471,7 +500,7 @@ int RunMain(const int argc, char* argv[]) {
         return 1;
       }
     }
-    RunGtp(argv[2], *playouts, c_score, score_only);
+    RunGtp(argv[2], *playouts, c_score, score_only, precision);
     return 0;
   }
   std::cerr << "Unknown command: " << command << '\n';

@@ -2,10 +2,14 @@
 
 import argparse
 from collections.abc import Iterable
+from collections.abc import Sequence
 import dataclasses
+import operator
 import os
 import random
 from typing import Any
+from typing import overload
+from typing import Self
 
 import numpy as np
 
@@ -44,6 +48,7 @@ DEFAULT_CHANNELS: int = 64
 DEFAULT_NUM_BLOCKS: int = 5
 
 ExampleTuple = tuple[Any, Any, float, float]
+ShardChunk = tuple[Any, Any, Any, Any]
 
 
 @dataclasses.dataclass
@@ -81,13 +86,101 @@ def _get_device() -> Any:
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
+class ShardExamples(Sequence[ExampleTuple]):
+    """Compact contiguous float32 storage for 4-tuple training examples."""
+
+    def __init__(
+        self, states: Any, policies: Any, wins: Any, scores: Any
+    ) -> None:
+        self.states = np.ascontiguousarray(states, dtype=np.float32)
+        self.policies = np.ascontiguousarray(policies, dtype=np.float32)
+        self.wins = np.ascontiguousarray(wins, dtype=np.float32)
+        self.scores = np.ascontiguousarray(scores, dtype=np.float32)
+        counts = (
+            self.states.shape[0],
+            self.policies.shape[0],
+            self.wins.shape[0],
+            self.scores.shape[0],
+        )
+        if len(set(counts)) != 1:
+            raise ValueError(f"Mismatched example counts: {counts}.")
+
+    @classmethod
+    def from_chunks(cls, chunks: Sequence[ShardChunk]) -> Self:
+        """Builds a compact ``ShardExamples`` from 4-array shard chunks."""
+        if not chunks:
+            empty_state_shape = (
+                0,
+                macros.INPUT_CHANNELS,
+                macros.BOARD_SIZE,
+                macros.BOARD_SIZE,
+            )
+            return cls(
+                np.zeros(empty_state_shape, dtype=np.float32),
+                np.zeros((0, macros.NUM_ACTIONS), dtype=np.float32),
+                np.zeros((0,), dtype=np.float32),
+                np.zeros((0,), dtype=np.float32),
+            )
+        if len(chunks) == 1:
+            return cls(*chunks[0])
+        return cls(
+            np.concatenate([chunk[0] for chunk in chunks], axis=0),
+            np.concatenate([chunk[1] for chunk in chunks], axis=0),
+            np.concatenate([chunk[2] for chunk in chunks], axis=0),
+            np.concatenate([chunk[3] for chunk in chunks], axis=0),
+        )
+
+    def __len__(self) -> int:
+        return int(self.states.shape[0])
+
+    @overload
+    def __getitem__(self, idx: int) -> ExampleTuple: ...
+
+    @overload
+    def __getitem__(self, idx: slice) -> Self: ...
+
+    def __getitem__(self, idx: int | slice) -> ExampleTuple | Self:
+        if isinstance(idx, slice):
+            return type(self)(
+                self.states[idx].copy(),
+                self.policies[idx].copy(),
+                self.wins[idx].copy(),
+                self.scores[idx].copy(),
+            )
+        index = operator.index(idx)
+        return (
+            self.states[index],
+            self.policies[index],
+            float(self.wins[index]),
+            float(self.scores[index]),
+        )
+
+
+def _subsample_chunk(
+    chunk: ShardChunk, sample_include_prob: float, rng: random.Random
+) -> ShardChunk | None:
+    """Subsamples one shard block while preserving per-row RNG draw counts."""
+    states, policies, wins, scores = chunk
+    num_items = states.shape[0]
+    if sample_include_prob >= 1.0:
+        for _ in range(num_items):
+            rng.random()
+        return chunk if num_items > 0 else None
+    kept = [
+        idx for idx in range(num_items) if rng.random() < sample_include_prob
+    ]
+    if not kept:
+        return None
+    return (states[kept], policies[kept], wins[kept], scores[kept])
+
+
 def load_numpy_shards(
     dataset_dir: str,
     train_split: float = DEFAULT_TRAIN_TEST_SPLIT,
     sample_include_prob: float = DEFAULT_SAMPLE_INCLUDE_PROB,
     seed: int | None = None,
-) -> tuple[list[ExampleTuple], list[ExampleTuple]]:
-    """Loads 4-tuple ``(state, policy, win, score)`` NumPy shards into lists.
+) -> tuple[ShardExamples, ShardExamples]:
+    """Loads 4-tuple ``(state, policy, win, score)`` NumPy shards.
 
     Args:
         dataset_dir: Directory containing NumPy shard files written by
@@ -104,8 +197,8 @@ def load_numpy_shards(
         ValueError: If shard tensor shapes are invalid or mismatched.
     """
     rng = random.Random(seed)
-    train_examples: list[ExampleTuple] = []
-    val_examples: list[ExampleTuple] = []
+    train_chunks: list[ShardChunk] = []
+    val_chunks: list[ShardChunk] = []
     expected_spatial = (
         macros.INPUT_CHANNELS,
         macros.BOARD_SIZE,
@@ -155,29 +248,25 @@ def load_numpy_shards(
                         f"Invalid target shapes wins={wins.shape}, "
                         f"scores={scores.shape} in {path}."
                     )
-                target = (
-                    train_examples
-                    if rng.random() < train_split
-                    else val_examples
+                target_chunks = (
+                    train_chunks if rng.random() < train_split else val_chunks
                 )
-                for idx in range(num_items):
-                    if rng.random() < sample_include_prob:
-                        target.append(
-                            (
-                                states[idx],
-                                policies[idx],
-                                float(wins[idx]),
-                                float(scores[idx]),
-                            )
-                        )
-    return train_examples, val_examples
+                chunk = _subsample_chunk(
+                    (states, policies, wins, scores), sample_include_prob, rng
+                )
+                if chunk is not None:
+                    target_chunks.append(chunk)
+    train_examples = ShardExamples.from_chunks(train_chunks)
+    train_chunks.clear()
+    return train_examples, ShardExamples.from_chunks(val_chunks)
 
 
 class GameDataset:
     """In-memory Dataset of ``(state, policy, win, remaining_score)`` tuples."""
 
-    def __init__(self, examples: list[ExampleTuple]) -> None:
+    def __init__(self, examples: Sequence[ExampleTuple]) -> None:
         self.examples = examples
+        self._tensors: tuple[Any, Any, Any, Any] | None = None
 
     def __len__(self) -> int:
         return len(self.examples)
@@ -185,6 +274,16 @@ class GameDataset:
     def __getitem__(self, idx: int) -> tuple[Any, Any, Any, Any]:
         if torch is None:
             raise ImportError("PyTorch is required to index GameDataset.")
+        if isinstance(self.examples, ShardExamples):
+            if self._tensors is None:
+                self._tensors = (
+                    torch.from_numpy(self.examples.states),
+                    torch.from_numpy(self.examples.policies),
+                    torch.from_numpy(self.examples.wins),
+                    torch.from_numpy(self.examples.scores),
+                )
+            states_t, policies_t, wins_t, scores_t = self._tensors
+            return states_t[idx], policies_t[idx], wins_t[idx], scores_t[idx]
         state, policy, win_val, score_val = self.examples[idx]
         return (
             torch.from_numpy(np.ascontiguousarray(state, dtype=np.float32)),

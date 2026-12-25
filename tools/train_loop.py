@@ -12,14 +12,13 @@ GPU or many-core machines. Each generation:
      ``checkpoints/<prefix>_genNNNN``, ``<prefix>_latest`` and ``envgo_0``.
 
 State lives in ``<run-dir>/state.json`` so the loop resumes after restarts.
-A fresh run can be seeded from an existing ``.pth`` state dict
-(``--init-pth``); its TorchScript ``.pt`` is re-exported with the local
-PyTorch so the C++ engine can always load it.
+A fresh run starts from random Gen 0 weights by default, or can be seeded from
+an existing ``.pth`` state dict (``--init-pth``); its TorchScript ``.pt`` is
+re-exported with the local PyTorch so the C++ engine can always load it.
 
 Example:
-    python3 tools/train_loop.py --run-dir runs/gpu --init-pth \
-        checkpoints/seed_gen0006.pth --init-gen 6 --games-scale 4 \
-        --selfplay-procs 2
+    python3 tools/train_loop.py --run-dir runs/gpu \
+        --games-scale 4 --selfplay-procs 2
 """
 
 import argparse
@@ -178,35 +177,61 @@ def _atomic_copy(src: pathlib.Path, dst: pathlib.Path) -> None:
     os.replace(tmp, dst)
 
 
-def _audit_shard(shard_path: pathlib.Path) -> dict[str, float]:
-    """Computes quick health telemetry (B win rate, pass mass, score)."""
+def _audit_shard(shard_path: pathlib.Path) -> dict[str, Any]:
+    """Computes quick health telemetry (B win rate, offboard split, pass)."""
     wins: list[float] = []
+    pos_offb_wins: list[float] = []
+    neg_offb_wins: list[float] = []
     pass_ps: list[np.ndarray] = []
     coupon_ps: list[np.ndarray] = []
     scores: list[float] = []
     with shard_path.open("rb") as fin:
         while fin.peek(1):
             try:
-                np.load(fin, allow_pickle=False)
+                states = np.load(fin, allow_pickle=False)
                 pol = np.load(fin, allow_pickle=False)
                 w = np.load(fin, allow_pickle=False)
                 sc = np.load(fin, allow_pickle=False)
             except EOFError:
                 break
-            wins.append(float(w[0]))
+            if len(w) == 0:
+                continue
+            win_val = float(w[0])
+            wins.append(win_val)
             scores.append(float(sc[0]))
             pass_ps.append(pol[:, 81])
             coupon_ps.append(pol[:, 82])
+            if states.ndim == 4 and states.shape[1] > 8:
+                # Plane 8 is clip((coupon_score_diff - komi) / 20, -3, 3).
+                offb = float(states[-1, 8, 0, 0]) * 20.0
+                if offb > 0.25:
+                    pos_offb_wins.append(win_val)
+                elif offb < -0.25:
+                    neg_offb_wins.append(win_val)
     if not wins:
         return {
             "b_win_rate": 0.0,
+            "b_win_pos_offb": None,
+            "b_win_neg_offb": None,
             "mean_pass_p": 0.0,
             "mean_coupon_p": 0.0,
             "mean_score_norm": 0.0,
         }
     wins_arr = np.array(wins, dtype=np.float32)
+    pos_rate = (
+        round(float(np.mean(np.array(pos_offb_wins) > 0.0)), 4)
+        if pos_offb_wins
+        else None
+    )
+    neg_rate = (
+        round(float(np.mean(np.array(neg_offb_wins) > 0.0)), 4)
+        if neg_offb_wins
+        else None
+    )
     return {
         "b_win_rate": round(float(np.mean(wins_arr > 0.0)), 4),
+        "b_win_pos_offb": pos_rate,
+        "b_win_neg_offb": neg_rate,
         "mean_pass_p": round(float(np.concatenate(pass_ps).mean()), 4),
         "mean_coupon_p": round(float(np.concatenate(coupon_ps).mean()), 4),
         "mean_score_norm": round(float(np.mean(scores)), 4),
@@ -243,10 +268,38 @@ def export_seed_checkpoint(
     os.replace(tmp_pt, out_pt)
 
 
+def init_fresh_checkpoint(
+    out_pth: pathlib.Path, out_pt: pathlib.Path, seed: int = 42
+) -> None:
+    """Initializes a fresh random 4x48 model and exports ``.pth`` and ``.pt``.
+
+    Args:
+        out_pth: Destination state-dict path.
+        out_pt: Destination TorchScript path.
+        seed: PyTorch RNG seed for reproducible fresh initialization.
+    """
+    sys.path.insert(0, str(REPO_ROOT))
+    import torch  # noqa: PLC0415
+
+    import macros  # noqa: PLC0415
+    import net  # noqa: PLC0415
+
+    torch.manual_seed(seed)
+    model = net.Net(macros.BOARD_SIZE, CHANNELS, NUM_BLOCKS)
+    model.eval()
+    out_pth.parent.mkdir(parents=True, exist_ok=True)
+    tmp_pth = out_pth.with_name(out_pth.name + ".tmp")
+    torch.save(model.state_dict(), tmp_pth)
+    os.replace(tmp_pth, out_pth)
+    tmp_pt = out_pt.with_name(out_pt.name + ".tmp")
+    torch.jit.script(model).save(str(tmp_pt))
+    os.replace(tmp_pt, out_pt)
+
+
 def load_state(
     cfg: RunConfig, init_pth: pathlib.Path | None, init_gen: int
 ) -> dict[str, Any]:
-    """Loads resumable state, or initializes it from a seed checkpoint."""
+    """Loads resumable state, or initializes from a seed or fresh Gen 0 net."""
     if cfg.state_path.exists():
         state = json.loads(cfg.state_path.read_text(encoding="utf-8"))
         # Restored on another machine/path: relocate into this CKPT_DIR.
@@ -257,11 +310,24 @@ def load_state(
         return state
     if init_pth is None:
         default = CKPT_DIR / f"{cfg.ckpt_prefix}_gen{init_gen:04d}.pth"
-        if not default.exists():
+        if default.exists():
+            init_pth = default
+        elif init_gen == 0:
+            seed_pth = CKPT_DIR / f"{cfg.ckpt_prefix}_gen0000.pth"
+            seed_pt = CKPT_DIR / f"{cfg.ckpt_prefix}_gen0000.pt"
+            init_fresh_checkpoint(seed_pth, seed_pt)
+            log(f"Initialized fresh random Gen 0 model -> {seed_pt}")
+            return {
+                "completed_gen": 0,
+                "total_games": 0,
+                "latest_pt": str(seed_pt),
+                "latest_pth": str(seed_pth),
+                "started_at": time.time(),
+            }
+        else:
             raise FileNotFoundError(
                 f"No {cfg.state_path} and no --init-pth; expected {default}."
             )
-        init_pth = default
     seed_pth = CKPT_DIR / f"{cfg.ckpt_prefix}_gen{init_gen:04d}.pth"
     seed_pt = CKPT_DIR / f"{cfg.ckpt_prefix}_gen{init_gen:04d}.pt"
     tmp_pth = seed_pth.with_name(seed_pth.name + ".seed")
@@ -333,6 +399,25 @@ def detect_collapse(
         "b_win_rates": [float(r["b_win_rate"]) for r in tail],
         "rollback": rollback,
     }
+
+
+def quarantine_collapsed_shards(cfg: RunConfig, first_bad_gen: int) -> int:
+    """Moves shards from ``first_bad_gen`` onward out of the replay window.
+
+    Returns:
+        Number of shard files moved to ``shards/quarantined``.
+    """
+    if not cfg.shards_dir.exists():
+        return 0
+    quarantine_dir = cfg.shards_dir / "quarantined"
+    moved = 0
+    for shard in sorted(cfg.shards_dir.glob("gen_*.npy")):
+        match = re.fullmatch(r"gen_(\d+)\.npy", shard.name)
+        if match and int(match.group(1)) >= first_bad_gen:
+            quarantine_dir.mkdir(parents=True, exist_ok=True)
+            shard.rename(quarantine_dir / shard.name)
+            moved += 1
+    return moved
 
 
 def _stop_procs(procs: list[subprocess.Popen[bytes]]) -> None:
@@ -608,10 +693,21 @@ def run_generation(cfg: RunConfig, state: dict[str, Any]) -> dict[str, Any]:
 
     health = _audit_shard(shard_path)
     win_count, inc_prob = build_replay_window(cfg, sched.window_gens)
+    pos_s = (
+        f"{health['b_win_pos_offb']:.0%}"
+        if health["b_win_pos_offb"] is not None
+        else "n/a"
+    )
+    neg_s = (
+        f"{health['b_win_neg_offb']:.0%}"
+        if health["b_win_neg_offb"] is not None
+        else "n/a"
+    )
     log(
         f"Gen {gen:04d} sharded in {sh_secs:.1f}s "
         f"({shard_path.stat().st_size / 1e6:.1f} MB | "
-        f"B_win={health['b_win_rate']:.1%}, "
+        f"B_win={health['b_win_rate']:.1%} "
+        f"[offb>0:{pos_s}, offb<0:{neg_s}], "
         f"pass_p={health['mean_pass_p']:.3f}, "
         f"coupon_p={health['mean_coupon_p']:.3f}); "
         f"training on {win_count}-gen window (include_prob={inc_prob})"
@@ -753,6 +849,46 @@ def _parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
+def _handle_collapse(
+    cfg: RunConfig,
+    state: dict[str, Any],
+    collapse: dict[str, Any],
+    patience: int,
+    min_bwin: float,
+) -> None:
+    """Rolls back weights, quarantines bad shards, logs, and exits with 3."""
+    rollback = collapse["rollback"]
+    if rollback is not None:
+        state["latest_pt"] = rollback["pt"]
+        state["latest_pth"] = rollback["pth"]
+        pfx = cfg.ckpt_prefix
+        _atomic_copy(
+            pathlib.Path(rollback["pt"]), CKPT_DIR / f"{pfx}_latest.pt"
+        )
+        _atomic_copy(
+            pathlib.Path(rollback["pth"]), CKPT_DIR / f"{pfx}_latest.pth"
+        )
+    moved = quarantine_collapsed_shards(cfg, collapse["first_bad_gen"])
+    collapse["quarantined_shards"] = moved
+    state["collapse"] = collapse
+    save_state(cfg, state)
+    log("!" * 72)
+    log(
+        f"COLLAPSE GUARD: B_win outside "
+        f"[{min_bwin:.0%}, {1 - min_bwin:.0%}] for {patience} gens "
+        f"(gens {collapse['first_bad_gen']}-{collapse['detected_at_gen']}: "
+        f"{collapse['b_win_rates']})."
+    )
+    log(
+        "Rolled state back to "
+        + (rollback["pt"] if rollback else "<no milestone found>")
+        + f" (quarantined {moved} shard(s)). "
+        + "Training stopped; inspect, fix, then --clear-collapse."
+    )
+    log("!" * 72)
+    sys.exit(3)
+
+
 def main() -> None:
     """Runs the continuous resumable PCR self-play + training loop."""
     args = _parse_args()
@@ -812,28 +948,13 @@ def main() -> None:
             cfg, state, args.collapse_patience, args.collapse_min_bwin
         )
         if collapse is not None:
-            rollback = collapse["rollback"]
-            if rollback is not None:
-                state["latest_pt"] = rollback["pt"]
-                state["latest_pth"] = rollback["pth"]
-            state["collapse"] = collapse
-            save_state(cfg, state)
-            log("!" * 72)
-            log(
-                f"COLLAPSE GUARD: B_win outside "
-                f"[{args.collapse_min_bwin:.0%}, "
-                f"{1 - args.collapse_min_bwin:.0%}] for "
-                f"{args.collapse_patience} gens "
-                f"(gens {collapse['first_bad_gen']}-"
-                f"{collapse['detected_at_gen']}: {collapse['b_win_rates']})."
+            _handle_collapse(
+                cfg,
+                state,
+                collapse,
+                args.collapse_patience,
+                args.collapse_min_bwin,
             )
-            log(
-                "Rolled state back to "
-                + (rollback["pt"] if rollback else "<no milestone found>")
-                + ". Training stopped; inspect, fix, then --clear-collapse."
-            )
-            log("!" * 72)
-            sys.exit(3)
 
 
 if __name__ == "__main__":

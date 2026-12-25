@@ -77,3 +77,58 @@ def test_detect_collapse_triggers_and_picks_prior_milestone(
     state = {"collapse_cleared_at_gen": 32}
     assert train_loop.detect_collapse(cfg, state, 6, 0.08) is None
     assert train_loop.detect_collapse(cfg, {}, 0, 0.08) is None
+
+
+def test_quarantine_collapsed_shards(tmp_path: pathlib.Path) -> None:
+    cfg = _cfg(tmp_path / "run")
+    cfg.shards_dir.mkdir(parents=True)
+    for gen in (10, 13, 14, 15):
+        (cfg.shards_dir / f"gen_{gen:04d}.npy").write_bytes(b"data")
+
+    moved = train_loop.quarantine_collapsed_shards(cfg, first_bad_gen=14)
+    assert moved == 2
+    remaining = sorted(p.name for p in cfg.shards_dir.glob("gen_*.npy"))
+    assert remaining == ["gen_0010.npy", "gen_0013.npy"]
+    quarantined = sorted(
+        p.name for p in (cfg.shards_dir / "quarantined").glob("gen_*.npy")
+    )
+    assert quarantined == ["gen_0014.npy", "gen_0015.npy"]
+
+
+def test_audit_shard_reports_offboard_win_split(
+    tmp_path: pathlib.Path,
+) -> None:
+    import numpy as np  # noqa: PLC0415
+
+    shard = tmp_path / "gen_0001.npy"
+    with shard.open("wb") as fout:
+        for offb, win in [(10.0, 1.0), (5.0, 1.0), (-8.0, -1.0), (-4.0, 1.0)]:
+            states = np.zeros((2, 9, 9, 9), dtype=np.float32)
+            states[:, 8, :, :] = offb / 20.0
+            pol = np.full((2, 83), 1.0 / 83.0, dtype=np.float32)
+            wins = np.full((2,), win, dtype=np.float32)
+            scores = np.zeros((2,), dtype=np.float32)
+            np.save(fout, states)
+            np.save(fout, pol)
+            np.save(fout, wins)
+            np.save(fout, scores)
+
+    health = train_loop._audit_shard(shard)
+    assert health["b_win_rate"] == 0.75
+    assert health["b_win_pos_offb"] == 1.0
+    assert health["b_win_neg_offb"] == 0.5
+
+
+def test_load_state_initializes_fresh_gen0(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    monkeypatch.setattr(train_loop, "CKPT_DIR", ckpt)
+    cfg = _cfg(tmp_path / "run")
+
+    state = train_loop.load_state(cfg, init_pth=None, init_gen=0)
+    assert state["completed_gen"] == 0
+    assert state["total_games"] == 0
+    assert pathlib.Path(state["latest_pt"]).exists()
+    assert pathlib.Path(state["latest_pth"]).exists()

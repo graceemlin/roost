@@ -3,7 +3,7 @@
 # Linux machine. Idempotent: safe to re-run after a reboot to resume.
 #
 # Usage (from the repo root):
-#   scripts/rent_setup.sh                 # build, seed from Gen-6, train
+#   scripts/rent_setup.sh                 # build, start fresh Gen 0, train
 #   scripts/rent_setup.sh --build-only    # build + tests, do not train
 #   scripts/rent_setup.sh --cpu-only      # force a CPU LibTorch build
 #   scripts/rent_setup.sh -- --games-scale 8 --selfplay-procs 3
@@ -14,8 +14,8 @@
 # template. Building the C++ engine against CUDA LibTorch needs nvcc.
 #
 # Environment overrides:
-#   SEED_GEN   Generation number of the seed (default: 6). The seed is read
-#              from seeds/seed_genNNNN.pth (committed in the repo).
+#   SEED_GEN   Optional seed generation number (default: 0 = fresh random net).
+#              When > 0, reads seeds/seed_genNNNN.pth (or downloads via SEED_URL).
 #   SEED_URL   Optional base URL to download seed_genNNNN.pth from instead.
 #   RUN_DIR    Run directory (default: runs/gpu).
 set -euo pipefail
@@ -37,7 +37,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 SEED_URL="${SEED_URL:-}"
-SEED_GEN="${SEED_GEN:-6}"
+SEED_GEN="${SEED_GEN:-0}"
 RUN_DIR="${RUN_DIR:-runs/gpu}"
 SEED_NAME="$(printf 'seed_gen%04d.pth' "${SEED_GEN}")"
 
@@ -111,10 +111,10 @@ if [[ "${BUILD_ONLY}" -eq 1 ]]; then
   exit 0
 fi
 
-# 4. Seed checkpoint (only needed for a fresh run directory).
+# 4. Optional seed checkpoint (default SEED_GEN=0 starts fresh from random Gen 0).
 mkdir -p checkpoints
 INIT_ARGS=()
-if [[ ! -f "${RUN_DIR}/state.json" ]]; then
+if [[ ! -f "${RUN_DIR}/state.json" ]] && { [[ "${SEED_GEN}" -gt 0 ]] || [[ -n "${SEED_URL}" ]]; }; then
   SEED_PATH="seeds/${SEED_NAME}"
   if [[ -n "${SEED_URL}" ]]; then
     SEED_PATH="checkpoints/${SEED_NAME}"

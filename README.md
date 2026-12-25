@@ -122,7 +122,6 @@ State lives in `<run-dir>/state.json`, so re-running the same command resumes.
 
 ```bash
 python3 tools/train_loop.py --run-dir runs/gpu \
-  --init-pth seeds/seed_gen0006.pth --init-gen 6 \
   --games-scale 4 --selfplay-procs 2
 ```
 
@@ -135,9 +134,10 @@ Key flags: `--games-scale` (games per generation and samples per epoch),
 `[--collapse-min-bwin, 1 − --collapse-min-bwin]` (default 0.08) for
 `--collapse-patience` consecutive generations (default 6; 0 disables), the loop
 rolls `<prefix>_latest.pt/.pth` back to the last milestone checkpoint before
-the drift began, records the event in `state.json`, and exits with code 3.
-Restarting refuses to continue until you pass `--clear-collapse`, so a
-collapsed run cannot silently burn compute.
+the drift began, quarantines shards from the collapsed streak out of the replay
+window, records the event in `state.json`, and exits with code 3. Restarting
+refuses to continue until you pass `--clear-collapse`, so a collapsed run
+cannot silently burn compute.
 
 Self-play and GTP search add a *dynamic* score utility,
 `0.3 · tanh((score − root_score) / 10)`, centered on the root's expected score
@@ -149,10 +149,10 @@ loss.
 
 ### Training on a Rented GPU
 
-`seeds/seed_gen0006.pth` is a small bootstrap checkpoint (4×48 net, 960
-self-play games). On a rented Linux GPU machine with a PyTorch **devel**
-CUDA image (the CUDA toolkit / `nvcc` is needed to build the engine against
-CUDA LibTorch):
+Fresh runs initialize a 4×48 network at Gen 0 automatically (pass `--init-pth`
+and `--init-gen` to seed from an existing `.pth` checkpoint instead). On a
+rented Linux GPU machine with a PyTorch **devel** CUDA image (the CUDA toolkit
+/ `nvcc` is needed to build the engine against CUDA LibTorch):
 
 ```bash
 git clone https://github.com/graceemlin/roost && cd roost

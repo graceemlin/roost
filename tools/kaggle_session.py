@@ -5,8 +5,8 @@ Kaggle notebooks give ~30 free GPU-hours/week (2x T4) in sessions of at most
 
   1. Restore: finds the newest ``roost_state.tar.gz`` under ``--input-root``
      (attach the previous run's notebook output as an input) and unpacks it
-     into the repo. With no prior state, training is seeded from
-     ``seeds/seed_gen0006.pth``.
+     into the repo. With no prior state, training starts fresh from random
+     Gen 0 weights.
   2. Train: runs ``tools/train_loop.py`` with a soft ``--max-hours`` budget
      (it stops cleanly between generations) and a hard wall-clock kill as a
      backstop. A killed generation is simply redone next session.
@@ -34,8 +34,6 @@ import time
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 CKPT_DIR = REPO_ROOT / "checkpoints"
 STATE_TARBALL = "roost_state.tar.gz"
-DEFAULT_SEED = REPO_ROOT / "seeds" / "seed_gen0006.pth"
-DEFAULT_SEED_GEN = 6
 # Replay shards kept in the tarball (largest curriculum window is 16 gens).
 KEEP_SHARDS = 16
 
@@ -72,7 +70,7 @@ def restore(input_root: pathlib.Path, run_dir: pathlib.Path) -> bool:
         sorted(input_root.rglob(STATE_TARBALL)) if input_root.exists() else []
     )
     if not candidates:
-        log(f"No {STATE_TARBALL} under {input_root}; starting from seed.")
+        log(f"No {STATE_TARBALL} under {input_root}; starting fresh Gen 0.")
         return False
     best = max(candidates, key=_tarball_gen)
     log(f"Restoring gen {_tarball_gen(best)} from {best}")
@@ -89,7 +87,6 @@ def train(
     prefix: str,
     hours: float,
     hard_hours: float,
-    restored: bool,
     extra: list[str],
 ) -> int:
     """Runs train_loop.py under a soft and a hard time budget."""
@@ -104,9 +101,6 @@ def train(
         "--max-hours",
         str(hours),
     ]
-    if not restored:
-        cmd += ["--init-pth", str(DEFAULT_SEED), "--init-gen"]
-        cmd += [str(DEFAULT_SEED_GEN)]
     cmd += extra
     log("Launching: " + " ".join(cmd))
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -216,13 +210,12 @@ def main() -> None:
     out_dir = pathlib.Path(args.output_dir)
     try:
         if not args.package_only:
-            restored = restore(pathlib.Path(args.input_root), run_dir)
+            restore(pathlib.Path(args.input_root), run_dir)
             rc = train(
                 run_dir,
                 args.prefix,
                 args.hours,
                 args.hard_hours,
-                restored,
                 args.extra,
             )
             log(f"Trainer exited with code {rc}.")

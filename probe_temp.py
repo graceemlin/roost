@@ -494,16 +494,24 @@ class PythonMctsProbeClient:
         return action_to_gtp_token(best_action), winrate, score_mean
 
 
+def _effective_swing(pt: ProbePoint) -> float:
+    """Returns effective coupon swing ``2 * baseline`` (or ``temperature``)."""
+    return 2.0 * pt.baseline if pt.num_coupons > 0 else pt.temperature
+
+
 def estimate_switch_temperature(points: list[ProbePoint], side: str) -> float:
     """Estimates temperature ``T*`` where ``side`` switches to ``COUPON``.
+
+    Brackets the switch using the effective stack swing ``2 * baseline`` at
+    each grid point so discrete odd-stack parity stays within ``+-step``.
 
     Args:
         points: Probe samples sorted by ascending ``temperature``.
         side: ``'b'`` for Black or ``'w'`` for White.
 
     Returns:
-        Midpoint between the highest board-play temperature and the next higher
-        coupon-play temperature (or the clamped endpoint if no switch occurs).
+        Midpoint between the effective swings of the highest board-play point
+        and the next higher coupon-play point (or the clamped endpoint).
 
     Raises:
         ValueError: If ``points`` is empty or ``side`` is invalid.
@@ -529,15 +537,20 @@ def estimate_switch_temperature(points: list[ProbePoint], side: str) -> float:
         return ordered[0].temperature
     if highest_board_idx == len(ordered) - 1:
         return ordered[-1].temperature
-    return 0.5 * (
-        ordered[highest_board_idx].temperature
-        + ordered[highest_board_idx + 1].temperature
+    return round(
+        0.5
+        * (
+            _effective_swing(ordered[highest_board_idx])
+            + _effective_swing(ordered[highest_board_idx + 1])
+        ),
+        6,
     )
 
 
 def estimate_wall_temperature(
     points: list[ProbePoint],
     tol: float = 1e-3,
+    min_open_pairs: int = 1,
 ) -> float:
     """Estimates CGT temperature from thermograph wall convergence.
 
@@ -549,14 +562,17 @@ def estimate_wall_temperature(
     Args:
         points: Probe samples across temperature ``T``.
         tol: Non-negative threshold above which walls are considered open.
+        min_open_pairs: Consecutive open pairs required before marking walls
+            open (values ``>= 2`` ignore isolated noise spikes on a mast).
 
     Returns:
-        Midpoint between the highest open-wall sample and the next higher
-        sample (or the clamped endpoint when walls are already closed at
-        ``t_min`` or remain open at ``t_max``).
+        Midpoint between the effective swings of the highest open-wall sample
+        and the next higher sample (or the clamped endpoint when walls are
+        already closed at ``t_min`` or remain open at ``t_max``).
 
     Raises:
-        ValueError: If ``points`` is empty or ``tol`` is invalid.
+        ValueError: If ``points`` is empty, ``tol`` is invalid, or
+            ``min_open_pairs < 1``.
     """
     if not points:
         raise ValueError(
@@ -564,23 +580,35 @@ def estimate_wall_temperature(
         )
     if not math.isfinite(tol) or tol < 0.0:
         raise ValueError(f"Invalid tolerance: {tol}.")
+    if min_open_pairs < 1:
+        raise ValueError(f"min_open_pairs must be >= 1, got {min_open_pairs}.")
     ordered = sorted(points, key=lambda pt: pt.temperature)
     if len(ordered) == 1:
         return ordered[0].temperature
     gaps = [pt.left_wall - pt.right_wall for pt in ordered]
 
     highest_open_idx = -1
+    open_run = 0
     for idx in range(len(ordered) - 1, 0, -1):
         if 0.5 * (gaps[idx] + gaps[idx - 1]) > tol:
-            odd_pre_switch = ordered[idx].num_coupons % 2 == 1 and not (
-                ordered[idx].black_took_coupon or ordered[idx].white_took_coupon
-            )
-            highest_open_idx = (
-                idx if (gaps[idx] > tol or odd_pre_switch) else idx - 1
-            )
-            break
+            open_run += 1
+            if open_run >= min_open_pairs:
+                top_idx = idx + min_open_pairs - 1
+                odd_pre_switch = ordered[top_idx].num_coupons % 2 == 1 and not (
+                    ordered[top_idx].black_took_coupon
+                    or ordered[top_idx].white_took_coupon
+                )
+                highest_open_idx = (
+                    top_idx
+                    if (gaps[top_idx] > tol or odd_pre_switch)
+                    else top_idx - 1
+                )
+                break
+        else:
+            open_run = 0
     if (
         highest_open_idx == -1
+        and min_open_pairs == 1
         and gaps[0] > tol
         and not (ordered[0].black_took_coupon and ordered[0].white_took_coupon)
     ):
@@ -590,9 +618,13 @@ def estimate_wall_temperature(
         return ordered[0].temperature
     if highest_open_idx == len(ordered) - 1:
         return ordered[-1].temperature
-    return 0.5 * (
-        ordered[highest_open_idx].temperature
-        + ordered[highest_open_idx + 1].temperature
+    return round(
+        0.5
+        * (
+            _effective_swing(ordered[highest_open_idx])
+            + _effective_swing(ordered[highest_open_idx + 1])
+        ),
+        6,
     )
 
 
@@ -620,6 +652,7 @@ def sweep_thermograph(
     t_max: float = 12.0,
     step: float = 0.5,
     wall_tol: float = 1e-3,
+    wall_min_open_pairs: int = 1,
 ) -> ThermographResult:
     """Sweeps stack height ``T`` to estimate temperature and thermograph walls.
 
@@ -642,6 +675,8 @@ def sweep_thermograph(
         t_max: Maximum starting stack height (``>= t_min``).
         step: Coupon decrement ``delta > 0`` (default ``0.5``).
         wall_tol: Wall-gap tolerance passed to ``estimate_wall_temperature``.
+        wall_min_open_pairs: Consecutive open pairs required to mark walls
+            open in ``estimate_wall_temperature``.
 
     Returns:
         ``ThermographResult`` containing all probe points, Black/White switch
@@ -649,16 +684,27 @@ def sweep_thermograph(
         wall-convergence temperature.
 
     Raises:
-        ValueError: If ``komi``, temperature range, ``step``, or ``wall_tol``
-            is invalid.
+        ValueError: If ``komi``, temperature range, ``step``, ``wall_tol``, or
+            ``wall_min_open_pairs`` is invalid, or if ``t_max / step`` exceeds
+            ``MAX_COUPONS - 1`` (leaving room for a turn-flip dummy coupon).
     """
     if not math.isfinite(komi):
         raise ValueError(f"komi must be finite, got {komi}.")
     if not math.isfinite(wall_tol) or wall_tol < 0.0:
         raise ValueError(f"Invalid wall_tol: {wall_tol}.")
+    if wall_min_open_pairs < 1:
+        raise ValueError(
+            f"wall_min_open_pairs must be >= 1, got {wall_min_open_pairs}."
+        )
     _validate_temp_range(t_min, t_max, step)
     k_start = round(t_min / step)
     k_end = round(t_max / step)
+    if k_end > macros.MAX_COUPONS - 1:
+        raise ValueError(
+            f"Stack count {k_end} for t_max={t_max}, step={step} exceeds "
+            f"MAX_COUPONS - 1 = {macros.MAX_COUPONS - 1} needed for "
+            "both-side turn-flip probing."
+        )
     points: list[ProbePoint] = []
     for k in range(k_start, k_end + 1):
         temp = round(k * step, 6)
@@ -687,7 +733,9 @@ def sweep_thermograph(
 
     b_temp = estimate_switch_temperature(points, "b")
     w_temp = estimate_switch_temperature(points, "w")
-    wall_temp = estimate_wall_temperature(points, tol=wall_tol)
+    wall_temp = estimate_wall_temperature(
+        points, tol=wall_tol, min_open_pairs=wall_min_open_pairs
+    )
     mast = points[-1]
     mean_val = 0.5 * (mast.left_wall + mast.right_wall)
     return ThermographResult(
@@ -711,9 +759,12 @@ def binary_search_temperature(
 ) -> float:
     """Binary-searches the discrete stack grid for ``side_to_move``'s ``T*``.
 
-    Assumes taking ``COUPON`` is monotonic in stack height ``T`` (once
-    ``COUPON`` is preferred at ``T``, it remains preferred for higher ``T``).
-    For noisy evaluators or non-monotonic win-rate utilities, prefer
+    Assumes taking ``COUPON`` is monotonic in stack height ``T`` (when
+    ``COUPON`` is preferred at ``T``, it stays preferred for higher ``T``).
+    On the uniform stack grid, the effective-swing midpoint
+    ``0.5 * (2 * base(lo) + 2 * base(hi))`` simplifies to ``hi * step``,
+    which keeps odd-stack parity error within ``+-step``. For noisy
+    evaluators or non-monotonic win-rate utilities, prefer
     ``sweep_thermograph`` with a score-only engine.
 
     Args:
@@ -726,7 +777,7 @@ def binary_search_temperature(
         step: Coupon stack step size ``delta > 0``.
 
     Returns:
-        Estimated switching temperature ``T*`` within ``+-step/2``.
+        Estimated switching temperature ``T*`` within ``+-step``.
 
     Raises:
         ValueError: If ``komi``, range, or ``step`` is invalid.
@@ -739,6 +790,7 @@ def binary_search_temperature(
     hi = round(t_max / step)
 
     def _takes_coupon(grid_idx: int) -> bool:
+        """Returns True if ``evaluator`` chooses COUPON at ``grid_idx``."""
         if grid_idx <= 0:
             return False
         cfg = build_stack_for_temperature(round(grid_idx * step, 6), step=step)
@@ -756,7 +808,8 @@ def binary_search_temperature(
             hi = mid
         else:
             lo = mid
-    return round(0.5 * (lo + hi) * step, 6)
+    # On the uniform grid, 0.5 * (2 * base(lo) + 2 * base(hi)) == hi * step.
+    return round(hi * step, 6)
 
 
 def parse_move_list(moves_str: str) -> list[tuple[str, str]]:
@@ -798,6 +851,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--t-min", type=float, default=0.0)
     parser.add_argument("--t-max", type=float, default=15.0)
     parser.add_argument("--step", type=float, default=0.5)
+    parser.add_argument(
+        "--wall-tol",
+        type=float,
+        default=1e-3,
+        help="Wall-gap threshold for estimate_wall_temperature (default 1e-3).",
+    )
+    parser.add_argument(
+        "--wall-min-open-pairs",
+        type=int,
+        default=1,
+        help="Consecutive open wall pairs needed to ignore mast noise.",
+    )
     parser.add_argument(
         "--binary-search",
         action="store_true",
@@ -862,6 +927,8 @@ def main(argv: list[str] | None = None) -> None:
             t_min=args.t_min,
             t_max=args.t_max,
             step=args.step,
+            wall_tol=args.wall_tol,
+            wall_min_open_pairs=args.wall_min_open_pairs,
         )
         if args.as_json:
             print(json.dumps(dataclasses.asdict(result), indent=2))

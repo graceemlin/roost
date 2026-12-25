@@ -502,8 +502,31 @@ class MCTSPlayer(player.Player):
         return to_action(best_idx, state.turn)
 
 
+_UNIFORM_PRIORS = np.full(
+    (macros.NUM_ACTIONS,), 1.0 / macros.NUM_ACTIONS, dtype=np.float32
+)
+_UNIFORM_PRIORS.setflags(write=False)
+
+
+def _stack_baseline(
+    top_coupon: float, coupon_step: float, num_coupons: int
+) -> float:
+    """Computes exact alternating-sum value of an arithmetic coupon stack."""
+    total = 0.0
+    cur = top_coupon
+    sign = 1.0
+    for _ in range(num_coupons):
+        total += sign * cur
+        cur = max(0.0, cur - coupon_step)
+        sign = -sign
+    return total
+
+
 def simple_mcts_evaluation(state: game.Game) -> tuple[Any, float, float]:
     """Uniform-prior heuristic evaluator returning (priors, win, score_mean).
+
+    Includes the alternating-sum coupon stack baseline so mixed-depth subtrees
+    stay consistent with the remaining-score target.
 
     Args:
         state: Game state to evaluate.
@@ -511,18 +534,20 @@ def simple_mcts_evaluation(state: game.Game) -> tuple[Any, float, float]:
     Returns:
         Tuple of ``(uniform_priors, win_estimate, remaining_score_normalized)``.
     """
-    priors = np.full(
-        (macros.NUM_ACTIONS,), 1.0 / macros.NUM_ACTIONS, dtype=np.float32
-    )
-    remaining_score = (
-        state.score() - (state.coupon_score_diff - state.komi)
-    ) / macros.SCORE_SCALE
+    score = state.score()
+    area_diff = score - (state.coupon_score_diff - state.komi)
     if state.done:
+        remaining_score = area_diff / macros.SCORE_SCALE
         if state.winner == macros.BLACK:
-            return priors, 1.0, float(remaining_score)
+            return _UNIFORM_PRIORS, 1.0, float(remaining_score)
         if state.winner == macros.WHITE:
-            return priors, -1.0, float(remaining_score)
-        return priors, 0.0, float(remaining_score)
+            return _UNIFORM_PRIORS, -1.0, float(remaining_score)
+        return _UNIFORM_PRIORS, 0.0, float(remaining_score)
+    base = _stack_baseline(
+        state.top_coupon, state.coupon_step, state.remaining_coupons
+    )
+    rem_stack = base if state.turn == macros.BLACK else -base
+    remaining_score = (area_diff + rem_stack) / macros.SCORE_SCALE
     denom = float(state.board_size * state.board_size) + abs(state.komi) + 1.0
-    win_est = max(-1.0, min(1.0, state.score() / denom))
-    return priors, float(win_est), float(remaining_score)
+    win_est = max(-1.0, min(1.0, (score + rem_stack) / denom))
+    return _UNIFORM_PRIORS, float(win_est), float(remaining_score)

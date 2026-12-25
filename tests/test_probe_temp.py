@@ -157,10 +157,10 @@ def test_thermograph_asymmetric_gote_and_black_sente_exact_math() -> None:
     gote_res = probe_temp.sweep_thermograph(
         gote_oracle, [], komi=0.0, t_min=0.0, t_max=8.0, step=0.5
     )
-    assert gote_res.black_temperature == pytest.approx(4.75, abs=0.5)
-    assert gote_res.white_temperature == pytest.approx(4.75, abs=0.5)
-    assert gote_res.estimated_temperature == pytest.approx(4.75, abs=0.5)
-    assert gote_res.wall_temperature == pytest.approx(4.75)
+    assert gote_res.black_temperature == pytest.approx(5.0, abs=0.5)
+    assert gote_res.white_temperature == pytest.approx(5.0, abs=0.5)
+    assert gote_res.estimated_temperature == pytest.approx(5.0, abs=0.5)
+    assert gote_res.wall_temperature == pytest.approx(5.0)
     assert gote_res.mean_value == pytest.approx(5.0, abs=1e-6)
 
     by_t = {pt.temperature: pt for pt in gote_res.points}
@@ -317,9 +317,9 @@ def test_thermograph_sente_indifference_double_sente_and_nongrid_wall() -> None:
         tied_sente_oracle, [], komi=0.0, t_min=0.0, t_max=12.0, step=0.5
     )
     assert sente_res.black_temperature == pytest.approx(12.0)
-    assert sente_res.white_temperature == pytest.approx(5.75)
-    assert sente_res.estimated_temperature == pytest.approx(5.75)
-    assert sente_res.wall_temperature == pytest.approx(5.75)
+    assert sente_res.white_temperature == pytest.approx(6.0)
+    assert sente_res.estimated_temperature == pytest.approx(6.0)
+    assert sente_res.wall_temperature == pytest.approx(6.0)
     assert sente_res.mean_value == pytest.approx(6.0)
 
     # 2. Zero-temperature double sente G = {{+20 | 0} | {0 | -20}}: both sides
@@ -345,14 +345,14 @@ def test_thermograph_sente_indifference_double_sente_and_nongrid_wall() -> None:
     assert ds_res.mean_value == pytest.approx(0.0)
 
     # 3. Non-grid and just-below-even gotes solved by exact backward induction:
-    # {+10.9|0} (T*=5.45 -> 5.25), {+10.0|0.02} (T*=4.99 -> 4.75),
-    # and {+9.5|0} (T*=4.75 -> 4.75) all stay within <= step/2.
+    # {+10.9|0} (T*=5.45 -> 5.5), {+10.0|0.02} (T*=4.99 -> 5.0),
+    # and {+9.5|0} (T*=4.75 -> 5.0) all stay within <= step/2.
     step = 0.5
     max_k = 16
     for left_val, right_val, expected_t in (
-        (10.9, 0.0, 5.25),
-        (10.0, 0.02, 4.75),
-        (9.5, 0.0, 4.75),
+        (10.9, 0.0, 5.5),
+        (10.0, 0.02, 5.0),
+        (9.5, 0.0, 5.0),
     ):
         exact_vl: dict[int, tuple[str, float]] = {0: ("D4", left_val)}
         exact_vr: dict[int, tuple[str, float]] = {0: ("D4", right_val)}
@@ -426,12 +426,12 @@ def test_wall_temp_clean_closure_validation_and_gtp_early_exit() -> None:
     res_full = probe_temp.sweep_thermograph(
         sente_61_oracle, [], komi=0.0, t_min=0.0, t_max=10.0, step=0.5
     )
-    assert res_full.wall_temperature == pytest.approx(6.25)
+    assert res_full.wall_temperature == pytest.approx(6.5)
     # Ending right at the closed point T=6.5 must NOT falsely clamp to 6.5.
     res_edge = probe_temp.sweep_thermograph(
         sente_61_oracle, [], komi=0.0, t_min=0.0, t_max=6.5, step=0.5
     )
-    assert res_edge.wall_temperature == pytest.approx(6.25)
+    assert res_edge.wall_temperature == pytest.approx(6.5)
 
     # 2. 2-point and non-uniform-grid clean closures bracket the open point.
     def _pt(temp: float, left: float, right: float) -> probe_temp.ProbePoint:
@@ -638,8 +638,120 @@ def test_gtp_coordinate_roundtrip_and_cli_parsing() -> None:
         ("w", "E5"),
     ]
     parsed = probe_temp.build_arg_parser().parse_args(
-        ["--engine-cmd", "./roost gtp m.pt 100", "--t-max", "10", "--json"]
+        [
+            "--engine-cmd",
+            "./roost gtp m.pt 100",
+            "--t-max",
+            "10",
+            "--wall-tol",
+            "0.05",
+            "--wall-min-open-pairs",
+            "2",
+            "--json",
+        ]
     )
     assert parsed.engine_cmd == "./roost gtp m.pt 100"
     assert parsed.t_max == pytest.approx(10.0)
+    assert parsed.wall_tol == pytest.approx(0.05)
+    assert parsed.wall_min_open_pairs == 2
     assert parsed.as_json is True
+
+
+def test_single_sente_parity_bracket_noisy_mast_and_max_coupons_guard() -> None:
+    """Checks single-sente <= step bound, noisy mast handling, and max_k."""
+    # 1. Exact backward induction on single sente {{+20 | +4.99} | 0} (T*=4.99):
+    # effective swing bracket [2*base(8), 2*base(9)] = [4.0, 5.0] -> 4.50,
+    # keeping error within +-step (= 0.50).
+    step = 0.5
+    max_k = 20
+    inner_vl: dict[int, tuple[str, float]] = {0: ("D6", 20.0)}
+    inner_vr: dict[int, tuple[str, float]] = {0: ("D6", 4.99)}
+    for k in range(1, max_k + 1):
+        top = round(k * step, 6)
+        base = probe_temp.stack_baseline(top, step, k)
+        b_b, b_c = 20.0 - base, top + inner_vr[k - 1][1]
+        inner_vl[k] = ("D6", b_b) if b_b > b_c else ("COUPON", b_c)
+        w_b, w_c = 4.99 + base, -top + inner_vl[k - 1][1]
+        inner_vr[k] = ("D6", w_b) if w_b < w_c else ("COUPON", w_c)
+
+    vl: dict[int, tuple[str, float]] = {0: ("D6", inner_vr[0][1])}
+    vr: dict[int, tuple[str, float]] = {0: ("D6", 0.0)}
+    for k in range(1, max_k + 1):
+        top = round(k * step, 6)
+        base = probe_temp.stack_baseline(top, step, k)
+        b_b, b_c = inner_vr[k][1], top + vr[k - 1][1]
+        vl[k] = ("D6", b_b) if b_b > b_c else ("COUPON", b_c)
+        w_b, w_c = 0.0 + base, -top + vl[k - 1][1]
+        vr[k] = ("D6", w_b) if w_b < w_c else ("COUPON", w_c)
+
+    def _sente_499(
+        unused_moves: list[tuple[str, str]],
+        unused_komi: float,
+        cfg: game.CouponConfig,
+        side: str,
+    ) -> tuple[str, float, float]:
+        del unused_moves, unused_komi
+        mv, sc = (vl if side == "b" else vr)[cfg.num_coupons]
+        return mv, 0.5, sc
+
+    res = probe_temp.sweep_thermograph(
+        _sente_499, [], komi=0.0, t_min=0.0, t_max=10.0, step=step
+    )
+    assert res.estimated_temperature == pytest.approx(4.5)
+    assert res.wall_temperature == pytest.approx(4.5)
+    assert abs(res.estimated_temperature - 4.99) <= step
+    bs_w = probe_temp.binary_search_temperature(
+        _sente_499,
+        [],
+        komi=0.0,
+        side_to_move="w",
+        t_min=0.0,
+        t_max=10.0,
+        step=step,
+    )
+    assert bs_w == pytest.approx(4.5)
+
+    # 2. Isolated +0.003 noise spike at t_max is ignored with tol=0.01 or
+    # min_open_pairs=2.
+    noisy = list(res.points)
+    last = noisy[-1]
+    noisy[-1] = probe_temp.ProbePoint(
+        temperature=last.temperature,
+        top_coupon=last.top_coupon,
+        num_coupons=last.num_coupons,
+        baseline=last.baseline,
+        black_move=last.black_move,
+        white_move=last.white_move,
+        black_score_raw=last.black_score_raw + 0.003,
+        white_score_raw=last.white_score_raw,
+        left_wall=last.left_wall + 0.003,
+        right_wall=last.right_wall,
+        black_took_coupon=last.black_took_coupon,
+        white_took_coupon=last.white_took_coupon,
+    )
+    assert probe_temp.estimate_wall_temperature(
+        noisy, tol=0.01
+    ) == pytest.approx(4.5)
+    assert probe_temp.estimate_wall_temperature(
+        noisy, tol=1e-3, min_open_pairs=2
+    ) == pytest.approx(4.5)
+
+    # 3. sweep_thermograph rejects t_max exceeding MAX_COUPONS - 1 upfront.
+    calls = 0
+
+    def _counting_eval(
+        unused_moves: list[tuple[str, str]],
+        unused_komi: float,
+        unused_cfg: game.CouponConfig,
+        unused_side: str,
+    ) -> tuple[str, float, float]:
+        nonlocal calls
+        del unused_moves, unused_komi, unused_cfg, unused_side
+        calls += 1
+        return "COUPON", 0.5, 0.0
+
+    with pytest.raises(ValueError, match="MAX_COUPONS - 1"):
+        probe_temp.sweep_thermograph(
+            _counting_eval, [], t_min=0.0, t_max=32.0, step=0.5
+        )
+    assert calls == 0

@@ -805,3 +805,32 @@ def test_terminal_pass_utility_zero_clone_and_exact_parity(
                 assert score_calls == 1
                 assert state.done is False
                 assert state.passes == 1
+
+
+def test_simple_mcts_evaluation_baseline_single_score_and_readonly_priors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies stack baseline, single score() call, and shared priors."""
+    cfg = game.CouponConfig(top_coupon=6.0, coupon_step=0.5, num_coupons=12)
+    state = game.Game(board_size=9, komi=7.5, gui=False, coupon_config=cfg)
+    calls = 0
+    orig_score = state.score
+
+    def _counting_score() -> float:
+        nonlocal calls
+        calls += 1
+        return float(orig_score())
+
+    monkeypatch.setattr(state, "score", _counting_score)
+    priors_b, _, score_b = mcts_player.simple_mcts_evaluation(state)
+    assert calls == 1
+    assert priors_b.flags.writeable is False
+    # Black to move on even stack T=6 -> baseline = +3.0 -> +3.0 / 20.0.
+    assert score_b == pytest.approx(3.0 / macros.SCORE_SCALE)
+
+    # After Black takes top coupon 6.0, White faces 11 coupons (top 5.5,
+    # baseline = 3.0) so White's remaining stack baseline is -3.0.
+    state.move(game.Action(macros.BLACK, macros.COUPON))
+    priors_w, _, score_w = mcts_player.simple_mcts_evaluation(state)
+    assert priors_w is priors_b
+    assert score_w == pytest.approx(-3.0 / macros.SCORE_SCALE)

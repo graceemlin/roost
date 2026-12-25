@@ -201,9 +201,9 @@ def test_probe_current_temperature_and_coupon_history_guard() -> None:
 
     session.play_human_and_reply("E5")
     temp = session.probe_current_temperature(t_min=0.0, t_max=8.0, step=0.5)
-    assert temp["black_temperature"] == pytest.approx(3.75)
-    assert temp["white_temperature"] == pytest.approx(3.75)
-    assert temp["estimated_temperature"] == pytest.approx(3.75)
+    assert temp["black_temperature"] == pytest.approx(4.0)
+    assert temp["white_temperature"] == pytest.approx(4.0)
+    assert temp["estimated_temperature"] == pytest.approx(4.0)
     # After probing, GTP must be resynced to the live moves.
     assert fake_gtp.commands[-2:] == ["play b E5", "play w D4"]
 

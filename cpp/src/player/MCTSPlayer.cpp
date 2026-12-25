@@ -1,16 +1,19 @@
 #include "player/MCTSPlayer.h"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <memory>
-#include <numeric>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -21,6 +24,9 @@
 #include "player/MCTS_defs.h"
 
 namespace {
+
+static_assert(std::is_trivially_copyable_v<MCTSPlayer::StateKey>);
+static_assert(game::kBoardSize <= 127);
 
 int CountBoardStones(const game::GameState& state) {
   const game::Color* board = state.get_board(0);
@@ -34,6 +40,36 @@ int CountBoardStones(const game::GameState& state) {
 }
 
 }  // namespace
+
+MCTSPlayer::StateKey MCTSPlayer::MakeStateKey(const game::GameState& state) {
+  StateKey key;
+  key.cached_hash = state.hash();
+  key.done = state.done();
+  // Black starts at turn 0 and every move flips turn_ by one ply.
+  if (key.done) {
+    key.turn = (state.get_num_turns() % 2 == 0) ? game::Color::kBlack
+                                                : game::Color::kWhite;
+    key.winner = state.winner();
+  } else {
+    key.turn = state.get_turn();
+    key.winner = game::Color::kEmpty;
+  }
+  key.passes = state.get_passes();
+  key.remaining_coupons = state.get_remaining_coupons();
+  key.pass_legal = key.remaining_coupons <= 0 || state.get_top_coupon() <= 0.0f;
+  const std::pair<int, int> ko = state.get_ko_point();
+  key.ko_row = static_cast<std::int8_t>(ko.first);
+  key.ko_col = static_cast<std::int8_t>(ko.second);
+  if (key.remaining_coupons > 0) {
+    key.top_coupon_millis = game::QuantizeMillis(state.get_top_coupon());
+    key.coupon_step_millis = game::QuantizeMillis(state.get_coupon_step());
+  }
+  key.coupon_score_diff_millis =
+      game::QuantizeMillis(state.get_coupon_score_diff());
+  key.komi_millis = game::QuantizeMillis(state.get_komi());
+  std::copy_n(state.get_board(0), game::kNumBoardPoints, key.board.begin());
+  return key;
+}
 
 MCTSPlayer::MCTSPlayer(std::shared_ptr<Evaluator> evaluator, int playouts,
                        bool eval_mode, bool use_pcr, int pcr_small, int pcr_big,
@@ -90,21 +126,29 @@ float MCTSPlayer::SearchUtility(float win_value,
   return utility;
 }
 
-std::vector<int> MCTSPlayer::GetSearchActions(
-    const game::GameState& state) const {
-  const std::vector<int>& legal = *state.get_legal_action_indexes();
-  if (min_pass_stones_ <= 0 || legal.size() <= 1 ||
-      CountBoardStones(state) >= min_pass_stones_) {
-    return legal;
+std::span<const int> MCTSPlayer::GetSearchActions(
+    const game::GameState& state,
+    std::array<int, game::kNumActions>* scratch) const {
+  assert(scratch != nullptr);
+  const std::vector<int>* legal = state.get_legal_action_indexes();
+  if (legal == nullptr) {
+    return {};
   }
-  std::vector<int> filtered;
-  filtered.reserve(legal.size());
-  for (const int idx : legal) {
+  assert(legal->size() <= scratch->size());
+  if (min_pass_stones_ <= 0 || legal->size() <= 1 ||
+      CountBoardStones(state) >= min_pass_stones_) {
+    return *legal;
+  }
+  std::size_t count = 0;
+  for (const int idx : *legal) {
     if (idx != game::kPassActionIndex) {
-      filtered.push_back(idx);
+      (*scratch)[count++] = idx;
     }
   }
-  return filtered.empty() ? legal : filtered;
+  if (count == 0) {
+    return *legal;
+  }
+  return {scratch->data(), count};
 }
 
 game::Action MCTSPlayer::get_move(game::GameState state,
@@ -112,13 +156,22 @@ game::Action MCTSPlayer::get_move(game::GameState state,
   if (state.done()) {
     throw std::logic_error("get_move called on finished game");
   }
-  // Expand the root first (if new) so the dynamic score-utility center can be
-  // frozen at the root's expected score before any child selection happens.
-  const bool fresh_root = !map_.contains(state);
+  // Expand a new root first so score_center_ freezes at the root's expected
+  // score before child selection starts.
+  const StateKey root_key = MakeStateKey(state);
+  auto root_it = map_.find(root_key);
+  const bool fresh_root = (root_it == map_.end());
   if (fresh_root) {
     Visit(state);
+    root_it = map_.find(root_key);
+    if (root_it == map_.end()) {
+      throw std::logic_error("map_ does not contain root state");
+    }
   }
-  score_center_ = map_.at(state).mean_score;
+  // C++20 std::unordered_map keeps element references valid across inserts,
+  // rehashes, and erasures of other keys. Never use root_it after this line.
+  const MCTSNode& root = root_it->second;
+  score_center_ = root.mean_score;
   if (!fresh_root) {
     Visit(state);
   }
@@ -144,12 +197,9 @@ game::Action MCTSPlayer::get_move(game::GameState state,
     }
   }
 
-  const auto root_it = map_.find(state);
-  if (root_it == map_.end()) {
-    throw std::logic_error("map_ does not contain root state");
-  }
-  const MCTSNode& root = root_it->second;
-  const std::vector<int> legal_actions = GetSearchActions(state);
+  std::array<int, game::kNumActions> action_scratch;
+  const std::span<const int> legal_actions =
+      GetSearchActions(state, &action_scratch);
 
   if (playout_log != nullptr) {
     *playout_log = "C[";
@@ -162,27 +212,26 @@ game::Action MCTSPlayer::get_move(game::GameState state,
     *playout_log += "]\n";
   }
 
-  // Prune strictly older turns while always preserving the active root even if
-  // it transposed to a cached key originally inserted at an earlier turn.
-  std::erase_if(map_, [&state](const auto& item) {
-    const auto& [map_state, info] = item;
-    return !(map_state == state) &&
-           map_state.get_num_turns() < state.get_num_turns();
+  // Prune older turns while keeping the active root, even when it transposed
+  // to a cached key inserted at an earlier turn.
+  const int root_turn = state.get_num_turns();
+  std::erase_if(map_, [&root_key, root_turn](const auto& item) {
+    const auto& [key, info] = item;
+    return !(key == root_key) && info.inserted_turn < root_turn;
   });
 
-  const MCTSNode& pruned_root = map_.at(state);
   constexpr int kMaxPolicyIdx = game::kNumActions - 1;
   if (!eval_mode_ && state.get_num_turns() < kTemp0MoveNumTrain) {
     int total_visits = 0;
     for (const int legal_idx : legal_actions) {
-      total_visits += pruned_root.visit_counts[legal_idx];
+      total_visits += root.visit_counts[legal_idx];
     }
     if (total_visits > 0) {
       std::uniform_int_distribution<> dist(1, total_visits);
       const int vis_num = dist(gen_);
       int counter = 0;
       for (const int legal_idx : legal_actions) {
-        counter += pruned_root.visit_counts[legal_idx];
+        counter += root.visit_counts[legal_idx];
         if (counter >= vis_num) {
           assert(0 <= legal_idx && legal_idx <= kMaxPolicyIdx);
           return {state.get_turn(), legal_idx};
@@ -196,11 +245,11 @@ game::Action MCTSPlayer::get_move(game::GameState state,
   int max_visits = -1;
   float best_tie = -std::numeric_limits<float>::infinity();
   for (const int legal_idx : legal_actions) {
-    const int visits = pruned_root.visit_counts[legal_idx];
-    const float tie_score =
-        visits > 0 ? sign * SearchUtility(pruned_root.q_win[legal_idx],
-                                          pruned_root.q_score[legal_idx])
-                   : pruned_root.priors[legal_idx];
+    const int visits = root.visit_counts[legal_idx];
+    const float tie_score = visits > 0
+                                ? sign * SearchUtility(root.q_win[legal_idx],
+                                                       root.q_score[legal_idx])
+                                : root.priors[legal_idx];
     if (visits > max_visits || (visits == max_visits && tie_score > best_tie)) {
       best_action_idx = legal_idx;
       max_visits = visits;
@@ -218,7 +267,7 @@ game::Action MCTSPlayer::get_move(game::GameState state) {
 }
 
 float MCTSPlayer::get_wr(game::GameState state) {
-  const auto it = map_.find(state);
+  const auto it = map_.find(MakeStateKey(state));
   if (it == map_.end()) {
     return 0.5f;
   }
@@ -226,7 +275,7 @@ float MCTSPlayer::get_wr(game::GameState state) {
 }
 
 float MCTSPlayer::get_score_mean(game::GameState state) {
-  const auto it = map_.find(state);
+  const auto it = map_.find(MakeStateKey(state));
   if (it == map_.end()) {
     return 0.0f;
   }
@@ -250,8 +299,12 @@ MCTSPlayer::BackupResult MCTSPlayer::Visit(const game::GameState& state,
   }
 
   constexpr auto kPolicySize = static_cast<std::size_t>(game::kNumActions);
-  const std::vector<int> legal_actions = GetSearchActions(state);
-  if (!map_.contains(state)) {
+  std::array<int, game::kNumActions> action_scratch;
+  const std::span<const int> legal_actions =
+      GetSearchActions(state, &action_scratch);
+  const StateKey key = MakeStateKey(state);
+  const auto it = map_.find(key);
+  if (it == map_.end()) {
     const auto start = std::chrono::steady_clock::now();
     const Evaluator::Evaluation eval = evaluator_->Evaluate(state);
     const auto end = std::chrono::steady_clock::now();
@@ -304,20 +357,25 @@ MCTSPlayer::BackupResult MCTSPlayer::Visit(const game::GameState& state,
     node.mean_score = total_score;
     node.nn_win = eval.value;
     node.nn_score = total_score;
-    map_.emplace(state, node);
+    node.inserted_turn = state.get_num_turns();
+    map_.try_emplace(key, node);
     return {eval.value, total_score};
   }
 
+  // Rely on C++20 node-based std::unordered_map reference stability: recursive
+  // Visit calls only insert (may rehash and invalidate `it`) and never erase,
+  // so `node` remains valid across recursion. Never dereference `it` after this
+  // line.
+  MCTSNode& node = it->second;
+
   // Guard against rare multi-ply board cycles (e.g., triple ko) in the
-  // transposition table where GameState::operator== ignores turns_.
+  // transposition table where StateKey equality ignores turns_.
   if (depth >= game::kMaxGameLength) {
-    const MCTSNode& cycle_node = map_.at(state);
-    return {cycle_node.mean_win, cycle_node.mean_score};
+    return {node.mean_win, node.mean_score};
   }
 
   int best_action_idx = -1;
   {
-    const MCTSNode& node = map_.at(state);
     float max_u = -std::numeric_limits<float>::infinity();
     const float sqrt_term = std::sqrt(static_cast<float>(node.total_visits));
     float explored_p = 0.0f;
@@ -350,18 +408,17 @@ MCTSPlayer::BackupResult MCTSPlayer::Visit(const game::GameState& state,
                  SearchUtility(node.q_win[legal_idx], node.q_score[legal_idx]);
       } else if (legal_idx == game::kPassActionIndex &&
                  state.get_passes() >= 1) {
-        // A second consecutive pass ends the game: value it exactly from the
-        // terminal score rather than the FPU guess, so the side to move sees
-        // "if I pass now I win/lose by X" before its first visit.
-        game::GameState terminal = state;
-        terminal.move(game::Action(state.get_turn(), legal_idx));
+        // A second consecutive pass ends the game without changing the board,
+        // coupon diff, or komi: value it directly from state.score() rather
+        // than cloning GameState or falling back to FPU.
+        const float terminal_score = state.score();
         float terminal_win = 0.0f;
-        if (terminal.winner() == game::Color::kBlack) {
+        if (terminal_score > game::kScoreWinEps) {
           terminal_win = 1.0f;
-        } else if (terminal.winner() == game::Color::kWhite) {
+        } else if (terminal_score < -game::kScoreWinEps) {
           terminal_win = -1.0f;
         }
-        q_term = sign * SearchUtility(terminal_win, terminal.score());
+        q_term = sign * SearchUtility(terminal_win, terminal_score);
       }
       const float u =
           q_term + kMctsCpuct * node.priors[legal_idx] * sqrt_term /
@@ -380,8 +437,6 @@ MCTSPlayer::BackupResult MCTSPlayer::Visit(const game::GameState& state,
   state_copy.move(game::Action(state.get_turn(), best_action_idx));
   const BackupResult result = Visit(state_copy, depth + 1);
 
-  // Re-fetch node after recursion so map_ rehash cannot invalidate references.
-  MCTSNode& node = map_.at(state);
   const int old_edge_n = node.visit_counts[best_action_idx];
   node.q_win[best_action_idx] =
       (node.q_win[best_action_idx] * static_cast<float>(old_edge_n) +
@@ -408,12 +463,14 @@ void MCTSPlayer::ApplyDirichletNoise(const game::GameState& state) {
   if (state.done()) {
     return;
   }
-  const auto it = map_.find(state);
+  const auto it = map_.find(MakeStateKey(state));
   if (it == map_.end()) {
     return;
   }
   MCTSNode& node = it->second;
-  const std::vector<int> legal_actions = GetSearchActions(state);
+  std::array<int, game::kNumActions> action_scratch;
+  const std::span<const int> legal_actions =
+      GetSearchActions(state, &action_scratch);
   const std::size_t num_values = legal_actions.size();
   if (num_values == 0) {
     return;

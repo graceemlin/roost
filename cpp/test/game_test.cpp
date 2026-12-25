@@ -10,9 +10,11 @@
 #include <limits>
 #include <memory>
 #include <random>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -2164,6 +2166,433 @@ TEST(GameTest, FlatGameStateBitForBitParityWithReference) {
   EXPECT_TRUE(max_state.done());
   EXPECT_EQ(max_state.get_ko_point(), std::pair(-1, -1));
   EXPECT_EQ(max_state.get_legal_action_indexes(), nullptr);
+}
+
+TEST(GameTest, MctsStateKeyMatchesGameStateEqualityAndHash) {
+  static_assert(std::is_trivially_copyable_v<MCTSPlayer::StateKey>);
+  EXPECT_LE(sizeof(MCTSPlayer::StateKey), 144U);
+
+  auto zobrist =
+      std::make_shared<Zobrist>(game::kBoardSize * game::kBoardSize * 2 + 1);
+
+  // Build representative states across normal Go, transpositions with
+  // different turn counts, simple ko, EnvGo coupons, pass_legal edge cases,
+  // and done().
+  std::vector<game::GameState> states;
+  states.emplace_back(7.5f, game::CouponConfig{}, zobrist);  // 0: base empty
+  states.emplace_back(6.5f, game::CouponConfig{}, zobrist);  // 1: diff komi
+
+  // 2 & 3: identical position reached at turn 4 vs turn 6 (ignores turns_).
+  game::GameState short_line(0.0f, game::CouponConfig{}, zobrist);
+  short_line.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 3, 3));
+  short_line.move(
+      game::Action(game::Color::kWhite, game::ActionType::kPlay, 4, 4));
+  short_line.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 5, 5));
+  short_line.move(
+      game::Action(game::Color::kWhite, game::ActionType::kPlay, 6, 6));
+  game::GameState long_line(0.0f, game::CouponConfig{}, zobrist);
+  long_line.move(game::Action(game::Color::kBlack, game::ActionType::kPass));
+  long_line.move(
+      game::Action(game::Color::kWhite, game::ActionType::kPlay, 4, 4));
+  long_line.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 3, 3));
+  long_line.move(game::Action(game::Color::kWhite, game::ActionType::kPass));
+  long_line.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 5, 5));
+  long_line.move(
+      game::Action(game::Color::kWhite, game::ActionType::kPlay, 6, 6));
+  ASSERT_NE(short_line.get_num_turns(), long_line.get_num_turns());
+  states.push_back(short_line);
+  states.push_back(long_line);
+
+  // 4: one pass (passes_ == 1, White to move).
+  game::GameState one_pass(7.5f, game::CouponConfig{}, zobrist);
+  one_pass.move(game::Action(game::Color::kBlack, game::ActionType::kPass));
+  states.push_back(one_pass);
+
+  // 5 & 6: active simple ko vs identical stones with ko lifted.
+  game::GameState with_ko(
+      0.0f,
+      game::CouponConfig{
+          .top_coupon = 4.0f, .coupon_step = 0.5f, .num_coupons = 4},
+      zobrist);
+  with_ko.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 2));
+  with_ko.move(
+      game::Action(game::Color::kWhite, game::ActionType::kPlay, 0, 1));
+  with_ko.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 0));
+  with_ko.move(
+      game::Action(game::Color::kWhite, game::ActionType::kPlay, 1, 0));
+  with_ko.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 1, 1));
+  with_ko.move(
+      game::Action(game::Color::kWhite, game::ActionType::kPlay, 8, 8));
+  with_ko.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 0));
+  ASSERT_EQ(with_ko.get_ko_point(), std::pair(0, 1));
+  states.push_back(with_ko);
+
+  game::GameState without_ko(
+      0.0f,
+      game::CouponConfig{
+          .top_coupon = 4.0f, .coupon_step = 0.5f, .num_coupons = 4},
+      zobrist);
+  without_ko.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 2));
+  without_ko.move(
+      game::Action(game::Color::kWhite, game::ActionType::kPlay, 1, 0));
+  without_ko.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 1, 1));
+  without_ko.move(
+      game::Action(game::Color::kWhite, game::ActionType::kPlay, 8, 8));
+  without_ko.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 0));
+  ASSERT_EQ(without_ko.get_ko_point(), std::pair(-1, -1));
+  states.push_back(without_ko);
+
+  // 7-10: EnvGo coupon stack variations.
+  states.emplace_back(
+      7.5f,
+      game::CouponConfig{
+          .top_coupon = 5.0f, .coupon_step = 0.5f, .num_coupons = 4},
+      zobrist);
+  states.emplace_back(
+      7.5f,
+      game::CouponConfig{
+          .top_coupon = 4.5f, .coupon_step = 0.5f, .num_coupons = 4},
+      zobrist);
+  states.emplace_back(
+      7.5f,
+      game::CouponConfig{
+          .top_coupon = 5.0f, .coupon_step = 1.0f, .num_coupons = 4},
+      zobrist);
+  states.emplace_back(
+      7.5f,
+      game::CouponConfig{
+          .top_coupon = 5.0f, .coupon_step = 0.5f, .num_coupons = 3},
+      zobrist);
+
+  // 11 & 12: exhausted coupon stack with non-zero diff vs zero-coupon config.
+  game::GameState exhausted_diff(
+      0.0f,
+      game::CouponConfig{
+          .top_coupon = 4.0f, .coupon_step = 1.0f, .num_coupons = 2},
+      zobrist);
+  exhausted_diff.move(
+      game::Action(game::Color::kBlack, game::ActionType::kCoupon));
+  exhausted_diff.move(
+      game::Action(game::Color::kWhite, game::ActionType::kCoupon));
+  ASSERT_EQ(exhausted_diff.get_remaining_coupons(), 0);
+  states.push_back(exhausted_diff);
+  states.emplace_back(
+      0.0f,
+      game::CouponConfig{
+          .top_coupon = 5.0f, .coupon_step = 1.0f, .num_coupons = 0},
+      zobrist);
+
+  // 13 & 14: pass_legal distinction when QuantizeMillis(top_coupon) == 0.
+  const game::GameState tiny_pos(
+      0.0f,
+      game::CouponConfig{
+          .top_coupon = 0.0004f, .coupon_step = 0.0f, .num_coupons = 1},
+      zobrist);
+  const game::GameState exact_zero(
+      0.0f,
+      game::CouponConfig{
+          .top_coupon = 0.0f, .coupon_step = 0.0f, .num_coupons = 1},
+      zobrist);
+  states.push_back(tiny_pos);
+  states.push_back(exact_zero);
+
+  // 15-21: terminal done() states (draw, duplicate draw, Black win, White win,
+  // resignation, even-ply pass end, and odd-ply pass end).
+  game::GameState done_draw(0.0f, game::CouponConfig{}, zobrist);
+  done_draw.move(game::Action(game::Color::kBlack, game::ActionType::kPass));
+  done_draw.move(game::Action(game::Color::kWhite, game::ActionType::kPass));
+  game::GameState done_black_win(-7.5f, game::CouponConfig{}, zobrist);
+  done_black_win.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPass));
+  done_black_win.move(
+      game::Action(game::Color::kWhite, game::ActionType::kPass));
+  game::GameState done_white_win(7.5f, game::CouponConfig{}, zobrist);
+  done_white_win.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPass));
+  done_white_win.move(
+      game::Action(game::Color::kWhite, game::ActionType::kPass));
+  game::GameState done_resign(0.0f, game::CouponConfig{}, zobrist);
+  done_resign.move(
+      game::Action(game::Color::kBlack, game::ActionType::kResign));
+  game::GameState done_even_turn(0.0f, game::CouponConfig{}, zobrist);
+  done_even_turn.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 0));
+  done_even_turn.move(
+      game::Action(game::Color::kWhite, game::ActionType::kPlay, 8, 8));
+  done_even_turn.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPass));
+  done_even_turn.move(
+      game::Action(game::Color::kWhite, game::ActionType::kPass));
+  game::GameState done_odd_turn(0.0f, game::CouponConfig{}, zobrist);
+  done_odd_turn.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPass));
+  done_odd_turn.move(
+      game::Action(game::Color::kWhite, game::ActionType::kPlay, 8, 8));
+  done_odd_turn.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 0));
+  done_odd_turn.move(
+      game::Action(game::Color::kWhite, game::ActionType::kPass));
+  done_odd_turn.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPass));
+  states.push_back(done_draw);
+  states.push_back(done_draw);
+  states.push_back(done_black_win);
+  states.push_back(done_white_win);
+  states.push_back(done_resign);
+  states.push_back(done_even_turn);
+  states.push_back(done_odd_turn);
+
+  std::vector<MCTSPlayer::StateKey> keys;
+  for (std::size_t i = 0; i < states.size(); ++i) {
+    const MCTSPlayer::StateKey key = MCTSPlayer::MakeStateKey(states[i]);
+    EXPECT_EQ(MCTSPlayer::StateKeyHash{}(key), states[i].hash()) << "i=" << i;
+    if (states[i].done()) {
+      EXPECT_TRUE(key.done) << "i=" << i;
+      const game::Color expected_turn = (states[i].get_num_turns() % 2 == 0)
+                                            ? game::Color::kBlack
+                                            : game::Color::kWhite;
+      EXPECT_EQ(key.turn, expected_turn) << "i=" << i;
+      EXPECT_EQ(key.winner, states[i].winner()) << "i=" << i;
+    } else {
+      EXPECT_FALSE(key.done) << "i=" << i;
+      EXPECT_EQ(key.turn, states[i].get_turn()) << "i=" << i;
+      EXPECT_EQ(key.winner, game::Color::kEmpty) << "i=" << i;
+    }
+    if (states[i].get_remaining_coupons() <= 0) {
+      EXPECT_EQ(key.top_coupon_millis, 0) << "i=" << i;
+      EXPECT_EQ(key.coupon_step_millis, 0) << "i=" << i;
+    }
+    keys.push_back(key);
+  }
+
+  // Verify even-ply vs odd-ply terminal states stay distinct with distinct
+  // hashes.
+  const MCTSPlayer::StateKey even_key =
+      MCTSPlayer::MakeStateKey(done_even_turn);
+  const MCTSPlayer::StateKey odd_key = MCTSPlayer::MakeStateKey(done_odd_turn);
+  EXPECT_FALSE(done_even_turn == done_odd_turn);
+  EXPECT_FALSE(even_key == odd_key);
+  EXPECT_EQ(even_key.turn, game::Color::kBlack);
+  EXPECT_EQ(odd_key.turn, game::Color::kWhite);
+
+  // Verify pass_legal distinction directly.
+  const MCTSPlayer::StateKey tiny_key = MCTSPlayer::MakeStateKey(tiny_pos);
+  const MCTSPlayer::StateKey zero_key = MCTSPlayer::MakeStateKey(exact_zero);
+  EXPECT_FALSE(tiny_key.pass_legal);
+  EXPECT_TRUE(zero_key.pass_legal);
+  EXPECT_EQ(tiny_key.top_coupon_millis, 0);
+  EXPECT_EQ(zero_key.top_coupon_millis, 0);
+  EXPECT_FALSE(tiny_key == zero_key);
+
+  // Verify StateKey::operator== excludes cached_hash.
+  MCTSPlayer::StateKey mutated_hash = keys[0];
+  mutated_hash.cached_hash ^= 0x9e3779b97f4a7c15ULL;
+  EXPECT_TRUE(keys[0] == mutated_hash);
+
+  // Verify pairwise equality matches GameState::operator== and obeys
+  // equal-keys-have-equal-hashes across all states.
+  for (std::size_t i = 0; i < states.size(); ++i) {
+    for (std::size_t j = 0; j < states.size(); ++j) {
+      EXPECT_EQ(keys[i] == keys[j], states[i] == states[j])
+          << "i=" << i << " j=" << j;
+      if (keys[i] == keys[j]) {
+        EXPECT_EQ(MCTSPlayer::StateKeyHash{}(keys[i]),
+                  MCTSPlayer::StateKeyHash{}(keys[j]))
+            << "i=" << i << " j=" << j;
+      }
+    }
+  }
+}
+
+TEST(GameTest, MctsQueriesOnTerminalStateReturnDefaultsWithoutAssert) {
+  auto eval = std::make_shared<UniformEvaluator>();
+  MCTSPlayer player(eval, /*playouts=*/16, /*eval_mode=*/true);
+
+  const game::GameState root(7.5f);
+  player.get_move(root);
+
+  game::GameState done_pass(0.0f);
+  done_pass.move(game::Action(game::Color::kBlack, game::ActionType::kPass));
+  done_pass.move(game::Action(game::Color::kWhite, game::ActionType::kPass));
+  ASSERT_TRUE(done_pass.done());
+
+  game::GameState done_resign(7.5f);
+  done_resign.move(
+      game::Action(game::Color::kBlack, game::ActionType::kResign));
+  ASSERT_TRUE(done_resign.done());
+
+  for (const auto& [label, terminal] :
+       {std::pair("done_pass", &done_pass),
+        std::pair("done_resign", &done_resign)}) {
+    SCOPED_TRACE(label);
+    EXPECT_FLOAT_EQ(player.get_wr(*terminal), 0.5f);
+    EXPECT_FLOAT_EQ(player.get_score_mean(*terminal), 0.0f);
+    EXPECT_THROW(player.get_move(*terminal), std::logic_error);
+  }
+}
+
+TEST(GameTest, MctsTerminalPassUtilityMatchesScoreWinEpsParity) {
+  auto make_one_pass_state = [](float score_target, game::Color to_move) {
+    // Empty board has area_diff == 0, so score() == -komi exactly.
+    if (to_move == game::Color::kWhite) {
+      game::GameState state(/*komi=*/-score_target);
+      state.move(game::Action(game::Color::kBlack, game::ActionType::kPass));
+      return state;
+    }
+    game::GameState state(
+        /*komi=*/-score_target,
+        game::CouponConfig{
+            .top_coupon = 0.0f, .coupon_step = 0.0f, .num_coupons = 1});
+    state.move(game::Action(game::Color::kBlack, game::ActionType::kCoupon));
+    state.move(game::Action(game::Color::kWhite, game::ActionType::kPass));
+    return state;
+  };
+
+  // Direct parity: state.score() and game::kScoreWinEps match cloning and
+  // playing the game-ending pass across win, draw-band, and loss scores.
+  for (const game::Color to_move : {game::Color::kBlack, game::Color::kWhite}) {
+    for (const float target :
+         {2.0f, 2e-4f, 5e-5f, 0.0f, -5e-5f, -2e-4f, -2.0f}) {
+      SCOPED_TRACE(testing::Message()
+                   << "to_move="
+                   << (to_move == game::Color::kBlack ? "Black" : "White")
+                   << " target=" << target);
+      const game::GameState state = make_one_pass_state(target, to_move);
+      ASSERT_EQ(state.get_turn(), to_move);
+      ASSERT_EQ(state.get_passes(), 1);
+      game::GameState terminal = state;
+      terminal.move(game::Action(to_move, game::ActionType::kPass));
+      ASSERT_TRUE(terminal.done());
+
+      const float direct_score = state.score();
+      EXPECT_FLOAT_EQ(direct_score, terminal.score());
+      game::Color direct_winner = game::Color::kEmpty;
+      if (direct_score > game::kScoreWinEps) {
+        direct_winner = game::Color::kBlack;
+      } else if (direct_score < -game::kScoreWinEps) {
+        direct_winner = game::Color::kWhite;
+      }
+      EXPECT_EQ(direct_winner, terminal.winner());
+    }
+  }
+
+  class ConstantPassPriorEvaluator : public Evaluator {
+   public:
+    explicit ConstantPassPriorEvaluator(float pass_weight, float win_value)
+        : pass_weight_(pass_weight), win_value_(win_value) {}
+
+    Evaluation Evaluate(const game::GameState& /*state*/) override {
+      std::vector<float> policy(game::kNumActions, 1.0f);
+      policy[game::kPassActionIndex] = pass_weight_;
+      return {policy, win_value_, 0.0f};
+    }
+
+   private:
+    float pass_weight_;
+    float win_value_;
+  };
+
+  // 1. Score just above +kScoreWinEps: Black finds winning pass even with
+  // tiny PASS prior when board moves evaluate at +0.2.
+  const game::GameState black_win_pass =
+      make_one_pass_state(/*score_target=*/2e-4f, game::Color::kBlack);
+  MCTSPlayer black_win_player(
+      std::make_shared<ConstantPassPriorEvaluator>(1e-4f, 0.2f),
+      /*playouts=*/40, /*eval_mode=*/true, /*use_pcr=*/false, 0, 0,
+      /*c_score=*/0.0f);
+  EXPECT_EQ(black_win_player.get_move(black_win_pass).get_type(),
+            game::ActionType::kPass);
+
+  // 2. Score inside [-kScoreWinEps, +kScoreWinEps]: terminal pass is a draw
+  // (0.0), so Black rejects high-prior PASS when board moves evaluate at
+  // +0.5.
+  const game::GameState black_draw_pass =
+      make_one_pass_state(/*score_target=*/5e-5f, game::Color::kBlack);
+  MCTSPlayer black_draw_player(
+      std::make_shared<ConstantPassPriorEvaluator>(50.0f, 0.5f),
+      /*playouts=*/40, /*eval_mode=*/true, /*use_pcr=*/false, 0, 0,
+      /*c_score=*/0.0f);
+  EXPECT_EQ(black_draw_player.get_move(black_draw_pass).get_type(),
+            game::ActionType::kPlay);
+
+  // 3. Score just below -kScoreWinEps: terminal pass loses (-1.0), so Black
+  // rejects high-prior PASS even when board moves evaluate at -0.2.
+  const game::GameState black_loss_pass =
+      make_one_pass_state(/*score_target=*/-2e-4f, game::Color::kBlack);
+  MCTSPlayer black_loss_player(
+      std::make_shared<ConstantPassPriorEvaluator>(50.0f, -0.2f),
+      /*playouts=*/40, /*eval_mode=*/true, /*use_pcr=*/false, 0, 0,
+      /*c_score=*/0.0f);
+  EXPECT_EQ(black_loss_player.get_move(black_loss_pass).get_type(),
+            game::ActionType::kPlay);
+
+  // 4. White perspective: score just below -kScoreWinEps is a White win, so
+  // White takes PASS even with tiny prior when board moves evaluate at -0.2.
+  const game::GameState white_win_pass =
+      make_one_pass_state(/*score_target=*/-2e-4f, game::Color::kWhite);
+  MCTSPlayer white_win_player(
+      std::make_shared<ConstantPassPriorEvaluator>(1e-4f, -0.2f),
+      /*playouts=*/40, /*eval_mode=*/true, /*use_pcr=*/false, 0, 0,
+      /*c_score=*/0.0f);
+  EXPECT_EQ(white_win_player.get_move(white_win_pass).get_type(),
+            game::ActionType::kPass);
+}
+
+template <typename StateRef>
+concept CanGetSearchActions =
+    requires(const MCTSPlayer& p, std::array<int, game::kNumActions>* buf) {
+      p.GetSearchActions(std::declval<StateRef>(), buf);
+    };
+
+TEST(GameTest, MctsGetSearchActionsZeroCopyFilterAndNullGuard) {
+  static_assert(CanGetSearchActions<const game::GameState&>);
+  static_assert(CanGetSearchActions<game::GameState&>);
+  static_assert(!CanGetSearchActions<game::GameState&&>);
+  static_assert(!CanGetSearchActions<const game::GameState&&>);
+
+  auto eval = std::make_shared<UniformEvaluator>();
+  std::array<int, game::kNumActions> scratch{};
+
+  // 1. PASS allowed: returns a zero-copy span directly into GameState
+  // storage.
+  const game::GameState initial(7.5f);
+  const MCTSPlayer unguarded(eval, /*playouts=*/4, /*eval_mode=*/true);
+  const std::span<const int> direct =
+      unguarded.GetSearchActions(initial, &scratch);
+  const std::vector<int>* raw_legal = initial.get_legal_action_indexes();
+  ASSERT_NE(raw_legal, nullptr);
+  EXPECT_EQ(direct.data(), raw_legal->data());
+  EXPECT_EQ(direct.size(), raw_legal->size());
+
+  // 2. PASS filtered below min_pass_stones: writes into caller scratch
+  // buffer.
+  const MCTSPlayer guarded(eval, /*playouts=*/4, /*eval_mode=*/true,
+                           /*use_pcr=*/false, 0, 0, kDefaultScoreUtilityWeight,
+                           /*score_only=*/false, /*min_pass_stones=*/4);
+  const std::span<const int> filtered =
+      guarded.GetSearchActions(initial, &scratch);
+  EXPECT_EQ(filtered.data(), scratch.data());
+  EXPECT_EQ(filtered.size(), raw_legal->size() - 1);
+  EXPECT_EQ(std::find(filtered.begin(), filtered.end(), game::kPassActionIndex),
+            filtered.end());
+
+  // 3. Finished state (get_legal_action_indexes() == nullptr): returns empty.
+  game::GameState finished(0.0f);
+  finished.move(game::Action(game::Color::kBlack, game::ActionType::kPass));
+  finished.move(game::Action(game::Color::kWhite, game::ActionType::kPass));
+  ASSERT_EQ(finished.get_legal_action_indexes(), nullptr);
+  EXPECT_TRUE(guarded.GetSearchActions(finished, &scratch).empty());
 }
 
 }  // namespace

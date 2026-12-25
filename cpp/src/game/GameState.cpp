@@ -26,7 +26,6 @@ constexpr std::size_t kBoardArea = static_cast<std::size_t>(kNumBoardPoints);
 constexpr std::size_t kTurnZobristIndex = kBoardArea * 2;
 constexpr std::size_t kZobristSize = kTurnZobristIndex + 1;
 constexpr float kZeroSnapEps = 1e-4f;
-constexpr float kScoreWinEps = 1e-4f;
 
 const Zobrist& DefaultZobrist() {
   static const Zobrist kDefaultZobrist(static_cast<int>(kZobristSize));
@@ -80,11 +79,6 @@ struct BoardBitmask {
     return std::popcount(lo) + std::popcount(hi);
   }
 };
-
-std::int64_t QuantizeMillis(float value) {
-  return static_cast<std::int64_t>(
-      std::llround(static_cast<double>(value) * 1000.0));
-}
 
 std::uint64_t SplitMix64(std::uint64_t x) {
   x += 0x9e3779b97f4a7c15ULL;

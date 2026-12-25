@@ -2,11 +2,13 @@
 #define ROOST_PLAYER_MCTSPLAYER_H_
 
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <random>
+#include <span>
 #include <string>
 #include <unordered_map>
-#include <vector>
 
 #include "game/Action.h"
 #include "game/GameState.h"
@@ -30,9 +32,61 @@ class MCTSPlayer : public AbstractPlayer {
     // Raw evaluator leaf prediction saved at expansion for uncorrupted FPU.
     float nn_win = 0.0f;
     float nn_score = 0.0f;
+    // Turn count at first insertion; used to prune strictly older turns.
+    int inserted_turn = 0;
   };
 
  public:
+  // Compact transposition-table key matching GameState equality and hash
+  // semantics (ignoring turn count) without history boards or union-find data.
+  struct StateKey {
+    std::size_t cached_hash = 0;
+    std::int64_t top_coupon_millis = 0;
+    std::int64_t coupon_step_millis = 0;
+    std::int64_t coupon_score_diff_millis = 0;
+    std::int64_t komi_millis = 0;
+    int remaining_coupons = 0;
+    int passes = 0;
+    std::array<game::Color, game::kNumBoardPoints> board{};
+    std::int8_t ko_row = -1;
+    std::int8_t ko_col = -1;
+    game::Color turn = game::Color::kEmpty;
+    game::Color winner = game::Color::kEmpty;
+    bool done = false;
+    bool pass_legal = false;
+
+    [[nodiscard]] bool operator==(const StateKey& other) const {
+      return done == other.done && turn == other.turn &&
+             winner == other.winner && passes == other.passes &&
+             pass_legal == other.pass_legal && ko_row == other.ko_row &&
+             ko_col == other.ko_col &&
+             remaining_coupons == other.remaining_coupons &&
+             top_coupon_millis == other.top_coupon_millis &&
+             coupon_step_millis == other.coupon_step_millis &&
+             coupon_score_diff_millis == other.coupon_score_diff_millis &&
+             komi_millis == other.komi_millis && board == other.board;
+    }
+  };
+
+  struct StateKeyHash {
+    std::size_t operator()(const StateKey& key) const noexcept {
+      return key.cached_hash;
+    }
+  };
+
+  static StateKey MakeStateKey(const game::GameState& state);
+  // Returns a view into state's legal actions or scratch. Delete rvalue
+  // overloads so the span cannot dangle past a temporary GameState.
+  [[nodiscard]] std::span<const int> GetSearchActions(
+      const game::GameState& state,
+      std::array<int, game::kNumActions>* scratch) const;
+  std::span<const int> GetSearchActions(
+      game::GameState&& state,
+      std::array<int, game::kNumActions>* scratch) const = delete;
+  std::span<const int> GetSearchActions(
+      const game::GameState&& state,
+      std::array<int, game::kNumActions>* scratch) const = delete;
+
   explicit MCTSPlayer(std::shared_ptr<Evaluator> evaluator, int playouts = 250,
                       bool eval_mode = false, bool use_pcr = false,
                       int pcr_small = 0, int pcr_big = 0,
@@ -59,13 +113,11 @@ class MCTSPlayer : public AbstractPlayer {
   // Static utility plus the root-centered dynamic score term (if enabled).
   [[nodiscard]] float SearchUtility(float win_value,
                                     float total_score_points) const;
-  [[nodiscard]] std::vector<int> GetSearchActions(
-      const game::GameState& state) const;
   BackupResult Visit(const game::GameState& state, int depth = 0);
   void ApplyDirichletNoise(const game::GameState& state);
 
   std::shared_ptr<Evaluator> evaluator_;
-  std::unordered_map<game::GameState, MCTSNode> map_;
+  std::unordered_map<StateKey, MCTSNode, StateKeyHash> map_;
   std::random_device rd_;
   std::mt19937 gen_;
   int playouts_;

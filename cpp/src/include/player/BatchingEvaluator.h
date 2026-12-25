@@ -24,11 +24,14 @@
 class BatchingEvaluator : public Evaluator {
  public:
   using ForwardFn = std::function<void(float*, int, std::vector<Evaluation>*)>;
-  // Optional wait callback for deterministic timeout tests. When unset,
-  // Evaluate waits with condition_variable::wait_until.
+  // Optional leader wait callback for deterministic timeout tests. When unset,
+  // slot 0 waits with condition_variable::wait_until.
   using WaitFn = std::function<bool(
       std::condition_variable&, std::unique_lock<std::mutex>&,
       std::chrono::nanoseconds, const std::function<bool()>&)>;
+  // Optional follower hook for deterministic tests. Called under queue_mtx_
+  // right before a follower (slot > 0) waits for batch completion.
+  using FollowerWaitHook = std::function<void(int)>;
 
   static constexpr std::size_t kFeatureFloats =
       static_cast<std::size_t>(game::kInputChannels) *
@@ -37,11 +40,12 @@ class BatchingEvaluator : public Evaluator {
   explicit BatchingEvaluator(
       ForwardFn forward_fn, int max_batch_size,
       std::chrono::nanoseconds timeout = std::chrono::milliseconds(1),
-      WaitFn wait_fn = nullptr)
+      WaitFn wait_fn = nullptr, FollowerWaitHook follower_wait_hook = nullptr)
       : forward_fn_(std::move(forward_fn)),
         max_batch_size_(max_batch_size),
         timeout_(timeout),
-        wait_fn_(std::move(wait_fn)) {
+        wait_fn_(std::move(wait_fn)),
+        follower_wait_hook_(std::move(follower_wait_hook)) {
     if (!forward_fn_) {
       throw std::invalid_argument("BatchingEvaluator forward_fn must be set");
     }
@@ -100,11 +104,26 @@ class BatchingEvaluator : public Evaluator {
         DetachBatchLocked(batch);
         is_runner = true;
         actual_batch_size = batch->count;
-      } else {
+      } else if (slot == 0) {
+        // Only slot 0 runs the timed wait. Followers wait on completion to
+        // stop timeout wakeup herds.
         if (timeout_ > std::chrono::nanoseconds::zero()) {
           if (wait_fn_) {
-            wait_fn_(batch->cv, lock, timeout_,
-                     [&batch] { return batch->detached; });
+            try {
+              wait_fn_(batch->cv, lock, timeout_,
+                       [&batch] { return batch->detached; });
+            } catch (...) {
+              if (!lock.owns_lock()) {
+                lock.lock();
+              }
+              if (!batch->detached) {
+                DetachBatchLocked(batch);
+                batch->error = CaptureCurrentException();
+                batch->completed = true;
+                batch->cv.notify_all();
+              }
+              throw;
+            }
           } else {
             const std::chrono::steady_clock::time_point now =
                 std::chrono::steady_clock::now();
@@ -124,11 +143,16 @@ class BatchingEvaluator : public Evaluator {
         } else {
           batch->cv.wait(lock, [&batch] { return batch->completed; });
         }
+      } else {
+        if (follower_wait_hook_) {
+          follower_wait_hook_(slot);
+        }
+        batch->cv.wait(lock, [&batch] { return batch->completed; });
       }
     }
 
     if (is_runner) {
-      std::exception_ptr batch_error;
+      CapturedError batch_error;
       {
         const std::lock_guard<std::mutex> forward_lock(forward_mtx_);
         try {
@@ -142,24 +166,76 @@ class BatchingEvaluator : public Evaluator {
                                      std::to_string(actual_batch_size));
           }
         } catch (...) {
-          batch_error = std::current_exception();
+          batch_error = CaptureCurrentException();
         }
       }
 
       const std::lock_guard<std::mutex> lock(queue_mtx_);
-      batch->error = batch_error;
+      batch->error = std::move(batch_error);
       batch->completed = true;
       batch->cv.notify_all();
     }
 
-    if (batch->error != nullptr) {
-      std::rethrow_exception(batch->error);
+    if (batch->error.kind != ErrorKind::kNone) {
+      ThrowCapturedError(batch->error);
     }
     return std::move(batch->outputs[static_cast<std::size_t>(slot)]);
   }
 
  private:
   static constexpr std::size_t kMaxPooledBatches = 8;
+
+  enum class ErrorKind {
+    kNone,
+    kRuntimeError,
+    kInvalidArgument,
+    kOutOfRange,
+    kLogicError,
+    kOtherStdException,
+    kUnknown,
+  };
+
+  struct CapturedError {
+    ErrorKind kind = ErrorKind::kNone;
+    std::string message;
+  };
+
+  // Copies exception type and message so each waiting thread throws its own
+  // exception object instead of sharing one std::exception_ptr across threads.
+  static CapturedError CaptureCurrentException() {
+    try {
+      throw;
+    } catch (const std::invalid_argument& err) {
+      return {ErrorKind::kInvalidArgument, err.what()};
+    } catch (const std::out_of_range& err) {
+      return {ErrorKind::kOutOfRange, err.what()};
+    } catch (const std::logic_error& err) {
+      return {ErrorKind::kLogicError, err.what()};
+    } catch (const std::runtime_error& err) {
+      return {ErrorKind::kRuntimeError, err.what()};
+    } catch (const std::exception& err) {
+      return {ErrorKind::kOtherStdException, err.what()};
+    } catch (...) {
+      return {ErrorKind::kUnknown, "BatchingEvaluator forward callback failed"};
+    }
+  }
+
+  [[noreturn]] static void ThrowCapturedError(const CapturedError& error) {
+    switch (error.kind) {
+      case ErrorKind::kInvalidArgument:
+        throw std::invalid_argument(error.message);
+      case ErrorKind::kOutOfRange:
+        throw std::out_of_range(error.message);
+      case ErrorKind::kLogicError:
+        throw std::logic_error(error.message);
+      case ErrorKind::kRuntimeError:
+      case ErrorKind::kOtherStdException:
+      case ErrorKind::kUnknown:
+      case ErrorKind::kNone:
+        throw std::runtime_error(error.message);
+    }
+    throw std::runtime_error(error.message);
+  }
 
   struct PendingBatch {
     explicit PendingBatch(int max_batch_size)
@@ -174,12 +250,12 @@ class BatchingEvaluator : public Evaluator {
       detached = false;
       completed = false;
       outputs.clear();
-      error = nullptr;
+      error = {};
     }
 
     std::vector<float> input;
     std::vector<Evaluation> outputs;
-    std::exception_ptr error;
+    CapturedError error;
     std::condition_variable cv;
     int count = 0;
     int finished_threads = 0;
@@ -239,6 +315,7 @@ class BatchingEvaluator : public Evaluator {
   int max_batch_size_;
   std::chrono::nanoseconds timeout_;
   WaitFn wait_fn_;
+  FollowerWaitHook follower_wait_hook_;
 
   std::mutex queue_mtx_;
   std::mutex forward_mtx_;

@@ -243,7 +243,7 @@ TEST(BatchingEvaluatorTest, ExactFullBatchTrigger) {
   EXPECT_TRUE(EvaluationMatchesTag(single_res, 40));
 }
 
-TEST(BatchingEvaluatorTest, PartialBatchTimeoutWithoutDoubleFire) {
+TEST(BatchingEvaluatorTest, PartialBatchTimeoutOnlyLeaderWaitsWithTimeout) {
   constexpr int kMaxBatchSize = 4;
   constexpr int kNumThreads = 3;
   constexpr std::chrono::milliseconds kTimeout(60);
@@ -252,57 +252,42 @@ TEST(BatchingEvaluatorTest, PartialBatchTimeoutWithoutDoubleFire) {
 
   std::mutex wait_mtx;
   std::condition_variable wait_cv;
-  int entered_wait = 0;
-  bool runner_in_forward = false;
-  int waiters_timed_out = 0;
+  int wait_calls = 0;
+  int followers_waiting = 0;
   std::chrono::nanoseconds observed_timeout = std::chrono::nanoseconds::zero();
 
-  // Hold inside forward_fn until every other waiting thread exits wait_fn
-  // before completed becomes true. None may start a second forward pass.
+  // Only slot 0 enters wait_fn; followers wait on completion with no timer.
   BatchingEvaluator eval(
-      [&forward_calls, &observed_sizes, &wait_mtx, &wait_cv, &runner_in_forward,
-       &waiters_timed_out](float* input, int batch_size,
-                           std::vector<Evaluator::Evaluation>* outputs) {
+      [&forward_calls, &observed_sizes](
+          float* input, int batch_size,
+          std::vector<Evaluator::Evaluation>* outputs) {
         forward_calls.fetch_add(1);
         observed_sizes.push_back(batch_size);
-        {
-          std::unique_lock<std::mutex> wait_lock(wait_mtx);
-          runner_in_forward = true;
-          wait_cv.notify_all();
-          wait_cv.wait(wait_lock, [&waiters_timed_out] {
-            return waiters_timed_out == kNumThreads - 1;
-          });
-        }
         FillTaggedOutputs(input, batch_size, outputs);
       },
       kMaxBatchSize, kTimeout,
-      [&wait_mtx, &wait_cv, &entered_wait, &runner_in_forward,
-       &waiters_timed_out, &observed_timeout](
+      [&wait_mtx, &wait_cv, &wait_calls, &followers_waiting, &observed_timeout](
           std::condition_variable& /*cv*/, std::unique_lock<std::mutex>& lock,
           std::chrono::nanoseconds timeout, const std::function<bool()>& pred) {
         lock.unlock();
-        int waiter_id = 0;
         {
           std::unique_lock<std::mutex> wait_lock(wait_mtx);
           observed_timeout = timeout;
-          waiter_id = entered_wait++;
-          wait_cv.notify_all();
-          wait_cv.wait(wait_lock,
-                       [&entered_wait] { return entered_wait == kNumThreads; });
-          if (waiter_id != 0) {
-            wait_cv.wait(wait_lock,
-                         [&runner_in_forward] { return runner_in_forward; });
-          }
+          ++wait_calls;
+          wait_cv.wait(wait_lock, [&followers_waiting] {
+            return followers_waiting == kNumThreads - 1;
+          });
         }
         lock.lock();
-        if (waiter_id != 0) {
-          {
-            const std::lock_guard<std::mutex> wait_lock(wait_mtx);
-            ++waiters_timed_out;
-          }
-          wait_cv.notify_all();
-        }
         return pred();
+      },
+      [&wait_mtx, &wait_cv, &followers_waiting](int slot) {
+        EXPECT_GT(slot, 0);
+        {
+          const std::lock_guard<std::mutex> wait_lock(wait_mtx);
+          ++followers_waiting;
+        }
+        wait_cv.notify_all();
       });
 
   std::vector<Evaluator::Evaluation> results(
@@ -319,6 +304,8 @@ TEST(BatchingEvaluatorTest, PartialBatchTimeoutWithoutDoubleFire) {
   }
 
   EXPECT_EQ(observed_timeout, kTimeout);
+  EXPECT_EQ(wait_calls, 1);
+  EXPECT_EQ(followers_waiting, kNumThreads - 1);
   EXPECT_EQ(forward_calls.load(), 1);
   ASSERT_EQ(observed_sizes.size(), 1U);
   EXPECT_EQ(observed_sizes[0], kNumThreads);
@@ -439,6 +426,7 @@ TEST(BatchingEvaluatorTest, ImmediateDetachmentOverlappingNextBatch) {
     const std::shared_future<void> release_partial =
         allow_partial_finish.get_future().share();
     bool expire_first_wait = true;
+    int leader_wait_calls = 0;
     int next_waiters = 0;
 
     BatchingEvaluator eval(
@@ -454,10 +442,12 @@ TEST(BatchingEvaluatorTest, ImmediateDetachmentOverlappingNextBatch) {
           FillTaggedOutputs(input, batch_size, outputs);
         },
         kMaxBatchSize, std::chrono::hours(1),
-        [&expire_first_wait, &next_waiters, &next_batch_enqueued](
-            std::condition_variable& cv, std::unique_lock<std::mutex>& lock,
-            std::chrono::nanoseconds /*timeout*/,
-            const std::function<bool()>& pred) {
+        [&expire_first_wait, &leader_wait_calls, &next_waiters,
+         &next_batch_enqueued](std::condition_variable& cv,
+                               std::unique_lock<std::mutex>& lock,
+                               std::chrono::nanoseconds /*timeout*/,
+                               const std::function<bool()>& pred) {
+          ++leader_wait_calls;
           if (expire_first_wait) {
             expire_first_wait = false;
             return pred();
@@ -468,6 +458,12 @@ TEST(BatchingEvaluatorTest, ImmediateDetachmentOverlappingNextBatch) {
           }
           cv.wait(lock, pred);
           return true;
+        },
+        [&next_waiters, &next_batch_enqueued](int /*slot*/) {
+          ++next_waiters;
+          if (next_waiters == kMaxBatchSize - 1) {
+            next_batch_enqueued.set_value();
+          }
         });
 
     Evaluator::Evaluation partial_result({}, 0.0f);
@@ -498,6 +494,7 @@ TEST(BatchingEvaluatorTest, ImmediateDetachmentOverlappingNextBatch) {
     }
 
     EXPECT_EQ(call_count.load(), 2);
+    EXPECT_EQ(leader_wait_calls, 2);
     ASSERT_EQ(observed_sizes.size(), 2U);
     EXPECT_EQ(observed_sizes[0], 1);
     EXPECT_EQ(observed_sizes[1], kMaxBatchSize);
@@ -568,7 +565,7 @@ TEST(BatchingEvaluatorTest, ExceptionPropagationWithoutDeadlock) {
   constexpr int kPartialThreads = 2;
   std::mutex partial_wait_mtx;
   std::condition_variable partial_wait_cv;
-  int partial_waiting = 0;
+  int partial_followers = 0;
   int partial_forward_calls = 0;
   int partial_batch_size = 0;
 
@@ -581,26 +578,26 @@ TEST(BatchingEvaluatorTest, ExceptionPropagationWithoutDeadlock) {
         throw std::runtime_error("partial batch failure");
       },
       /*max_batch_size=*/4, std::chrono::hours(1),
-      [&partial_wait_mtx, &partial_wait_cv, &partial_waiting](
-          std::condition_variable& cv, std::unique_lock<std::mutex>& lock,
+      [&partial_wait_mtx, &partial_wait_cv, &partial_followers](
+          std::condition_variable& /*cv*/, std::unique_lock<std::mutex>& lock,
           std::chrono::nanoseconds /*timeout*/,
           const std::function<bool()>& pred) {
         lock.unlock();
-        int waiter_id = 0;
         {
           std::unique_lock<std::mutex> wait_lock(partial_wait_mtx);
-          waiter_id = partial_waiting++;
-          partial_wait_cv.notify_all();
-          partial_wait_cv.wait(wait_lock, [&partial_waiting] {
-            return partial_waiting == kPartialThreads;
+          partial_wait_cv.wait(wait_lock, [&partial_followers] {
+            return partial_followers == kPartialThreads - 1;
           });
         }
         lock.lock();
-        if (waiter_id == 0) {
-          return pred();
+        return pred();
+      },
+      [&partial_wait_mtx, &partial_wait_cv, &partial_followers](int /*slot*/) {
+        {
+          const std::lock_guard<std::mutex> wait_lock(partial_wait_mtx);
+          ++partial_followers;
         }
-        cv.wait(lock, pred);
-        return true;
+        partial_wait_cv.notify_all();
       });
 
   std::atomic<int> partial_caught{0};
@@ -624,6 +621,89 @@ TEST(BatchingEvaluatorTest, ExceptionPropagationWithoutDeadlock) {
   EXPECT_EQ(partial_forward_calls, 1);
   EXPECT_EQ(partial_batch_size, kPartialThreads);
   EXPECT_EQ(partial_caught.load(), kPartialThreads);
+}
+
+TEST(BatchingEvaluatorTest, LeaderWaitExceptionUnblocksFollowers) {
+  constexpr int kMaxBatchSize = 4;
+  constexpr int kNumThreads = 3;
+  std::mutex wait_mtx;
+  std::condition_variable wait_cv;
+  int followers = 0;
+  bool fail_wait = true;
+  std::atomic<int> forward_calls{0};
+
+  BatchingEvaluator eval(
+      [&forward_calls](float* input, int batch_size,
+                       std::vector<Evaluator::Evaluation>* outputs) {
+        forward_calls.fetch_add(1);
+        FillTaggedOutputs(input, batch_size, outputs);
+      },
+      kMaxBatchSize, std::chrono::hours(1),
+      [&wait_mtx, &wait_cv, &followers, &fail_wait](
+          std::condition_variable& cv, std::unique_lock<std::mutex>& lock,
+          std::chrono::nanoseconds /*timeout*/,
+          const std::function<bool()>& pred) {
+        if (fail_wait) {
+          fail_wait = false;
+          lock.unlock();
+          {
+            std::unique_lock<std::mutex> wait_lock(wait_mtx);
+            wait_cv.wait(wait_lock,
+                         [&followers] { return followers == kNumThreads - 1; });
+          }
+          throw std::runtime_error("leader wait failure");
+        }
+        cv.wait(lock, pred);
+        return true;
+      },
+      [&wait_mtx, &wait_cv, &followers](int /*slot*/) {
+        {
+          const std::lock_guard<std::mutex> wait_lock(wait_mtx);
+          ++followers;
+        }
+        wait_cv.notify_all();
+      });
+
+  std::atomic<int> caught_count{0};
+  std::array<std::thread, static_cast<std::size_t>(kNumThreads)> workers;
+  for (int i = 0; i < kNumThreads; ++i) {
+    workers[static_cast<std::size_t>(i)] =
+        std::thread([&eval, &caught_count, i] {
+          try {
+            (void)eval.Evaluate(MakeTaggedState(i));
+          } catch (const std::runtime_error& err) {
+            if (std::string(err.what()) == "leader wait failure") {
+              caught_count.fetch_add(1);
+            }
+          }
+        });
+  }
+  for (std::thread& worker : workers) {
+    worker.join();
+  }
+  EXPECT_EQ(caught_count.load(), kNumThreads);
+  EXPECT_EQ(forward_calls.load(), 0);
+
+  // A subsequent full batch runs cleanly after a leader wait failure.
+  std::vector<Evaluator::Evaluation> recovered(
+      static_cast<std::size_t>(kMaxBatchSize), Evaluator::Evaluation({}, 0.0f));
+  std::array<std::thread, static_cast<std::size_t>(kMaxBatchSize)> ok_workers;
+  for (int i = 0; i < kMaxBatchSize; ++i) {
+    ok_workers[static_cast<std::size_t>(i)] =
+        std::thread([&eval, &recovered, i] {
+          recovered[static_cast<std::size_t>(i)] =
+              eval.Evaluate(MakeTaggedState(40 + i));
+        });
+  }
+  for (std::thread& worker : ok_workers) {
+    worker.join();
+  }
+  EXPECT_EQ(forward_calls.load(), 1);
+  for (int i = 0; i < kMaxBatchSize; ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_TRUE(
+        EvaluationMatchesTag(recovered[static_cast<std::size_t>(i)], 40 + i));
+  }
 }
 
 TEST(BatchingEvaluatorTest, OutputSizeMismatchThrows) {

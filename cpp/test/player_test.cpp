@@ -47,8 +47,9 @@ TEST(PlayerTest, DISABLED_GameSpeedTest) {
 
 TEST(PlayerTest, DISABLED_MultiThreadNNTest) {
   constexpr std::size_t kNumThreads = 16;
-  std::shared_ptr<Evaluator> eval =
-      std::make_shared<NNEvaluator<kNumThreads>>("net3.pt");
+  std::shared_ptr<Evaluator> eval = std::make_shared<NNEvaluator>(
+      "net3.pt",
+      NNEvaluator::Options{.max_batch_size = static_cast<int>(kNumThreads)});
   std::vector<game::GameState> states;
   std::vector<float> evals(kNumThreads, 0.0f);
   states.reserve(kNumThreads);
@@ -75,8 +76,8 @@ TEST(PlayerTest, DISABLED_MultiThreadNNTest) {
   for (auto& worker : threads) {
     worker.join();
   }
-  std::shared_ptr<Evaluator> st_eval =
-      std::make_shared<NNEvaluator<1>>("net3.pt");
+  std::shared_ptr<Evaluator> st_eval = std::make_shared<NNEvaluator>(
+      "net3.pt", NNEvaluator::Options{.max_batch_size = 1});
   for (std::size_t i = 0; i < kNumThreads; ++i) {
     const Evaluator::Evaluation x = st_eval->Evaluate(states[i]);
     ASSERT_LT(std::abs(x.value - evals[i]), 1e-4f);
@@ -84,8 +85,8 @@ TEST(PlayerTest, DISABLED_MultiThreadNNTest) {
 }
 
 TEST(PlayerTest, DISABLED_GTPTest) {
-  std::shared_ptr<Evaluator> eval =
-      std::make_shared<NNEvaluator<1>>("lognet43.pt");
+  std::shared_ptr<Evaluator> eval = std::make_shared<NNEvaluator>(
+      "lognet43.pt", NNEvaluator::Options{.max_batch_size = 1});
   std::shared_ptr<AbstractPlayer> engine =
       std::make_shared<MCTSPlayer>(eval, 100, true);
   GTP gtp_runner(engine);

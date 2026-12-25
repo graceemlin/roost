@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -38,8 +39,9 @@ MatchConfig BuildSelfPlayConfig(const std::string& save_dir,
 void GenerateData(int num_threads, int games, int playouts,
                   const std::string& model_file, const std::string& save_dir,
                   bool randomize_env, int min_pass_stones) {
-  std::shared_ptr<Evaluator> eval =
-      std::make_shared<NNEvaluator<32>>(model_file);
+  std::shared_ptr<Evaluator> eval = std::make_shared<NNEvaluator>(
+      model_file,
+      NNEvaluator::Options{.max_batch_size = std::clamp(num_threads, 1, 32)});
   auto win_counter = std::make_shared<std::atomic<int>>(0);
   auto game_counter = std::make_shared<std::atomic<int>>(0);
   const auto start = std::chrono::system_clock::now();
@@ -85,8 +87,9 @@ void GenerateData(int num_threads, int games, int playouts,
 void GenerateDataPcr(int num_threads, int games, int small, int big,
                      const std::string& model_file, const std::string& save_dir,
                      bool randomize_env, int min_pass_stones) {
-  std::shared_ptr<Evaluator> eval =
-      std::make_shared<NNEvaluator<96>>(model_file);
+  std::shared_ptr<Evaluator> eval = std::make_shared<NNEvaluator>(
+      model_file,
+      NNEvaluator::Options{.max_batch_size = std::clamp(num_threads, 1, 96)});
   auto win_counter = std::make_shared<std::atomic<int>>(0);
   auto game_counter = std::make_shared<std::atomic<int>>(0);
   const auto start = std::chrono::system_clock::now();
@@ -167,10 +170,11 @@ bool ParseSelfPlayFlags(int argc, char* argv[], int start_idx, bool* randomize,
 int TestStrength(const std::string& model1_file, const std::string& model2_file,
                  int num_threads, int games, int playouts,
                  const std::string& save_dir) {
-  std::shared_ptr<Evaluator> model1_eval =
-      std::make_shared<NNEvaluator<16>>(model1_file);
-  std::shared_ptr<Evaluator> model2_eval =
-      std::make_shared<NNEvaluator<16>>(model2_file);
+  const int eval_batch_size = std::clamp(num_threads, 1, 16);
+  std::shared_ptr<Evaluator> model1_eval = std::make_shared<NNEvaluator>(
+      model1_file, NNEvaluator::Options{.max_batch_size = eval_batch_size});
+  std::shared_ptr<Evaluator> model2_eval = std::make_shared<NNEvaluator>(
+      model2_file, NNEvaluator::Options{.max_batch_size = eval_batch_size});
   auto win_counter = std::make_shared<std::atomic<int>>(0);
   auto game_counter = std::make_shared<std::atomic<int>>(0);
   const auto start = std::chrono::system_clock::now();
@@ -247,8 +251,8 @@ int TestStrength(const std::string& model1_file, const std::string& model2_file,
 
 void RunGtp(const std::string& model_file, int playouts, float c_score,
             bool score_only) {
-  std::shared_ptr<Evaluator> eval =
-      std::make_shared<NNEvaluator<1>>(model_file);
+  std::shared_ptr<Evaluator> eval = std::make_shared<NNEvaluator>(
+      model_file, NNEvaluator::Options{.max_batch_size = 1});
   std::shared_ptr<AbstractPlayer> engine = std::make_shared<MCTSPlayer>(
       eval, playouts, /*eval_mode=*/true, /*use_pcr=*/false, /*pcr_small=*/0,
       /*pcr_big=*/0, c_score, score_only, /*min_pass_stones=*/0,

@@ -2,17 +2,22 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <exception>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -24,6 +29,9 @@
 #include "player/MCTS_defs.h"
 
 namespace {
+static_assert(kMaxSearchThreads * game::kMaxGameLength <=
+                  std::numeric_limits<std::int16_t>::max(),
+              "virtual_loss counter must fit in int16_t");
 
 static_assert(std::is_trivially_copyable_v<MCTSPlayer::StateKey>);
 static_assert(game::kBoardSize <= 127);
@@ -44,6 +52,25 @@ float TerminalWinValue(const game::GameState& state) {
              ? 1.0f
              : (state.winner() == game::Color::kWhite ? -1.0f : 0.0f);
 }
+
+class ThreadJoinGuard {
+ public:
+  // Caller keeps threads alive until this guard runs its destructor.
+  explicit ThreadJoinGuard(std::vector<std::thread>& threads)
+      : threads_(threads) {}
+  ThreadJoinGuard(const ThreadJoinGuard&) = delete;
+  ThreadJoinGuard& operator=(const ThreadJoinGuard&) = delete;
+  ~ThreadJoinGuard() {
+    for (std::thread& worker : threads_) {
+      if (worker.joinable()) {
+        worker.join();
+      }
+    }
+  }
+
+ private:
+  std::vector<std::thread>& threads_;
+};
 
 }  // namespace
 
@@ -77,10 +104,12 @@ MCTSPlayer::StateKey MCTSPlayer::MakeStateKey(const game::GameState& state) {
   return key;
 }
 
-MCTSPlayer::MCTSPlayer(std::shared_ptr<Evaluator> evaluator, int playouts,
-                       bool eval_mode, bool use_pcr, int pcr_small, int pcr_big,
-                       float c_score, bool score_only, int min_pass_stones,
-                       float c_score_dynamic)
+MCTSPlayer::MCTSPlayer(std::shared_ptr<Evaluator> evaluator, const int playouts,
+                       const bool eval_mode, const bool use_pcr,
+                       const int pcr_small, const int pcr_big,
+                       const float c_score, const bool score_only,
+                       const int min_pass_stones, const float c_score_dynamic,
+                       const int num_search_threads)
     : evaluator_(std::move(evaluator)),
       gen_(rd_()),
       playouts_(playouts),
@@ -91,7 +120,8 @@ MCTSPlayer::MCTSPlayer(std::shared_ptr<Evaluator> evaluator, int playouts,
       c_score_(c_score),
       score_only_(score_only),
       min_pass_stones_(min_pass_stones),
-      c_score_dynamic_(c_score_dynamic) {
+      c_score_dynamic_(c_score_dynamic),
+      num_search_threads_(num_search_threads) {
   if (evaluator_ == nullptr) {
     throw std::invalid_argument("MCTSPlayer requires a non-null evaluator");
   }
@@ -105,6 +135,10 @@ MCTSPlayer::MCTSPlayer(std::shared_ptr<Evaluator> evaluator, int playouts,
   if (min_pass_stones_ < 0 || min_pass_stones_ > game::kNumBoardPoints) {
     throw std::invalid_argument(
         "min_pass_stones must be in [0, kNumBoardPoints]");
+  }
+  if (num_search_threads_ < 1 || num_search_threads_ > kMaxSearchThreads) {
+    throw std::invalid_argument(
+        "num_search_threads must be in [1, kMaxSearchThreads]");
   }
 }
 
@@ -199,8 +233,13 @@ game::Action MCTSPlayer::get_move(game::GameState state,
     }
     child_visit_budget = playouts_;
   }
-  for (int i = 0; i < child_visit_budget; ++i) {
-    Visit(state);
+  const int workers = std::min(num_search_threads_, child_visit_budget);
+  if (workers <= 1) {
+    for (int i = 0; i < child_visit_budget; ++i) {
+      Visit(state);
+    }
+  } else {
+    RunParallelPlayouts(state, child_visit_budget, workers);
   }
 
   std::array<int, game::kNumActions> action_scratch;
@@ -280,7 +319,7 @@ AbstractPlayer::EvalResult MCTSPlayer::eval_state(game::GameState state,
                                                   std::string* playout_log) {
   MCTSPlayer scratch(evaluator_, playouts_, eval_mode_, use_pcr_, pcr_small_,
                      pcr_big_, c_score_, score_only_, min_pass_stones_,
-                     c_score_dynamic_);
+                     c_score_dynamic_, num_search_threads_);
   // Copies map_ (O(tree size)) so eval_state matches genmove without mutating.
   scratch.map_ = map_;
   scratch.score_center_ = score_center_;
@@ -307,6 +346,18 @@ float MCTSPlayer::get_score_mean(game::GameState state) {
 void MCTSPlayer::reset() { map_.clear(); }
 
 double MCTSPlayer::get_eval_time() { return eval_time_; }
+
+int MCTSPlayer::total_virtual_loss() const {
+  const std::lock_guard<std::mutex> lock(tree_mutex_);
+  int sum = 0;
+  for (const auto& [key, node] : map_) {
+    sum += std::abs(static_cast<int>(node.node_virtual_loss));
+    for (const std::int16_t vl : node.virtual_loss) {
+      sum += std::abs(static_cast<int>(vl));
+    }
+  }
+  return sum;
+}
 
 MCTSPlayer::MCTSNode MCTSPlayer::BuildExpandedNode(
     const game::GameState& state, const std::span<const int> legal_actions,
@@ -365,10 +416,11 @@ int MCTSPlayer::SelectAction(const game::GameState& state, const MCTSNode& node,
                              const int depth) const {
   int best_action_idx = -1;
   float max_u = -std::numeric_limits<float>::infinity();
-  const float sqrt_term = std::sqrt(static_cast<float>(node.total_visits));
+  const int effective_total_n = node.total_visits + node.node_virtual_loss;
+  const float sqrt_term = std::sqrt(static_cast<float>(effective_total_n));
   float explored_p = 0.0f;
   for (const int legal_idx : legal_actions) {
-    if (node.visit_counts[legal_idx] > 0) {
+    if (node.visit_counts[legal_idx] + node.virtual_loss[legal_idx] > 0) {
       explored_p += node.priors[legal_idx];
     }
   }
@@ -385,15 +437,31 @@ int MCTSPlayer::SelectAction(const game::GameState& state, const MCTSNode& node,
   const float fpu_base = std::max(parent_nn_u, node_mean_u);
   const float c_fpu = (depth == 0) ? kMctsRootCfpu : kMctsCfpu;
   float c_fpu_term = fpu_base - c_fpu * std::sqrt(explored_p);
+  const float fixed_vl_value = -1.0f - c_score_ - c_score_dynamic_;
   if (!score_only_) {
-    c_fpu_term = std::max(c_fpu_term, -1.0f - c_score_ - c_score_dynamic_);
+    c_fpu_term = std::max(c_fpu_term, fixed_vl_value);
   }
 
   for (const int legal_idx : legal_actions) {
+    const int edge_n = node.visit_counts[legal_idx];
+    const int edge_vl = node.virtual_loss[legal_idx];
+    const int effective_edge_n = edge_n + edge_vl;
     float q_term = c_fpu_term;
-    if (node.visit_counts[legal_idx] > 0) {
-      q_term =
+    if (edge_n > 0) {
+      const float real_q =
           sign * SearchUtility(node.q_win[legal_idx], node.q_score[legal_idx]);
+      if (edge_vl > 0) {
+        const float edge_vl_value = score_only_
+                                        ? (std::min(c_fpu_term, real_q) - 1.0f)
+                                        : fixed_vl_value;
+        q_term = (real_q * static_cast<float>(edge_n) +
+                  edge_vl_value * static_cast<float>(edge_vl)) /
+                 static_cast<float>(effective_edge_n);
+      } else {
+        q_term = real_q;
+      }
+    } else if (edge_vl > 0) {
+      q_term = score_only_ ? (c_fpu_term - 1.0f) : fixed_vl_value;
     } else if (legal_idx == game::kPassActionIndex && state.get_passes() >= 1) {
       // A second consecutive pass ends the game without changing the board,
       // coupon diff, or komi: value it directly from state.score() rather
@@ -407,9 +475,8 @@ int MCTSPlayer::SelectAction(const game::GameState& state, const MCTSNode& node,
       }
       q_term = sign * SearchUtility(terminal_win, terminal_score);
     }
-    const float u =
-        q_term + kMctsCpuct * node.priors[legal_idx] * sqrt_term /
-                     static_cast<float>(1 + node.visit_counts[legal_idx]);
+    const float u = q_term + kMctsCpuct * node.priors[legal_idx] * sqrt_term /
+                                 static_cast<float>(1 + effective_edge_n);
     if (u > max_u) {
       max_u = u;
       best_action_idx = legal_idx;
@@ -487,6 +554,175 @@ MCTSPlayer::BackupResult MCTSPlayer::Visit(const game::GameState& state,
   const BackupResult result = Visit(state_copy, depth + 1);
   ApplyBackupStep(&node, best_action_idx, result);
   return result;
+}
+
+void MCTSPlayer::RunParallelPlayouts(const game::GameState& root_state,
+                                     const int child_visit_budget,
+                                     const int workers) {
+  std::vector<std::exception_ptr> errors(static_cast<std::size_t>(workers));
+  std::atomic<int> next_playout{0};
+  std::atomic<bool> stop_requested{false};
+  {
+    std::vector<std::thread> threads;
+    threads.reserve(static_cast<std::size_t>(workers));
+    const ThreadJoinGuard join_guard(threads);
+    try {
+      for (int w = 0; w < workers; ++w) {
+        threads.push_back(
+            std::thread([this, &root_state, child_visit_budget, &next_playout,
+                         &stop_requested, &errors, w]() {
+              try {
+                RunParallelWorker(root_state, child_visit_budget, &next_playout,
+                                  &stop_requested);
+              } catch (...) {
+                errors[static_cast<std::size_t>(w)] = std::current_exception();
+                stop_requested.store(true, std::memory_order_relaxed);
+              }
+            }));
+      }
+    } catch (...) {
+      stop_requested.store(true, std::memory_order_relaxed);
+      throw;
+    }
+  }
+  for (const std::exception_ptr& err : errors) {
+    if (err != nullptr) {
+      std::rethrow_exception(err);
+    }
+  }
+}
+
+void MCTSPlayer::RunParallelWorker(const game::GameState& root_state,
+                                   const int child_visit_budget,
+                                   std::atomic<int>* const next_playout,
+                                   std::atomic<bool>* const stop_requested) {
+  class VirtualLossGuard {
+   public:
+    // Caller keeps mutex and path alive until this guard runs its destructor.
+    explicit VirtualLossGuard(std::mutex& mutex, std::vector<PathStep>& path)
+        : mutex_(mutex), path_(path) {}
+    VirtualLossGuard(const VirtualLossGuard&) = delete;
+    VirtualLossGuard& operator=(const VirtualLossGuard&) = delete;
+
+    void Dismiss() noexcept { active_ = false; }
+
+    ~VirtualLossGuard() {
+      if (!active_ || path_.empty()) {
+        return;
+      }
+      const std::lock_guard<std::mutex> lock(mutex_);
+      for (const PathStep& step : path_) {
+        --step.node->virtual_loss[step.action_idx];
+        --step.node->node_virtual_loss;
+      }
+    }
+
+   private:
+    std::mutex& mutex_;
+    std::vector<PathStep>& path_;
+    bool active_ = true;
+  };
+
+  std::vector<PathStep> path;
+  std::array<int, game::kNumActions> action_scratch;
+  auto finish_backup = [&path](const BackupResult& backup) {
+    for (auto it = path.rbegin(); it != path.rend(); ++it) {
+      --it->node->virtual_loss[it->action_idx];
+      --it->node->node_virtual_loss;
+      ApplyBackupStep(it->node, it->action_idx, backup);
+    }
+  };
+
+  while (!stop_requested->load(std::memory_order_relaxed)) {
+    const int playout_idx =
+        next_playout->fetch_add(1, std::memory_order_relaxed);
+    if (playout_idx >= child_visit_budget) {
+      break;
+    }
+
+    path.clear();
+    game::GameState leaf_state = root_state;
+    StateKey leaf_key;
+    bool needs_eval = false;
+    BackupResult result;
+
+    // Declare vl_guard outside every tree_mutex_ lock scope so stack unwinding
+    // releases tree_mutex_ before ~VirtualLossGuard acquires it.
+    VirtualLossGuard vl_guard(tree_mutex_, path);
+    {
+      const std::lock_guard<std::mutex> lock(tree_mutex_);
+      if (stop_requested->load(std::memory_order_relaxed)) {
+        break;
+      }
+      int depth = 0;
+      while (true) {
+        if (leaf_state.done()) {
+          result = {TerminalWinValue(leaf_state), leaf_state.score()};
+          break;
+        }
+        const StateKey key = MakeStateKey(leaf_state);
+        const auto it = map_.find(key);
+        if (it == map_.end()) {
+          leaf_key = key;
+          needs_eval = true;
+          break;
+        }
+        MCTSNode& node = it->second;
+        if (depth >= game::kMaxGameLength) {
+          result = {node.mean_win, node.mean_score};
+          break;
+        }
+        const std::span<const int> legal_actions =
+            GetSearchActions(leaf_state, &action_scratch);
+        const int best_action_idx =
+            SelectAction(leaf_state, node, legal_actions, depth);
+        path.push_back(PathStep{.node = &node, .action_idx = best_action_idx});
+        ++node.virtual_loss[best_action_idx];
+        ++node.node_virtual_loss;
+        leaf_state.move(game::Action(leaf_state.get_turn(), best_action_idx));
+        ++depth;
+      }
+      if (!needs_eval) {
+        finish_backup(result);
+        vl_guard.Dismiss();
+        continue;
+      }
+    }
+
+    if (stop_requested->load(std::memory_order_relaxed)) {
+      break;
+    }
+
+    const auto start = std::chrono::steady_clock::now();
+    const Evaluator::Evaluation eval = evaluator_->Evaluate(leaf_state);
+    const auto end = std::chrono::steady_clock::now();
+    const std::chrono::duration<double> elapsed_seconds = end - start;
+
+    const std::span<const int> leaf_legal_actions =
+        GetSearchActions(leaf_state, &action_scratch);
+    MCTSNode expanded_node =
+        BuildExpandedNode(leaf_state, leaf_legal_actions, eval);
+    result = {expanded_node.nn_win, expanded_node.nn_score};
+
+    {
+      const std::lock_guard<std::mutex> lock(tree_mutex_);
+      eval_time_ += elapsed_seconds.count();
+      const auto [leaf_it, inserted] =
+          map_.try_emplace(leaf_key, std::move(expanded_node));
+      if (!inserted) {
+        MCTSNode& existing = leaf_it->second;
+        const auto old_n = static_cast<float>(existing.total_visits);
+        const float next_n = old_n + 1.0f;
+        existing.mean_win =
+            (existing.mean_win * old_n + result.win_value) / next_n;
+        existing.mean_score =
+            (existing.mean_score * old_n + result.total_score) / next_n;
+        ++existing.total_visits;
+      }
+      finish_backup(result);
+      vl_guard.Dismiss();
+    }
+  }
 }
 
 void MCTSPlayer::ApplyDirichletNoise(const game::GameState& state) {

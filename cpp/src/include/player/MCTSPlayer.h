@@ -2,12 +2,15 @@
 #define ROOST_PLAYER_MCTSPLAYER_H_
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 
 #include "game/Action.h"
@@ -21,6 +24,8 @@ class MCTSPlayer : public AbstractPlayer {
   struct MCTSNode {
     // Counts and stats for each child action index (0..kNumActions-1).
     std::array<int, game::kNumActions> visit_counts{};
+    std::array<std::int16_t, game::kNumActions> virtual_loss{};
+    std::int16_t node_virtual_loss = 0;
     std::array<float, game::kNumActions> q_win{};
     std::array<float, game::kNumActions> q_score{};
     std::array<float, game::kNumActions> priors{};
@@ -35,6 +40,7 @@ class MCTSPlayer : public AbstractPlayer {
     // Turn count at first insertion; used to prune strictly older turns.
     int inserted_turn = 0;
   };
+  static_assert(std::is_trivially_copyable_v<MCTSNode>);
 
  public:
   // Compact transposition-table key matching GameState equality and hash
@@ -87,12 +93,19 @@ class MCTSPlayer : public AbstractPlayer {
       const game::GameState&& state,
       std::array<int, game::kNumActions>* scratch) const = delete;
 
+  // Requires an Evaluator safe for concurrent Evaluate() calls when
+  // num_search_threads > 1.
   explicit MCTSPlayer(std::shared_ptr<Evaluator> evaluator, int playouts = 250,
                       bool eval_mode = false, bool use_pcr = false,
                       int pcr_small = 0, int pcr_big = 0,
                       float c_score = kDefaultScoreUtilityWeight,
                       bool score_only = false, int min_pass_stones = 0,
-                      float c_score_dynamic = 0.0f);
+                      float c_score_dynamic = 0.0f, int num_search_threads = 1);
+
+  MCTSPlayer(const MCTSPlayer&) = delete;
+  MCTSPlayer& operator=(const MCTSPlayer&) = delete;
+  MCTSPlayer(MCTSPlayer&&) = delete;
+  MCTSPlayer& operator=(MCTSPlayer&&) = delete;
 
   game::Action get_move(game::GameState state,
                         std::string* playout_log) override;
@@ -103,11 +116,18 @@ class MCTSPlayer : public AbstractPlayer {
   float get_score_mean(game::GameState state) override;
   void reset() override;
   double get_eval_time() override;
+  // Returns the sum of absolute virtual-loss counters across cached nodes.
+  [[nodiscard]] int total_virtual_loss() const;
 
  private:
   struct BackupResult {
     float win_value = 0.0f;
     float total_score = 0.0f;
+  };
+
+  struct PathStep {
+    MCTSNode* node = nullptr;
+    int action_idx = -1;
   };
 
   static float ComputeUtility(float win_value, float total_score_points,
@@ -125,10 +145,16 @@ class MCTSPlayer : public AbstractPlayer {
                                  std::span<const int> legal_actions,
                                  int depth) const;
   BackupResult Visit(const game::GameState& state, int depth = 0);
+  void RunParallelPlayouts(const game::GameState& root_state,
+                           int child_visit_budget, int workers);
+  void RunParallelWorker(const game::GameState& root_state,
+                         int child_visit_budget, std::atomic<int>* next_playout,
+                         std::atomic<bool>* stop_requested);
   void ApplyDirichletNoise(const game::GameState& state);
 
   std::shared_ptr<Evaluator> evaluator_;
   std::unordered_map<StateKey, MCTSNode, StateKeyHash> map_;
+  mutable std::mutex tree_mutex_;
   std::random_device rd_;
   std::mt19937 gen_;
   int playouts_;
@@ -140,6 +166,7 @@ class MCTSPlayer : public AbstractPlayer {
   bool score_only_;
   int min_pass_stones_;
   float c_score_dynamic_;
+  int num_search_threads_;
   // Root expected score (points, Black view) frozen at the start of each
   // get_move search; the center of the dynamic score utility.
   float score_center_ = 0.0f;

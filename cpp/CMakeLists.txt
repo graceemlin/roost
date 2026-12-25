@@ -151,6 +151,7 @@ add_executable(
   core_unit_tests
   test/batching_evaluator_test.cpp
   test/game_test.cpp
+  test/mcts_batch_test.cpp
 )
 target_link_libraries(core_unit_tests PRIVATE roost_core GTest::gtest_main)
 add_test(NAME core_unit_tests COMMAND core_unit_tests)

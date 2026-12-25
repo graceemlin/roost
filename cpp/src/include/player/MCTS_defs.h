@@ -23,5 +23,6 @@ inline constexpr float kScoreUtilityScale = 20.0f;
 inline constexpr float kDefaultDynamicScoreUtilityWeight = 0.3f;
 inline constexpr float kDynamicScoreUtilityScale = 10.0f;
 inline constexpr int kDefaultSelfPlayMinPassStones = 32;
+inline constexpr int kMaxSearchThreads = 64;
 
 #endif  // ROOST_PLAYER_MCTS_DEFS_H_

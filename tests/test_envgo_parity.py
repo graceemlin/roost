@@ -285,3 +285,282 @@ def test_cpp_python_differential_fuzz_1000_games() -> None:
                 py_game.move(game.Action.from_index(py_game.turn, chosen))
                 cpp_state = oracle.move(chosen)
                 _assert_states_equal(py_game, cpp_state)
+
+
+def test_game_from_other_complete_attributes_and_zero_aliasing() -> None:
+    """Verifies Game.from_other copies all 24 attributes with zero aliasing."""
+    cfg = game.CouponConfig(top_coupon=6.5, coupon_step=0.5, num_coupons=5)
+    orig = game.Game(
+        board_size=9, handi=2, komi=5.5, gui=False, coupon_config=cfg
+    )
+
+    # Initial state with most_recent_action=None also clones cleanly.
+    initial_clone = game.Game.from_other(orig)
+    assert set(initial_clone.__dict__) == set(orig.__dict__)
+    assert len(orig.__dict__) == 24
+    assert initial_clone.most_recent_action is None
+    assert initial_clone.prev_game_state.most_recent_action is None
+
+    # Advance state so board, prev_board, ko_point, coupons, and actions differ.
+    for action in (
+        game.Action(macros.BLACK, macros.COUPON),
+        game.Action(macros.WHITE, macros.PLAY, 0, 1),
+        game.Action(macros.BLACK, macros.PLAY, 0, 2),
+        game.Action(macros.WHITE, macros.PLAY, 1, 0),
+        game.Action(macros.BLACK, macros.PLAY, 1, 1),
+        game.Action(macros.WHITE, macros.PLAY, 8, 8),
+        game.Action(macros.BLACK, macros.PLAY, 0, 0),
+    ):
+        orig.move(action)
+    assert orig.ko_point == (0, 1)
+    assert orig.most_recent_action is not None
+    assert orig.prev_game_state.most_recent_action is not None
+
+    # Populate scratch buffers and simulate a GUI-backed source instance.
+    orig.score()
+    orig._start_dfs(0, 0, macros.BLACK)  # pylint: disable=protected-access
+    orig.gui = True
+    orig.viewer = object()  # type: ignore[assignment]
+
+    clone = game.Game.from_other(orig)
+    assert set(clone.__dict__) == set(orig.__dict__)
+    assert len(clone.__dict__) == 24
+    assert clone.gui is False
+    assert clone.viewer is None
+
+    # Scalar and board fields match source state.
+    for attr in (
+        "board_size",
+        "komi",
+        "handi",
+        "top_coupon",
+        "coupon_step",
+        "remaining_coupons",
+        "coupon_score_diff",
+        "done",
+        "winner",
+        "turn",
+        "turns",
+        "passes",
+        "ko_point",
+        "board",
+        "prev_board",
+        "prev_game_state",
+    ):
+        assert getattr(clone, attr) == getattr(orig, attr)
+    assert clone.prev_game_state is not orig.prev_game_state
+    for clone_act, orig_act in (
+        (clone.most_recent_action, orig.most_recent_action),
+        (
+            clone.prev_game_state.most_recent_action,
+            orig.prev_game_state.most_recent_action,
+        ),
+    ):
+        assert clone_act is not None
+        assert orig_act is not None
+        assert clone_act is not orig_act
+        assert clone_act.get_info() == orig_act.get_info()
+        orig_x = orig_act.x
+        clone_act.x = 7
+        assert orig_act.x == orig_x
+
+    # Scratch containers are fresh, empty/False, and unaliased per row.
+    assert clone._liberties == 0  # pylint: disable=protected-access
+    for set_attr in ("_chain", "_visited"):
+        clone_set = getattr(clone, set_attr)
+        assert clone_set == set()
+        assert clone_set is not getattr(orig, set_attr)
+    for grid_attr in ("_white_reachable", "_black_reachable"):
+        clone_grid = getattr(clone, grid_attr)
+        orig_grid = getattr(orig, grid_attr)
+        orig_grid_snap = [row[:] for row in orig_grid]
+        assert clone_grid is not orig_grid
+        assert len({id(row) for row in clone_grid}) == orig.board_size
+        assert all(not cell for row in clone_grid for cell in row)
+        clone_grid[0][0] = True
+        assert clone_grid[1][0] is False
+        assert orig_grid == orig_grid_snap
+
+    # Mutating board copies on clone must not mutate orig.
+    for clone_b, orig_b in (
+        (clone.board, orig.board),
+        (clone.prev_board, orig.prev_board),
+        (clone.prev_game_state.board, orig.prev_game_state.board),
+    ):
+        snap = [row[:] for row in orig_b]
+        clone_b[4][4] = macros.WHITE
+        assert orig_b == snap
+
+
+def test_simple_ko_multi_chain_capture_recapture_and_max_turns(
+    monkeypatch: Any,
+) -> None:
+    """Tests multi-chain capture, snapback/recapture, and MAX_GAME_LENGTH ko."""
+    # 1. Multi-chain capture: Black (2, 2) captures White (1, 2) and (2, 1).
+    multi_cap = game.Game(board_size=9, komi=0.0, gui=False)
+    for action in (
+        game.Action(macros.BLACK, macros.PLAY, 1, 1),
+        game.Action(macros.WHITE, macros.PLAY, 1, 2),
+        game.Action(macros.BLACK, macros.PLAY, 0, 2),
+        game.Action(macros.WHITE, macros.PLAY, 2, 1),
+        game.Action(macros.BLACK, macros.PLAY, 1, 3),
+        game.Action(macros.WHITE, macros.PLAY, 8, 8),
+        game.Action(macros.BLACK, macros.PLAY, 2, 0),
+        game.Action(macros.WHITE, macros.PLAY, 8, 7),
+        game.Action(macros.BLACK, macros.PLAY, 3, 1),
+        game.Action(macros.WHITE, macros.PLAY, 8, 6),
+    ):
+        multi_cap.move(action)
+    probe = game.Game.from_other(multi_cap)
+    probe.board[2][2] = macros.BLACK
+    captured_count, last_xy = probe._remove_neighbor_dead(  # pylint: disable=protected-access
+        2, 2, macros.BLACK
+    )
+    assert captured_count == 2
+    assert last_xy in {(1, 2), (2, 1)}
+
+    def _forbid_ko_check(candidate: tuple[int, int]) -> tuple[int, int]:
+        raise AssertionError(f"Unexpected ko check at {candidate}")
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(multi_cap, "_check_ko_point", _forbid_ko_check)
+        multi_cap.move(game.Action(macros.BLACK, macros.PLAY, 2, 2))
+    assert multi_cap.board[1][2] == macros.EMPTY
+    assert multi_cap.board[2][1] == macros.EMPTY
+    assert multi_cap.ko_point == (-1, -1)
+
+    # 2. Snapback: 1-stone capture followed by 3-stone immediate recapture.
+    snapback = game.Game(board_size=9, komi=0.0, gui=False)
+    for action in (
+        game.Action(macros.BLACK, macros.PLAY, 1, 0),
+        game.Action(macros.WHITE, macros.PLAY, 2, 0),
+        game.Action(macros.BLACK, macros.PLAY, 1, 1),
+        game.Action(macros.WHITE, macros.PLAY, 2, 1),
+        game.Action(macros.BLACK, macros.PLAY, 0, 2),
+        game.Action(macros.WHITE, macros.PLAY, 1, 2),
+        game.Action(macros.BLACK, macros.PLAY, 8, 8),
+        game.Action(macros.WHITE, macros.PLAY, 0, 1),
+    ):
+        snapback.move(action)
+    snapback.move(game.Action(macros.BLACK, macros.PLAY, 0, 0))
+    assert snapback.board[0][1] == macros.EMPTY
+    assert snapback.ko_point == (-1, -1)
+    recap_action = game.Action(macros.WHITE, macros.PLAY, 0, 1)
+    assert snapback.is_legal_action(recap_action)
+    snapback.move(recap_action)
+    assert snapback.board[0][0] == macros.EMPTY
+    assert snapback.board[1][0] == macros.EMPTY
+    assert snapback.board[1][1] == macros.EMPTY
+    assert snapback.ko_point == (-1, -1)
+
+    # 3. Multi-chain recapture: candidate recapture removes two separate chains.
+    recap = game.Game(board_size=9, komi=0.0, gui=False)
+    for wx, wy in ((0, 0), (0, 2), (1, 3), (2, 2)):
+        recap.board[wx][wy] = macros.WHITE
+    recap.board[0][1] = macros.BLACK
+    recap.board[1][2] = macros.BLACK
+    recap.prev_board = [row[:] for row in recap.board]
+    recap.prev_board[1][1] = macros.WHITE
+    recap.prev_board[1][2] = macros.EMPTY
+    recap.turn = macros.WHITE
+    before_board = [row[:] for row in recap.board]
+    assert recap._check_ko_point((1, 1)) == (  # pylint: disable=protected-access
+        -1,
+        -1,
+    )
+    assert recap.board == before_board
+    assert recap._is_legal_move(  # pylint: disable=protected-access
+        1, 1, macros.WHITE
+    )
+
+    # Removing the extra chain turns the same candidate into an exact simple ko.
+    for wx, wy in ((0, 1), (1, 0), (2, 1)):
+        recap.board[wx][wy] = macros.WHITE
+        recap.prev_board[wx][wy] = macros.WHITE
+    assert recap._check_ko_point((1, 1)) == (  # pylint: disable=protected-access
+        1,
+        1,
+    )
+
+    # 4. Single-stone ko capture on final turn skips ko check and clears ko.
+    final_ko = game.Game(board_size=9, komi=0.0, gui=False)
+    for action in (
+        game.Action(macros.BLACK, macros.PLAY, 0, 2),
+        game.Action(macros.WHITE, macros.PLAY, 0, 1),
+        game.Action(macros.BLACK, macros.PLAY, 0, 0),
+        game.Action(macros.WHITE, macros.PLAY, 1, 0),
+        game.Action(macros.BLACK, macros.PLAY, 1, 1),
+        game.Action(macros.WHITE, macros.PLAY, 8, 8),
+    ):
+        final_ko.move(action)
+    final_ko.turns = macros.MAX_GAME_LENGTH - 1
+    monkeypatch.setattr(final_ko, "_check_ko_point", _forbid_ko_check)
+    final_ko.move(game.Action(macros.BLACK, macros.PLAY, 0, 0))
+    assert final_ko.done is True
+    assert final_ko.ko_point == (-1, -1)
+
+
+def test_is_legal_move_empty_neighbor_fast_path_and_ko_guard(
+    monkeypatch: Any,
+) -> None:
+    """Checks _is_legal_move order: bounds, empty, ko, then empty neighbor."""
+    state = game.Game(board_size=9, komi=0.0, gui=False)
+    for action in (
+        game.Action(macros.BLACK, macros.PLAY, 0, 2),
+        game.Action(macros.WHITE, macros.PLAY, 0, 1),
+        game.Action(macros.BLACK, macros.PLAY, 0, 0),
+        game.Action(macros.WHITE, macros.PLAY, 1, 0),
+        game.Action(macros.BLACK, macros.PLAY, 1, 1),
+        game.Action(macros.WHITE, macros.PLAY, 8, 8),
+        game.Action(macros.BLACK, macros.PLAY, 0, 0),
+    ):
+        state.move(action)
+    assert state.ko_point == (0, 1)
+    assert state.turn == macros.WHITE
+
+    def _forbid_slow_path(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError(f"Slow path invoked: {args}, {kwargs}")
+
+    # Fast paths (bounds, occupied, ko_point, empty neighbor) avoid DFS/copy.
+    fast_probe = game.Game.from_other(state)
+    monkeypatch.setattr(fast_probe, "_remove_neighbor_dead", _forbid_slow_path)
+    monkeypatch.setattr(fast_probe, "_start_dfs", _forbid_slow_path)
+
+    assert not fast_probe._is_legal_move(-1, 0)  # pylint: disable=protected-access
+    assert not fast_probe._is_legal_move(0, 9)  # pylint: disable=protected-access
+    assert not fast_probe._is_legal_move(0, 0)  # pylint: disable=protected-access
+    assert not fast_probe._is_legal_move(0, 1)  # pylint: disable=protected-access
+    assert fast_probe._is_legal_move(4, 4)  # pylint: disable=protected-access
+
+    # Ko guard must run strictly before the empty-neighbor fast path.
+    fast_probe.ko_point = (4, 4)
+    assert not fast_probe._is_legal_move(  # pylint: disable=protected-access
+        4, 4, fast_probe.turn
+    )
+    assert fast_probe._is_legal_move(  # pylint: disable=protected-access
+        4, 4, -fast_probe.turn
+    )
+
+    # Slow path rejects suicide and allows legal capture into a surrounded eye.
+    eye_game = game.Game(board_size=9, komi=0.0, gui=False)
+    eye_game.move(game.Action(macros.BLACK, macros.PLAY, 0, 1))
+    eye_game.move(game.Action(macros.WHITE, macros.PLAY, 8, 8))
+    eye_game.move(game.Action(macros.BLACK, macros.PLAY, 1, 0))
+    assert not eye_game._is_legal_move(  # pylint: disable=protected-access
+        0, 0, macros.WHITE
+    )
+
+    cap_eye = game.Game(board_size=9, komi=0.0, gui=False)
+    for action in (
+        game.Action(macros.BLACK, macros.PLAY, 0, 1),
+        game.Action(macros.WHITE, macros.PLAY, 0, 2),
+        game.Action(macros.BLACK, macros.PLAY, 8, 8),
+        game.Action(macros.WHITE, macros.PLAY, 1, 1),
+        game.Action(macros.BLACK, macros.PLAY, 8, 7),
+        game.Action(macros.WHITE, macros.PLAY, 1, 0),
+        game.Action(macros.BLACK, macros.PLAY, 8, 6),
+    ):
+        cap_eye.move(action)
+    assert cap_eye._is_legal_move(  # pylint: disable=protected-access
+        0, 0, macros.WHITE
+    )

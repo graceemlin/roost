@@ -54,13 +54,13 @@ jobs:
             --source_dirs cpp/src,cpp/test --quiet || status=1
           exit "${status}"
 
-      - name: Build and run BatchingEvaluator tests (TSan)
+      - name: Build and run BatchingEvaluator and MCTS virtual-loss tests (TSan)
         run: |
           cmake -S cpp -B cpp/build-tsan \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DROOST_SANITIZER=thread
           cmake --build cpp/build-tsan --target core_unit_tests -j"$(nproc)"
-          ./cpp/build-tsan/core_unit_tests --gtest_filter='BatchingEvaluator*'
+          ./cpp/build-tsan/core_unit_tests --gtest_filter='BatchingEvaluator*:MctsVirtualLossTest*'
 
       - name: Build roost_core, core_unit_tests, and roost_oracle (ASan/UBSan)
         run: |

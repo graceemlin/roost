@@ -336,14 +336,15 @@ std::optional<int> TestStrength(const std::string& model1_file,
 
 void RunGtp(const std::string& model_file, const int playouts,
             const float c_score, const bool score_only,
-            const NNEvaluator::Precision precision) {
+            const NNEvaluator::Precision precision, const int num_threads) {
   std::shared_ptr<Evaluator> eval = std::make_shared<NNEvaluator>(
       model_file,
-      NNEvaluator::Options{.max_batch_size = 1, .precision = precision});
+      NNEvaluator::Options{.max_batch_size = std::clamp(num_threads, 1, 16),
+                           .precision = precision});
   std::shared_ptr<AbstractPlayer> engine = std::make_shared<MCTSPlayer>(
       eval, playouts, /*eval_mode=*/true, /*use_pcr=*/false, /*pcr_small=*/0,
       /*pcr_big=*/0, c_score, score_only, /*min_pass_stones=*/0,
-      kDefaultDynamicScoreUtilityWeight);
+      kDefaultDynamicScoreUtilityWeight, num_threads);
   GTP gtp_runner(engine);
   gtp_runner.run();
 }
@@ -467,7 +468,9 @@ int RunMain(const int argc, char* argv[]) {
   if (command == "gtp") {
     if (argc < 4) {
       std::cerr << "gtp usage: ./roost gtp <model_file> <playouts> "
-                   "[--c-score <float>] [--score-only] [--fp16]\n";
+                   "[--c-score <float>] [--score-only] [--fp16] "
+                   "[--threads <1.."
+                << kMaxSearchThreads << ">]\n";
       return 1;
     }
     const std::optional<int> playouts =
@@ -478,12 +481,24 @@ int RunMain(const int argc, char* argv[]) {
     float c_score = kDefaultScoreUtilityWeight;
     bool score_only = false;
     NNEvaluator::Precision precision = NNEvaluator::Precision::kFloat32;
+    int num_threads = 1;
     for (int i = 4; i < argc; ++i) {
       const std::string_view arg = argv[i];
       if (arg == "--score-only") {
         score_only = true;
       } else if (arg == "--fp16") {
         precision = NNEvaluator::Precision::kFloat16;
+      } else if (arg == "--threads") {
+        if (i + 1 >= argc) {
+          std::cerr << "--threads requires an integer argument\n";
+          return 1;
+        }
+        const std::optional<int> parsed =
+            ParseRequiredIntArg("--threads", argv[++i], 1, kMaxSearchThreads);
+        if (!parsed.has_value()) {
+          return 1;
+        }
+        num_threads = *parsed;
       } else if (arg == "--c-score") {
         if (i + 1 >= argc) {
           std::cerr << "--c-score requires a float argument\n";
@@ -507,7 +522,7 @@ int RunMain(const int argc, char* argv[]) {
         return 1;
       }
     }
-    RunGtp(argv[2], *playouts, c_score, score_only, precision);
+    RunGtp(argv[2], *playouts, c_score, score_only, precision, num_threads);
     return 0;
   }
   std::cerr << "Unknown command: " << command << '\n';

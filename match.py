@@ -21,7 +21,7 @@ class Match:
         board_size: int = macros.BOARD_SIZE,
         handi: int = 0,
         komi: float = 7.5,
-        gui: bool = True,
+        gui: bool = False,
         save_data: bool = False,
         coupon_config: game.CouponConfig | None = None,
     ) -> None:

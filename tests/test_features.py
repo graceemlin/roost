@@ -1,6 +1,7 @@
 """Phase 2 9-channel NN feature parity and dual-head architecture tests."""
 
 import ast
+import inspect
 import pathlib
 import random
 
@@ -9,6 +10,7 @@ import pytest
 
 import game
 import macros
+import match
 import nn_player
 from tests import test_envgo_parity
 
@@ -258,3 +260,21 @@ def test_net_forward_loss_and_torchscript_when_torch_installed() -> None:
     assert eval_pol.shape == (macros.NUM_ACTIONS,)
     assert -1.0 <= eval_win <= 1.0
     assert isinstance(eval_score, float)
+
+    # Train-mode model switches to eval() during inference and restores train()
+    # without mutating BatchNorm running stats.
+    model.train()
+    before_mean = model.conv_block.bn1.running_mean.clone()
+    before_var = model.conv_block.bn1.running_var.clone()
+    pol_train, win_train, score_train = nn_player.evaluate(non_term, model)
+    assert model.training is True
+    assert torch.equal(model.conv_block.bn1.running_mean, before_mean)
+    assert torch.equal(model.conv_block.bn1.running_var, before_var)
+    np.testing.assert_allclose(pol_train, eval_pol, atol=1e-6)
+    assert win_train == pytest.approx(eval_win)
+    assert score_train == pytest.approx(eval_score)
+
+
+def test_match_defaults_to_headless_gui_false() -> None:
+    sig = inspect.signature(match.Match.__init__)
+    assert sig.parameters["gui"].default is False

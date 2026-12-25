@@ -32,7 +32,7 @@ if str(REPO_ROOT) not in sys.path:
 import generate_data  # noqa: E402
 
 ROOST_BIN = REPO_ROOT / "cpp" / "build-release" / "roost"
-_GEN_RE = re.compile(r"gen(\d+)\.pt$")
+_GEN_RE = re.compile(r"gen(\d+)(?:_b\d+c\d+)?\.pt$")
 _WILSON_Z = 1.959963984540054
 
 
@@ -103,7 +103,7 @@ def parse_match_sgfs(sgf_dir: pathlib.Path) -> tuple[int, int, int]:
 
 
 def infer_gen(path: pathlib.Path) -> int | None:
-    """Extracts integer generation from ``*_genNNNN.pt`` filenames if any."""
+    """Extracts integer generation from ``*_genNNNN[_bBcC].pt`` names."""
     match = _GEN_RE.search(path.name)
     return int(match.group(1)) if match else None
 
@@ -134,11 +134,12 @@ def run_match(
     roost_bin: pathlib.Path = ROOST_BIN,
 ) -> tuple[int, int, int]:
     """Runs ``roost test_strength`` in a temp directory and parses results."""
-    if threads <= 32:
+    if games < 2 or games % 2 != 0:
         raise ValueError(
-            "--threads must exceed 2 * 16 = 32 to fill both TestStrength "
-            "NNEvaluator<16> batches."
+            "--games must be a positive even integer for paired openings."
         )
+    if threads < 1:
+        raise ValueError("--threads must be >= 1.")
     env = os.environ.copy()
     env["OMP_NUM_THREADS"] = "1"
     env["MKL_NUM_THREADS"] = "1"
@@ -154,14 +155,21 @@ def run_match(
             str(threads),
             str(playouts),
         ]
-        subprocess.run(
+        res = subprocess.run(
             cmd,
             cwd=str(tmp_path),
             env=env,
-            check=True,
+            check=False,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
         )
+        if res.returncode != 0:
+            if res.stderr:
+                print(res.stderr, file=sys.stderr, end="", flush=True)
+            raise subprocess.CalledProcessError(
+                res.returncode, cmd, stderr=res.stderr
+            )
         return parse_match_sgfs(tmp_path / "test_strength")
 
 
@@ -304,6 +312,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--markdown", action="store_true")
     parser.add_argument("--json", action="store_true", dest="as_json")
     args = parser.parse_args(argv)
+    if args.games < 2 or args.games % 2 != 0:
+        raise SystemExit(
+            "--games must be a positive even integer for paired openings."
+        )
+    if args.threads < 1:
+        raise SystemExit("--threads must be >= 1.")
 
     baseline = pathlib.Path(args.baseline)
     metrics = (
@@ -332,7 +346,11 @@ def main(argv: list[str] | None = None) -> None:
         opponent = prev_ckpt if args.ladder else baseline
         opp_label = prev_label if args.ladder else base_label
         wins, draws, losses = run_match(
-            ckpt, opponent, args.games, args.threads, args.playouts
+            ckpt,
+            opponent,
+            args.games,
+            args.threads,
+            args.playouts,
         )
         label = f"Gen {gen}" if gen is not None else ckpt.stem
         step_row = build_row(

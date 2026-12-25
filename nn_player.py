@@ -118,9 +118,16 @@ def evaluate(state: game.Game, model: Any) -> tuple[Any, float, float]:
         first_param = next(model.parameters(), None)
         if first_param is not None:
             input_tensor = input_tensor.to(first_param.device)
-    with torch.no_grad():
-        policy_logits, win_value, score_mean = model(input_tensor)
-        policy_probs = torch.softmax(policy_logits, dim=1)
+    was_training = bool(getattr(model, "training", False))
+    if was_training:
+        model.eval()
+    try:
+        with torch.no_grad():
+            policy_logits, win_value, score_mean = model(input_tensor)
+            policy_probs = torch.softmax(policy_logits, dim=1)
+    finally:
+        if was_training:
+            model.train()
     return (
         policy_probs[0].detach().cpu().numpy(),
         float(win_value[0][0].item()),

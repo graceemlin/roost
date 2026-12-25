@@ -90,7 +90,7 @@ pytest -v tests/
    ```bash
    ./cpp/build-release/roost generate_data model.pt 1000 32 250 sgf_dir
    # Or with Playout Cap Randomization:
-   ./cpp/build-release/roost generate_data_pcr model.pt 1000 96 100 600 sgf_dir
+   ./cpp/build-release/roost generate_data_pcr model.pt 1000 104 100 600 sgf_dir
    # Optional flags: --no-randomize (fixed default komi/coupons),
    # --min-pass-stones <N> (suppress early PASS during self-play; default 32, 0 disables).
    ```
@@ -271,13 +271,13 @@ Each benchmark position is constructed legally from an empty 9×9 board, checked
 | Position (9x9) | CGT Form | Exact `T*` / `m*` | Exact Probe `T_wall` / `m` | `L(0)` / `R(0)` | Score-Only MCTS `T_wall` (160p) | C++ Oracle |
 |---|---|---:|---:|---:|---:|:---:|
 | Settled Board | `0` (pure number) | `0.0` / `+0.0` | `0.00` / `+0.00` | `+0.0` / `+0.0` | `0.00` | PASS |
-| Single Dame | `{+1 \| -1}` | `1.0` / `+0.0` | `0.75` / `+0.00` | `+1.0` / `-1.0` | `0.75` | PASS |
-| 1-Stone Atari Gote | `{+3 \| -1}` | `2.0` / `+1.0` | `1.75` / `+1.00` | `+3.0` / `-1.0` | `1.75` | PASS |
-| 3-Stone Atari Gote | `{+7 \| -1}` | `4.0` / `+3.0` | `3.75` / `+3.00` | `+7.0` / `-1.0` | `3.25` | PASS |
-| Black Sente | `{{+9 \| +1} \| -5}` | `5.0` / `+0.0` | `4.75` / `+0.00` | `+1.0` / `-5.0` | `3.75` | PASS |
+| Single Dame | `{+1 \| -1}` | `1.0` / `+0.0` | `1.00` / `+0.00` | `+1.0` / `-1.0` | `1.00` | PASS |
+| 1-Stone Atari Gote | `{+3 \| -1}` | `2.0` / `+1.0` | `2.00` / `+1.00` | `+3.0` / `-1.0` | `2.00` | PASS |
+| 3-Stone Atari Gote | `{+7 \| -1}` | `4.0` / `+3.0` | `4.00` / `+3.00` | `+7.0` / `-1.0` | `3.50` | PASS |
+| Black Sente | `{{+9 \| +1} \| -5}` | `5.0` / `+0.0` | `5.00` / `+0.00` | `+1.0` / `-5.0` | `4.00` | PASS |
 
 Notes:
-- With discrete coupon step $\delta = 0.5$, exact switch midpoints sit at $T^* - \delta/2$ (within `±0.25` of continuous $T^*$); mast means $m$ and cold walls $L(0), R(0)$ match exact analytical CGT values to `0.00`.
+- With discrete coupon step $\delta = 0.5$, bracketing switches with the effective stack swing $2 B(T, \delta, n)$ keeps estimates within $\pm \delta$ (`±0.50`) of continuous $T^*$ across gote and single-sente positions; mast means $m$ and cold walls $L(0), R(0)$ match exact analytical CGT values to `0.00`.
 - Score-only MCTS (with a position-agnostic leaf evaluator) hits exact temperatures through `T* = 2.0` and preserves strict temperature ordering across all five positions, with finite-playout underestimation on the deeper 3-stone capture and sente trees.
 
 Sample thermograph trace — **Black Sente** (`{{+9 | +1} | -5}`, vertical left wall `L(T) = +1.0` for `T <= 4.0`, sloped right wall `R(T) = -5 + T`, step `0.5`):

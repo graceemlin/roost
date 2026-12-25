@@ -2,7 +2,9 @@
 
 import importlib.util
 import pathlib
+import subprocess
 import sys
+from typing import Any
 
 import pytest
 
@@ -55,3 +57,50 @@ def test_parse_match_sgfs_color_alternation_and_markdown(
     ladder_md = eval_elo.format_markdown(ladder_rows, playouts=100, ladder=True)
     assert "Cumulative Elo" in ladder_md
     assert "`+191`" in ladder_md
+
+
+def test_infer_gen_arch_suffix_even_games_threads_and_stderr(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    assert eval_elo.infer_gen(pathlib.Path("gpu_gen0005.pt")) == 5
+    assert eval_elo.infer_gen(pathlib.Path("gpu_gen0140_b6c64.pt")) == 140
+    assert eval_elo.infer_gen(pathlib.Path("gpu_latest.pt")) is None
+
+    cand = tmp_path / "c.pt"
+    base = tmp_path / "b.pt"
+    with pytest.raises(ValueError, match="even"):
+        eval_elo.run_match(cand, base, games=3, threads=4, playouts=10)
+    with pytest.raises(ValueError, match="threads"):
+        eval_elo.run_match(cand, base, games=2, threads=0, playouts=10)
+
+    seen_cmds: list[list[str]] = []
+
+    def _ok_run(
+        cmd: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(cmd)
+        sgf_dir = pathlib.Path(kwargs["cwd"]) / "test_strength"
+        sgf_dir.mkdir()
+        (sgf_dir / "0.sgf").write_text("(;RE[B+1.5])", encoding="utf-8")
+        (sgf_dir / "1.sgf").write_text("(;RE[W+1.5])", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(eval_elo.subprocess, "run", _ok_run)
+    wdl = eval_elo.run_match(cand, base, games=2, threads=4, playouts=10)
+    assert wdl == (2, 0, 0)
+    assert len(seen_cmds[0]) == 7
+
+    def _fail_run(
+        cmd: list[str], **unused_kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        del unused_kwargs
+        return subprocess.CompletedProcess(
+            cmd, 2, stdout="", stderr="engine crash detail\n"
+        )
+
+    monkeypatch.setattr(eval_elo.subprocess, "run", _fail_run)
+    with pytest.raises(subprocess.CalledProcessError):
+        eval_elo.run_match(cand, base, games=2, threads=4, playouts=10)
+    assert "engine crash detail" in capsys.readouterr().err

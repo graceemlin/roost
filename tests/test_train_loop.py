@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import pathlib
+import pickle
 import subprocess
 import sys
 from typing import Any
@@ -164,7 +165,6 @@ def test_warm_start_architecture_and_arch_aware_rollback(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pytest.importorskip("torch")
-    import numpy as np  # noqa: PLC0415
 
     ckpt = tmp_path / "ckpt"
     ckpt.mkdir()
@@ -195,25 +195,8 @@ def test_warm_start_architecture_and_arch_aware_rollback(
         "latest_pth": str(old_pth),
     }
 
-    # Without shards, upgrading architecture must fail with a clear error.
-    with pytest.raises(RuntimeError, match="no shards"):
-        train_loop.warm_start_architecture(
-            cfg_wide, dict(state), epochs=1, lr=1e-3, samples_per_epoch=1
-        )
-
-    # Write a minimal replay shard so warm-start can train a fresh 6x64 model.
-    cfg_wide.shards_dir.mkdir(parents=True, exist_ok=True)
-    with (cfg_wide.shards_dir / "gen_0135.npy").open("wb") as fout:
-        for _ in range(4):
-            states = np.zeros((4, 9, 9, 9), dtype=np.float32)
-            pol = np.full((4, 83), 1.0 / 83.0, dtype=np.float32)
-            wins = np.ones((4,), dtype=np.float32)
-            scores = np.zeros((4,), dtype=np.float32)
-            np.save(fout, states)
-            np.save(fout, pol)
-            np.save(fout, wins)
-            np.save(fout, scores)
-
+    # Growing architecture uses function-preserving Net2Net without needing
+    # replay shards.
     upgraded = train_loop.warm_start_architecture(
         cfg_wide, state, epochs=1, lr=1e-3, samples_per_epoch=1
     )
@@ -225,8 +208,32 @@ def test_warm_start_architecture_and_arch_aware_rollback(
     assert upgraded["channels"] == 64
     assert upgraded["num_blocks"] == 6
     assert len(upgraded["arch_upgrades"]) == 1
+    assert upgraded["arch_upgrades"][0]["method"] == "net2net"
 
-    # Re-running warm_start_architecture is a no-op once shapes match.
+    # Shrinking falls back to shard warm-start and fails clearly without shards.
+    cfg_shrink = train_loop.RunConfig(
+        run_dir=tmp_path / "run_shrink",
+        ckpt_prefix="t",
+        threads=104,
+        selfplay_procs=1,
+        games_scale=1.0,
+        cpu_workers=1,
+        max_window_bytes=10_000_000,
+        promote_envgo=False,
+        channels=48,
+        num_blocks=4,
+    )
+    with pytest.raises(RuntimeError, match="no shards"):
+        train_loop.warm_start_architecture(
+            cfg_shrink,
+            dict(upgraded),
+            epochs=1,
+            lr=1e-3,
+            samples_per_epoch=1,
+            allow_arch_downgrade=True,
+        )
+
+    # Re-running warm_start_architecture is a no-op when shapes match.
     same = train_loop.warm_start_architecture(
         cfg_wide, upgraded, epochs=1, lr=1e-3, samples_per_epoch=1
     )
@@ -599,3 +606,36 @@ def test_legacy_8x_shard_state_migration_and_window_scaling(
     assert "--legacy-before-gen" in seen_cmds[0]
     idx = seen_cmds[0].index("--legacy-before-gen")
     assert seen_cmds[0][idx + 1] == "151"
+
+
+def test_net2net_upgrade_falls_back_on_corrupt_checkpoint(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    monkeypatch.setattr(train_loop, "CKPT_DIR", ckpt)
+    bad_pth = ckpt / "t_gen0010.pth"
+    bad_pth.write_bytes(b"corrupt")
+    cfg = train_loop.RunConfig(
+        run_dir=tmp_path / "run",
+        ckpt_prefix="t",
+        threads=104,
+        selfplay_procs=1,
+        games_scale=1.0,
+        cpu_workers=1,
+        max_window_bytes=10_000,
+        channels=64,
+        num_blocks=6,
+    )
+    state = {"completed_gen": 10}
+    for err in (EOFError("truncated"), pickle.UnpicklingError("bad pickle")):
+
+        def _boom(*unused_args: Any, _err: Exception = err, **kw: Any) -> None:
+            del unused_args, kw
+            raise _err
+
+        monkeypatch.setattr(train_loop, "expand_checkpoint_net2net", _boom)
+        assert (
+            train_loop._try_net2net_upgrade(cfg, state, (48, 4), bad_pth)
+            is None
+        )

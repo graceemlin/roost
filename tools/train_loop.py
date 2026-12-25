@@ -959,6 +959,256 @@ def train_generation(
     return out_pt, out_pth, best_metrics, elapsed
 
 
+def _expand_bn_params(
+    old_sd: dict[str, Any],
+    new_sd: dict[str, Any],
+    prefix: str,
+    old_c: int,
+) -> None:
+    """Copies BatchNorm2d stats for ``[:old_c]`` and sets identity for new."""
+    for name, fill_val in (
+        ("weight", 1.0),
+        ("bias", 0.0),
+        ("running_mean", 0.0),
+        ("running_var", 1.0),
+    ):
+        key = f"{prefix}.{name}"
+        tensor = new_sd[key].clone()
+        tensor.fill_(fill_val)
+        tensor[:old_c] = old_sd[key]
+        new_sd[key] = tensor
+    nb_key = f"{prefix}.num_batches_tracked"
+    if nb_key in old_sd and nb_key in new_sd:
+        new_sd[nb_key] = old_sd[nb_key].clone()
+
+
+def _expand_conv_weights(
+    old_sd: dict[str, Any],
+    new_sd: dict[str, Any],
+    prefix: str,
+    old_out: int,
+    old_in: int,
+    gen: Any,
+    noise_std: float = 1e-4,
+) -> None:
+    """Expands a Conv2d weight/bias with zero outgoing and tiny incoming."""
+    import torch  # noqa: PLC0415
+
+    w_key = f"{prefix}.weight"
+    weight = torch.zeros_like(new_sd[w_key])
+    if weight.shape[0] > old_out:
+        noise = torch.randn(
+            (weight.shape[0] - old_out, *weight.shape[1:]),
+            dtype=weight.dtype,
+            generator=gen,
+        )
+        weight[old_out:] = noise * noise_std
+    weight[:old_out, :old_in] = old_sd[w_key]
+    new_sd[w_key] = weight
+    b_key = f"{prefix}.bias"
+    if b_key in old_sd and b_key in new_sd:
+        bias = torch.zeros_like(new_sd[b_key])
+        bias[:old_out] = old_sd[b_key]
+        new_sd[b_key] = bias
+
+
+def _expand_head_mlp(
+    old_sd: dict[str, Any],
+    new_sd: dict[str, Any],
+    head_prefix: str,
+    old_c: int,
+    gen: Any,
+    noise_std: float = 1e-4,
+) -> None:
+    """Expands a value or score head (1x1 conv, BN, fc1, fc2) identically."""
+    import torch  # noqa: PLC0415
+
+    _expand_conv_weights(
+        old_sd, new_sd, f"{head_prefix}_conv1", 1, old_c, gen, noise_std=0.0
+    )
+    _expand_bn_params(old_sd, new_sd, f"{head_prefix}_bn1", 1)
+
+    fc1_w_key = f"{head_prefix}_fc1.weight"
+    fc1_w = torch.zeros_like(new_sd[fc1_w_key])
+    if fc1_w.shape[0] > old_c:
+        noise = torch.randn(
+            (fc1_w.shape[0] - old_c, fc1_w.shape[1]),
+            dtype=fc1_w.dtype,
+            generator=gen,
+        )
+        fc1_w[old_c:] = noise * noise_std
+    fc1_w[:old_c] = old_sd[fc1_w_key]
+    new_sd[fc1_w_key] = fc1_w
+
+    fc1_b_key = f"{head_prefix}_fc1.bias"
+    fc1_b = torch.zeros_like(new_sd[fc1_b_key])
+    fc1_b[:old_c] = old_sd[fc1_b_key]
+    new_sd[fc1_b_key] = fc1_b
+
+    fc2_w_key = f"{head_prefix}_fc2.weight"
+    fc2_w = torch.zeros_like(new_sd[fc2_w_key])
+    fc2_w[:, :old_c] = old_sd[fc2_w_key]
+    new_sd[fc2_w_key] = fc2_w
+    fc2_b_key = f"{head_prefix}_fc2.bias"
+    new_sd[fc2_b_key] = old_sd[fc2_b_key].clone()
+
+
+def expand_checkpoint_net2net(
+    old_pth: pathlib.Path,
+    out_pth: pathlib.Path,
+    out_pt: pathlib.Path,
+    old_channels: int,
+    old_blocks: int,
+    new_channels: int,
+    new_blocks: int,
+    seed: int = 42,
+) -> None:
+    """Expands a ``.pth`` checkpoint to a larger ResNet preserving outputs.
+
+    Copies old weights into the first ``old_channels`` channels, sets outgoing
+    weights from new channels to zero, adds small random incoming weights for
+    symmetry breaking, and initializes extra residual blocks with zero ``bn2``
+    scale/bias so each extra block starts as an exact identity.
+    """
+    if new_channels < old_channels or new_blocks < old_blocks:
+        raise ValueError(
+            "Net2Net expansion requires non-decreasing channels and blocks."
+        )
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    import torch  # noqa: PLC0415
+
+    import macros  # noqa: PLC0415
+    import net  # noqa: PLC0415
+
+    old_sd = torch.load(old_pth, map_location="cpu", weights_only=True)
+    torch.manual_seed(seed)
+    gen = torch.Generator().manual_seed(seed)
+    model = net.Net(macros.BOARD_SIZE, new_channels, new_blocks)
+    new_sd = model.state_dict()
+
+    # Stem conv + BN.
+    _expand_conv_weights(
+        old_sd,
+        new_sd,
+        "conv_block.conv1",
+        old_channels,
+        macros.INPUT_CHANNELS,
+        gen,
+    )
+    _expand_bn_params(old_sd, new_sd, "conv_block.bn1", old_channels)
+
+    # Existing residual blocks: widen while keeping [:old_channels] exact.
+    for idx in range(old_blocks):
+        blk = f"res_blocks.{idx}"
+        _expand_conv_weights(
+            old_sd, new_sd, f"{blk}.conv1", old_channels, old_channels, gen
+        )
+        _expand_bn_params(old_sd, new_sd, f"{blk}.bn1", old_channels)
+        _expand_conv_weights(
+            old_sd, new_sd, f"{blk}.conv2", old_channels, old_channels, gen
+        )
+        _expand_bn_params(old_sd, new_sd, f"{blk}.bn2", old_channels)
+
+    # Extra residual blocks: zero bn2 scale/bias for exact identity at step 0.
+    for idx in range(old_blocks, new_blocks):
+        blk = f"res_blocks.{idx}"
+        new_sd[f"{blk}.bn2.weight"] = torch.zeros_like(
+            new_sd[f"{blk}.bn2.weight"]
+        )
+        new_sd[f"{blk}.bn2.bias"] = torch.zeros_like(new_sd[f"{blk}.bn2.bias"])
+
+    # Value, score, and policy heads.
+    _expand_head_mlp(old_sd, new_sd, "out_block.v", old_channels, gen)
+    _expand_head_mlp(old_sd, new_sd, "out_block.s", old_channels, gen)
+    _expand_conv_weights(
+        old_sd, new_sd, "out_block.p_conv1", 2, old_channels, gen, noise_std=0.0
+    )
+    _expand_bn_params(old_sd, new_sd, "out_block.p_bn1", 2)
+    new_sd["out_block.p_fc1.weight"] = old_sd["out_block.p_fc1.weight"].clone()
+    new_sd["out_block.p_fc1.bias"] = old_sd["out_block.p_fc1.bias"].clone()
+
+    model.load_state_dict(new_sd)
+    model.eval()
+    out_pth.parent.mkdir(parents=True, exist_ok=True)
+    tmp_pth = out_pth.with_name(out_pth.name + ".tmp")
+    torch.save(model.state_dict(), tmp_pth)
+    os.replace(tmp_pth, out_pth)
+    tmp_pt = out_pt.with_name(out_pt.name + ".tmp")
+    torch.jit.script(model).save(str(tmp_pt))
+    os.replace(tmp_pt, out_pt)
+
+
+def _try_net2net_upgrade(
+    cfg: RunConfig,
+    state: dict[str, Any],
+    old_arch: tuple[int, int],
+    latest_pth: pathlib.Path,
+) -> dict[str, Any] | None:
+    """Runs function-preserving Net2Net expansion; returns None on fallback."""
+    if (
+        cfg.channels < old_arch[0]
+        or cfg.num_blocks < old_arch[1]
+        or not latest_pth.exists()
+    ):
+        return None
+    gen = int(state["completed_gen"])
+    tag = f"b{cfg.num_blocks}c{cfg.channels}"
+    out_pt = CKPT_DIR / f"{cfg.ckpt_prefix}_gen{gen:04d}_{tag}.pt"
+    out_pth = CKPT_DIR / f"{cfg.ckpt_prefix}_gen{gen:04d}_{tag}.pth"
+    cfg.tmp_ckpt_dir.mkdir(parents=True, exist_ok=True)
+    tmp_pth = cfg.tmp_ckpt_dir / f"net2net_g{gen:04d}.pth"
+    tmp_pt = cfg.tmp_ckpt_dir / f"net2net_g{gen:04d}.pt"
+    t0 = time.monotonic()
+    try:
+        expand_checkpoint_net2net(
+            old_pth=latest_pth,
+            out_pth=tmp_pth,
+            out_pt=tmp_pt,
+            old_channels=old_arch[0],
+            old_blocks=old_arch[1],
+            new_channels=cfg.channels,
+            new_blocks=cfg.num_blocks,
+            seed=5000 + gen,
+        )
+    except Exception as exc:  # noqa: BLE001
+        log(
+            f"Net2Net expansion failed ({exc}); "
+            "falling back to replay-shard warm-start."
+        )
+        tmp_pth.unlink(missing_ok=True)
+        tmp_pt.unlink(missing_ok=True)
+        return None
+    elapsed = time.monotonic() - t0
+    _promote_checkpoint(cfg, tmp_pt, tmp_pth, out_pt, out_pth)
+    tmp_pth.unlink(missing_ok=True)
+    tmp_pt.unlink(missing_ok=True)
+
+    state["channels"] = cfg.channels
+    state["num_blocks"] = cfg.num_blocks
+    state["arch_start_gen"] = gen
+    state["latest_pt"] = str(out_pt)
+    state["latest_pth"] = str(out_pth)
+    upgrades = list(state.get("arch_upgrades", []))
+    upgrades.append(
+        {
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "at_gen": gen,
+            "method": "net2net",
+            "from_arch": [old_arch[0], old_arch[1]],
+            "to_arch": [cfg.channels, cfg.num_blocks],
+            "train_sec": round(elapsed, 2),
+        }
+    )
+    state["arch_upgrades"] = upgrades
+    log(
+        f"Net2Net expansion ({old_arch[1]}x{old_arch[0]} -> "
+        f"{cfg.num_blocks}x{cfg.channels} at gen {gen:04d}) COMPLETE in "
+        f"{elapsed:.2f}s -> {out_pt}"
+    )
+    return state
+
+
 def warm_start_architecture(
     cfg: RunConfig,
     state: dict[str, Any],
@@ -967,11 +1217,12 @@ def warm_start_architecture(
     samples_per_epoch: int | None = None,
     allow_arch_downgrade: bool = False,
 ) -> dict[str, Any]:
-    """Warm-starts a resized network from existing replay shards when changed.
+    """Expands or warm-starts a resized network when architecture changes.
 
-    When resuming an existing run with a new ``--channels`` / ``--num-blocks``,
-    trains a fresh network of the target shape on all kept replay shards so it
-    inherits the prior model's playing strength before resuming self-play.
+    When channels and blocks only grow, applies function-preserving Net2Net
+    weight expansion from the latest ``.pth`` checkpoint. Falls back to
+    supervised warm-start on kept replay shards when shrinking or when weight
+    expansion cannot run.
     """
     target_arch = (cfg.channels, cfg.num_blocks)
     latest_pth = pathlib.Path(state["latest_pth"])
@@ -991,6 +1242,10 @@ def warm_start_architecture(
             f"{cfg.num_blocks}x{cfg.channels}; pass --allow-arch-downgrade "
             "to allow shrinking."
         )
+
+    expanded = _try_net2net_upgrade(cfg, state, old_arch, latest_pth)
+    if expanded is not None:
+        return expanded
 
     gen = int(state["completed_gen"])
     legacy_before = int(state.get("unaugmented_since_gen", 0))
@@ -1045,6 +1300,7 @@ def warm_start_architecture(
         {
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "at_gen": gen,
+            "method": "shard_warm_start",
             "from_arch": [old_arch[0], old_arch[1]],
             "to_arch": [cfg.channels, cfg.num_blocks],
             "shards": win_count,

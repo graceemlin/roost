@@ -22,8 +22,10 @@ Example:
 """
 
 import argparse
+import contextlib
 import dataclasses
 import json
+import math
 import os
 import pathlib
 import re
@@ -32,6 +34,7 @@ import signal
 import subprocess
 import sys
 import time
+import types
 from typing import Any
 
 import numpy as np
@@ -116,6 +119,11 @@ class RunConfig:
     def metrics_path(self) -> pathlib.Path:
         """Append-only per-generation metrics JSONL path."""
         return self.run_dir / "metrics.jsonl"
+
+    @property
+    def logs_dir(self) -> pathlib.Path:
+        """Directory for per-generation self-play and training logs."""
+        return self.run_dir / "logs"
 
 
 def schedule_for_gen(
@@ -510,17 +518,90 @@ def quarantine_collapsed_shards(cfg: RunConfig, first_bad_gen: int) -> int:
     return moved
 
 
-def _stop_procs(procs: list[subprocess.Popen[bytes]]) -> None:
-    """Terminates self-play processes, escalating to SIGKILL if needed."""
+def _stop_procs(procs: list[subprocess.Popen[Any]]) -> None:
+    """Terminates child processes, escalating to SIGKILL if needed."""
     for proc in procs:
         if proc.poll() is None:
-            proc.send_signal(signal.SIGTERM)
+            with contextlib.suppress(ProcessLookupError):
+                proc.send_signal(signal.SIGTERM)
     for proc in procs:
         try:
             proc.wait(timeout=_SHUTDOWN_TIMEOUT_SEC)
         except subprocess.TimeoutExpired:
-            proc.kill()
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
             proc.wait()
+
+
+def _log_file_tail(label: str, path: pathlib.Path, max_lines: int = 50) -> None:
+    """Logs the final lines of a subprocess log file when present."""
+    if not path.exists():
+        return
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    lines = text.splitlines()[-max_lines:]
+    if not lines:
+        return
+    log(f"{label} log tail ({path}, last {len(lines)} line(s)):")
+    for line in lines:
+        log(f"  {line}")
+
+
+def _selfplay_quota(target_games: int, selfplay_procs: int) -> int:
+    """Returns the exact game quota for each self-play worker process."""
+    return max(1, math.ceil(target_games / max(1, selfplay_procs)))
+
+
+def _flatten_sgfs(sgf_dir: pathlib.Path, selfplay_procs: int) -> int:
+    """Moves completed per-process SGF files into ``sgf_dir``."""
+    kept = 0
+    for k in range(selfplay_procs):
+        sub = sgf_dir / f"p{k}"
+        for sgf_path in list(sub.glob("*.sgf")):
+            if _is_complete_sgf(sgf_path):
+                sgf_path.rename(sgf_dir / f"p{k}_{sgf_path.name}")
+                kept += 1
+        shutil.rmtree(sub, ignore_errors=True)
+    return kept
+
+
+def _wait_for_selfplay(
+    procs: list[subprocess.Popen[bytes]],
+    log_paths: list[pathlib.Path],
+    sgf_dir: pathlib.Path,
+    target_games: int,
+    t0: float,
+) -> None:
+    """Polls self-play workers until all exit and reports progress."""
+    last_log_count = 0
+    while True:
+        failed = [
+            (k, p.returncode)
+            for k, p in enumerate(procs)
+            if p.poll() not in (None, 0)
+        ]
+        if failed:
+            for k, _ in failed:
+                _log_file_tail(f"generate_data_pcr p{k}", log_paths[k])
+            count = _count_complete_sgfs(sgf_dir)
+            raise RuntimeError(
+                f"generate_data_pcr failed (rc={failed}) with "
+                f"{count}/{target_games} games."
+            )
+        if all(p.poll() is not None for p in procs):
+            return
+        count = _count_complete_sgfs(sgf_dir)
+        if count - last_log_count >= _PROGRESS_LOG_EVERY:
+            elapsed = time.monotonic() - t0
+            rate = count / max(elapsed / 3600.0, 1e-6)
+            log(
+                f"  self-play progress: {count}/{target_games} "
+                f"games ({elapsed:.0f}s, {rate:.0f} games/hr)"
+            )
+            last_log_count = count
+        time.sleep(2.0)
 
 
 def harvest_selfplay(
@@ -528,83 +609,73 @@ def harvest_selfplay(
     model_pt: str,
     sgf_dir: pathlib.Path,
     sched: GenSchedule,
+    gen: int | None = None,
 ) -> tuple[int, float]:
-    """Runs PCR self-play until ``sched.target_games`` complete SGFs exist.
+    """Runs PCR self-play with exact per-process game quotas.
 
     Each process writes into its own ``p<k>`` subdirectory (game indices
-    restart per process); files are flattened afterwards with a ``p<k>_``
+    restart per process). Completed files move to ``sgf_dir`` with a ``p<k>_``
     prefix so ``generate_data.py`` sees unique names.
     """
     if sgf_dir.exists():
         shutil.rmtree(sgf_dir)
     sgf_dir.mkdir(parents=True, exist_ok=True)
+    cfg.logs_dir.mkdir(parents=True, exist_ok=True)
 
     env = os.environ.copy()
     env["OMP_NUM_THREADS"] = "1"
     env["MKL_NUM_THREADS"] = "1"
     env["OPENBLAS_NUM_THREADS"] = "1"
 
+    per_proc_games = _selfplay_quota(sched.target_games, cfg.selfplay_procs)
+    log_tag = f"gen{gen:04d}" if gen is not None else sgf_dir.name
+
     t0 = time.monotonic()
     procs: list[subprocess.Popen[bytes]] = []
-    for k in range(cfg.selfplay_procs):
-        sub = sgf_dir / f"p{k}"
-        sub.mkdir(parents=True, exist_ok=True)
-        cmd = [
-            str(ROOST_BIN),
-            "generate_data_pcr",
-            model_pt,
-            "1000000",
-            str(cfg.threads),
-            str(sched.pcr_small),
-            str(sched.pcr_big),
-            str(sub),
-            "--min-pass-stones",
-            str(sched.min_pass_stones),
-        ]
-        proc_env = dict(env)
-        if cfg.gpus > 0:
-            proc_env["CUDA_VISIBLE_DEVICES"] = str(k % cfg.gpus)
-        procs.append(
-            subprocess.Popen(
-                cmd,
-                cwd=str(REPO_ROOT),
-                env=proc_env,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-        )
-    last_log_count = 0
+    log_paths: list[pathlib.Path] = []
     try:
-        while True:
-            count = _count_complete_sgfs(sgf_dir)
-            if count >= sched.target_games:
-                break
-            dead = [p.returncode for p in procs if p.poll() is not None]
-            if dead:
-                raise RuntimeError(
-                    f"generate_data_pcr exited early (rc={dead}) with "
-                    f"{count}/{sched.target_games} games."
+        for k in range(cfg.selfplay_procs):
+            sub = sgf_dir / f"p{k}"
+            sub.mkdir(parents=True, exist_ok=True)
+            cmd = [
+                str(ROOST_BIN),
+                "generate_data_pcr",
+                model_pt,
+                str(per_proc_games),
+                str(cfg.threads),
+                str(sched.pcr_small),
+                str(sched.pcr_big),
+                str(sub),
+                "--min-pass-stones",
+                str(sched.min_pass_stones),
+            ]
+            proc_env = dict(env)
+            if cfg.gpus > 0:
+                proc_env["CUDA_VISIBLE_DEVICES"] = str(k % cfg.gpus)
+            log_path = cfg.logs_dir / f"selfplay_{log_tag}_p{k}.log"
+            log_paths.append(log_path)
+            with log_path.open("wb") as err_file:
+                procs.append(
+                    subprocess.Popen(
+                        cmd,
+                        cwd=str(REPO_ROOT),
+                        env=proc_env,
+                        stdout=subprocess.DEVNULL,
+                        stderr=err_file,
+                    )
                 )
-            if count - last_log_count >= _PROGRESS_LOG_EVERY:
-                elapsed = time.monotonic() - t0
-                rate = count / max(elapsed / 3600.0, 1e-6)
-                log(
-                    f"  self-play progress: {count}/{sched.target_games} "
-                    f"games ({elapsed:.0f}s, {rate:.0f} games/hr)"
-                )
-                last_log_count = count
-            time.sleep(2.0)
+        _wait_for_selfplay(procs, log_paths, sgf_dir, sched.target_games, t0)
     finally:
         _stop_procs(procs)
 
-    kept = 0
-    for k in range(cfg.selfplay_procs):
-        sub = sgf_dir / f"p{k}"
-        for sgf_path in list(sub.glob("*.sgf")):
-            if _is_complete_sgf(sgf_path):
-                sgf_path.rename(sgf_dir / f"p{k}_{sgf_path.name}")
-                kept += 1
-        shutil.rmtree(sub, ignore_errors=True)
+    kept = _flatten_sgfs(sgf_dir, cfg.selfplay_procs)
+    if kept < sched.target_games:
+        for k, log_path in enumerate(log_paths):
+            _log_file_tail(f"generate_data_pcr p{k}", log_path)
+        raise RuntimeError(
+            f"generate_data_pcr exited with {kept}/{sched.target_games} "
+            "complete SGFs."
+        )
     return kept, time.monotonic() - t0
 
 
@@ -881,7 +952,9 @@ def run_generation(cfg: RunConfig, state: dict[str, Any]) -> dict[str, Any]:
         f"min_pass={sched.min_pass_stones}, lr={sched.lr:g}, "
         f"procs={cfg.selfplay_procs}x{cfg.threads}) ==="
     )
-    n_games, sp_secs = harvest_selfplay(cfg, state["latest_pt"], sgf_dir, sched)
+    n_games, sp_secs = harvest_selfplay(
+        cfg, state["latest_pt"], sgf_dir, sched, gen=gen
+    )
     sp_rate = n_games / max(sp_secs / 3600.0, 1e-6)
     log(
         f"Gen {gen:04d} self-play done: {n_games} games in {sp_secs:.1f}s "
@@ -1138,8 +1211,14 @@ def _handle_collapse(
     sys.exit(3)
 
 
+def _handle_sigterm(signum: int, _frame: types.FrameType | None) -> None:
+    """Raises SystemExit on SIGTERM so finally blocks stop child processes."""
+    raise SystemExit(128 + signum)
+
+
 def main() -> None:
     """Runs the continuous resumable PCR self-play + training loop."""
+    signal.signal(signal.SIGTERM, _handle_sigterm)
     args = _parse_args()
     if args.threads <= 96:
         raise SystemExit("--threads must exceed the NN batch size of 96.")

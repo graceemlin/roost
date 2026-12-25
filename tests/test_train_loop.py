@@ -3,7 +3,9 @@
 import importlib.util
 import json
 import pathlib
+import subprocess
 import sys
+from typing import Any
 
 import pytest
 
@@ -237,3 +239,74 @@ def test_warm_start_architecture_and_arch_aware_rollback(
     assert collapse["rollback"] is not None
     assert collapse["rollback"]["gen"] == 135
     assert collapse["rollback"]["pth"].endswith("t_gen0135_b6c64.pth")
+
+
+def test_harvest_selfplay_uses_exact_quota_and_captures_stderr(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg = train_loop.RunConfig(
+        run_dir=tmp_path / "run",
+        ckpt_prefix="t",
+        threads=104,
+        selfplay_procs=2,
+        games_scale=1.0,
+        cpu_workers=1,
+        max_window_bytes=1,
+    )
+    sched = train_loop.GenSchedule(5, 20, 100, 80, 40, 4, 1e-3, 2, 10)
+    cmds: list[list[str]] = []
+    signaled: list[int] = []
+
+    class _FakeProc:
+        """Minimal Popen double for self-play quota and stderr tests."""
+
+        def __init__(self, rc: int) -> None:
+            self.returncode = rc
+
+        def poll(self) -> int:
+            return self.returncode
+
+        def send_signal(self, sig: int) -> None:
+            signaled.append(sig)
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            return self.returncode
+
+        def kill(self) -> None:
+            return None
+
+    def _ok_popen(cmd: list[str], **kwargs: Any) -> _FakeProc:
+        cmds.append(cmd)
+        quota = int(cmd[3])
+        out_dir = pathlib.Path(cmd[7])
+        for idx in range(quota):
+            (out_dir / f"g_{idx}.sgf").write_text(
+                "(;GM[1]SZ[9];B[aa];W[]RE[B+1])\n", encoding="utf-8"
+            )
+        assert kwargs["stderr"] is not subprocess.DEVNULL
+        return _FakeProc(0)
+
+    monkeypatch.setattr(train_loop.subprocess, "Popen", _ok_popen)
+    sgf_dir = cfg.sgf_root / "gen_0001"
+    kept, _ = train_loop.harvest_selfplay(cfg, "m.pt", sgf_dir, sched, gen=1)
+    assert kept == 6
+    assert [cmd[3] for cmd in cmds] == ["3", "3"]
+    assert not signaled
+    assert (cfg.logs_dir / "selfplay_gen0001_p0.log").exists()
+    assert (cfg.logs_dir / "selfplay_gen0001_p1.log").exists()
+
+    def _fail_popen(cmd: list[str], **kwargs: Any) -> _FakeProc:
+        del cmd
+        err_file = kwargs["stderr"]
+        err_file.write(b"fatal: CUDA out of memory\n")
+        err_file.flush()
+        return _FakeProc(1)
+
+    monkeypatch.setattr(train_loop.subprocess, "Popen", _fail_popen)
+    with pytest.raises(RuntimeError, match="failed"):
+        train_loop.harvest_selfplay(cfg, "m.pt", sgf_dir, sched, gen=2)
+    out = capsys.readouterr().out
+    assert "CUDA out of memory" in out

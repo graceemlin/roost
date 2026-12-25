@@ -219,10 +219,16 @@ int TestStrength(const std::string& model1_file, const std::string& model2_file,
   auto task = [model1_eval, model2_eval, num_threads, &pair_configs,
                win_counter, game_counter,
                start](int tid, int total_games, int num_playouts) {
-    std::shared_ptr<AbstractPlayer> player1 =
-        std::make_shared<MCTSPlayer>(model1_eval, num_playouts, true);
-    std::shared_ptr<AbstractPlayer> player2 =
-        std::make_shared<MCTSPlayer>(model2_eval, num_playouts, true);
+    std::shared_ptr<AbstractPlayer> player1 = std::make_shared<MCTSPlayer>(
+        model1_eval, num_playouts, /*eval_mode=*/true, /*use_pcr=*/false,
+        /*pcr_small=*/0, /*pcr_big=*/0, kDefaultScoreUtilityWeight,
+        /*score_only=*/false, /*min_pass_stones=*/0,
+        kDefaultDynamicScoreUtilityWeight);
+    std::shared_ptr<AbstractPlayer> player2 = std::make_shared<MCTSPlayer>(
+        model2_eval, num_playouts, /*eval_mode=*/true, /*use_pcr=*/false,
+        /*pcr_small=*/0, /*pcr_big=*/0, kDefaultScoreUtilityWeight,
+        /*score_only=*/false, /*min_pass_stones=*/0,
+        kDefaultDynamicScoreUtilityWeight);
     for (int i = tid; i < total_games; i += num_threads) {
       const MatchConfig& cfg = pair_configs[static_cast<std::size_t>(i / 2)];
       const float res = (i % 2 == 0) ? Match(player1, player2, cfg).run(i)

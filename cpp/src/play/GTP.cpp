@@ -578,15 +578,16 @@ void GTP::run(std::istream& in, std::ostream& out, std::ostream& err) {
                       FormatGtpFloat(term_score) + " best_move NONE");
         } else {
           playout_log.clear();
-          const game::Action best = engine_->get_move(state, &playout_log);
-          last_wr = engine_->get_wr(state);
-          last_score_mean = engine_->get_score_mean(state);
+          const AbstractPlayer::EvalResult eval =
+              engine_->eval_state(state, &playout_log);
+          last_wr = eval.winrate;
+          last_score_mean = eval.score_mean;
           has_eval = true;
           err << playout_log;
           WriteOk(out, cmd_id,
                   "winrate " + FormatGtpFloat(last_wr) + " score_mean " +
                       FormatGtpFloat(last_score_mean) + " best_move " +
-                      FormatMoveToken(best));
+                      FormatMoveToken(eval.best_move));
         }
       } else if (cmd == "final_score") {
         if (nargs != 0) {

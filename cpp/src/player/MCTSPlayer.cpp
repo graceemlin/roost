@@ -172,29 +172,29 @@ game::Action MCTSPlayer::get_move(game::GameState state,
   // rehashes, and erasures of other keys. Never use root_it after this line.
   const MCTSNode& root = root_it->second;
   score_center_ = root.mean_score;
-  if (!fresh_root) {
-    Visit(state);
-  }
 
+  // Apply root noise before the first child visit on both fresh and reused
+  // roots, and count the budget in added child visits. Omit C[...] on small
+  // PCR searches so reused roots do not leak small searches into shards.
+  bool log_playouts = true;
+  int child_visit_budget = 0;
   if (!eval_mode_ && use_pcr_) {
     std::uniform_real_distribution<float> dist(0.0f, 1.0f);
     if (dist(gen_) < kPcrProbability) {
       ApplyDirichletNoise(state);
-      for (int i = 1; i < pcr_big_; ++i) {
-        Visit(state);
-      }
+      child_visit_budget = pcr_big_;
     } else {
-      for (int i = 1; i < pcr_small_; ++i) {
-        Visit(state);
-      }
+      log_playouts = false;
+      child_visit_budget = pcr_small_;
     }
   } else {
     if (!eval_mode_) {
       ApplyDirichletNoise(state);
     }
-    for (int i = 1; i < playouts_; ++i) {
-      Visit(state);
-    }
+    child_visit_budget = playouts_;
+  }
+  for (int i = 0; i < child_visit_budget; ++i) {
+    Visit(state);
   }
 
   std::array<int, game::kNumActions> action_scratch;
@@ -202,14 +202,18 @@ game::Action MCTSPlayer::get_move(game::GameState state,
       GetSearchActions(state, &action_scratch);
 
   if (playout_log != nullptr) {
-    *playout_log = "C[";
-    for (const int legal_idx : legal_actions) {
-      if (root.visit_counts[legal_idx] > 0) {
-        *playout_log += std::to_string(legal_idx) + ' ' +
-                        std::to_string(root.visit_counts[legal_idx]) + ",";
+    if (log_playouts) {
+      *playout_log = "C[";
+      for (const int legal_idx : legal_actions) {
+        if (root.visit_counts[legal_idx] > 0) {
+          *playout_log += std::to_string(legal_idx) + ' ' +
+                          std::to_string(root.visit_counts[legal_idx]) + ",";
+        }
       }
+      *playout_log += "]\n";
+    } else {
+      playout_log->clear();
     }
-    *playout_log += "]\n";
   }
 
   // Prune older turns while keeping the active root, even when it transposed
@@ -264,6 +268,18 @@ game::Action MCTSPlayer::get_move(game::GameState state,
 
 game::Action MCTSPlayer::get_move(game::GameState state) {
   return get_move(std::move(state), nullptr);
+}
+
+AbstractPlayer::EvalResult MCTSPlayer::eval_state(game::GameState state,
+                                                  std::string* playout_log) {
+  MCTSPlayer scratch(evaluator_, playouts_, eval_mode_, use_pcr_, pcr_small_,
+                     pcr_big_, c_score_, score_only_, min_pass_stones_,
+                     c_score_dynamic_);
+  // Copies map_ (O(tree size)) so eval_state matches genmove without mutating.
+  scratch.map_ = map_;
+  scratch.score_center_ = score_center_;
+  const game::Action best = scratch.get_move(state, playout_log);
+  return {best, scratch.get_wr(state), scratch.get_score_mean(state)};
 }
 
 float MCTSPlayer::get_wr(game::GameState state) {

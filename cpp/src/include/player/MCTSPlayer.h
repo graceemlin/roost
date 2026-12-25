@@ -97,6 +97,8 @@ class MCTSPlayer : public AbstractPlayer {
   game::Action get_move(game::GameState state,
                         std::string* playout_log) override;
   game::Action get_move(game::GameState state) override;
+  EvalResult eval_state(game::GameState state,
+                        std::string* playout_log) override;
   float get_wr(game::GameState state) override;
   float get_score_mean(game::GameState state) override;
   void reset() override;

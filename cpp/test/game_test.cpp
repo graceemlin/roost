@@ -2648,4 +2648,194 @@ TEST(GameTest, MatchReplaysOpeningMovesAndRejectsIllegalOpenings) {
   std::filesystem::remove_all(tmp_dir);
 }
 
+TEST(GameTest, MctsPcrCountsAddedChildVisitsAndOmitsSmallPlayoutLog) {
+  auto sum_logged_visits = [](const std::string& log) -> int {
+    const std::size_t open = log.find("C[");
+    const std::size_t close = log.find(']', open);
+    if (open == std::string::npos || close == std::string::npos) {
+      return -1;
+    }
+    const std::string body = log.substr(open + 2, close - open - 2);
+    int total = 0;
+    std::istringstream ss(body);
+    std::string token;
+    while (std::getline(ss, token, ',')) {
+      if (token.empty()) {
+        continue;
+      }
+      int idx = -1;
+      int count = 0;
+      std::istringstream pair_ss(token);
+      if (pair_ss >> idx >> count) {
+        total += count;
+      }
+    }
+    return total;
+  };
+
+  constexpr int kPcrSmall = 8;
+  constexpr int kPcrBig = 24;
+  auto eval = std::make_shared<UniformEvaluator>();
+  MCTSPlayer player(eval, /*playouts=*/-1, /*eval_mode=*/false,
+                    /*use_pcr=*/true, kPcrSmall, kPcrBig);
+
+  // 1. Fresh roots: small PCR omits C[...]; big PCR logs exact kPcrBig visits.
+  const game::GameState fresh(7.5f);
+  bool saw_fresh_small = false;
+  bool saw_fresh_big = false;
+  for (int trial = 0; trial < 200 && !(saw_fresh_small && saw_fresh_big);
+       ++trial) {
+    player.reset();
+    std::string log = "stale";
+    (void)player.get_move(fresh, &log);
+    if (log.empty()) {
+      saw_fresh_small = true;
+    } else {
+      saw_fresh_big = true;
+      EXPECT_EQ(sum_logged_visits(log), kPcrBig) << "log=" << log;
+    }
+  }
+  EXPECT_TRUE(saw_fresh_small);
+  EXPECT_TRUE(saw_fresh_big);
+
+  // 2. Reused roots with inherited visits > kPcrBig: small PCR still clears
+  // playout_log (zero leakage) and big PCR adds kPcrBig child visits.
+  class PinMoveZeroEvaluator : public Evaluator {
+   public:
+    Evaluation Evaluate(const game::GameState& /*state*/) override {
+      std::vector<float> policy(game::kNumActions, 1e-6f);
+      policy[0] = 1.0f;
+      return {policy, 0.0f, 0.0f};
+    }
+  };
+  auto pin_eval = std::make_shared<PinMoveZeroEvaluator>();
+  MCTSPlayer reused_player(pin_eval, /*playouts=*/-1, /*eval_mode=*/false,
+                           /*use_pcr=*/true, kPcrSmall, kPcrBig);
+  const game::GameState parent(7.5f);
+  game::GameState child = parent;
+  child.move(game::Action(game::Color::kBlack, 0));
+
+  bool saw_reused_small = false;
+  bool saw_reused_big = false;
+  for (int trial = 0; trial < 200 && !(saw_reused_small && saw_reused_big);
+       ++trial) {
+    reused_player.reset();
+    // Seed parent until we get a big search that heavily visits child.
+    std::string seed_log;
+    for (int s = 0; s < 80 && seed_log.empty(); ++s) {
+      reused_player.reset();
+      (void)reused_player.get_move(parent, &seed_log);
+    }
+    ASSERT_FALSE(seed_log.empty());
+
+    std::string child_log = "stale";
+    (void)reused_player.get_move(child, &child_log);
+    if (child_log.empty()) {
+      saw_reused_small = true;
+    } else {
+      saw_reused_big = true;
+      EXPECT_GE(sum_logged_visits(child_log), kPcrBig) << "log=" << child_log;
+    }
+  }
+  EXPECT_TRUE(saw_reused_small);
+  EXPECT_TRUE(saw_reused_big);
+}
+
+TEST(GameTest, MctsReusedRootAppliesDirichletNoiseBeforeFirstVisit) {
+  auto eval = std::make_shared<UniformEvaluator>();
+  MCTSPlayer player(eval, /*playouts=*/1, /*eval_mode=*/false);
+
+  const game::GameState parent(7.5f);
+  bool saw_non_zero_first_visit = false;
+  // Without root noise before visit 1, a reused leaf with uniform priors always
+  // selects legal action 0 on its first child visit.
+  for (int trial = 0; trial < 30; ++trial) {
+    player.reset();
+    const game::Action first = player.get_move(parent);
+    game::GameState child = parent;
+    child.move(first);
+    std::string child_log;
+    const game::Action child_move = player.get_move(child, &child_log);
+    EXPECT_NE(child_log.find("C["), std::string::npos);
+    if (child_move.get_index() != 0) {
+      saw_non_zero_first_visit = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(saw_non_zero_first_visit);
+}
+
+TEST(GameTest, GtpEvalStateIsIdempotentAndDoesNotMutateEngine) {
+  class DeterministicBoardEvaluator : public Evaluator {
+   public:
+    Evaluation Evaluate(const game::GameState& state) override {
+      std::vector<float> policy(game::kNumActions, 0.01f);
+      const int preferred = (state.get_num_turns() * 7 + 13) % 81;
+      policy[static_cast<std::size_t>(preferred)] = 1.0f;
+      const float win =
+          (state.get_turn() == game::Color::kBlack) ? 0.25f : -0.15f;
+      const float rem = static_cast<float>(state.get_num_turns()) * 0.05f;
+      return {std::move(policy), win, rem};
+    }
+  };
+
+  auto parse_responses = [](const std::string& output) {
+    std::vector<std::string> responses;
+    std::size_t start = 0;
+    while (start < output.size()) {
+      const std::size_t pos = output.find("\n\n", start);
+      if (pos == std::string::npos) {
+        break;
+      }
+      responses.push_back(output.substr(start, pos - start));
+      start = pos + 2;
+    }
+    return responses;
+  };
+
+  auto run_session = [](const std::string& script) {
+    auto eval = std::make_shared<DeterministicBoardEvaluator>();
+    auto engine = std::make_shared<MCTSPlayer>(
+        eval, /*playouts=*/24, /*eval_mode=*/true, /*use_pcr=*/false,
+        /*pcr_small=*/0, /*pcr_big=*/0, kDefaultScoreUtilityWeight,
+        /*score_only=*/false, /*min_pass_stones=*/0,
+        kDefaultDynamicScoreUtilityWeight);
+    GTP gtp(engine);
+    std::istringstream in(script);
+    std::ostringstream out;
+    std::ostringstream err;
+    gtp.run(in, out, err);
+    return out.str();
+  };
+
+  const std::vector<std::string> resp_without_eval =
+      parse_responses(run_session("komi 6.5\n"
+                                  "play b e5\n"
+                                  "genmove w\n"
+                                  "genmove b\n"
+                                  "quit\n"));
+
+  const std::vector<std::string> resp_with_eval =
+      parse_responses(run_session("komi 6.5\n"
+                                  "play b e5\n"
+                                  "genmove w\n"
+                                  "eval_state\n"
+                                  "eval_state\n"
+                                  "genmove b\n"
+                                  "quit\n"));
+
+  ASSERT_EQ(resp_without_eval.size(), 5U);
+  ASSERT_EQ(resp_with_eval.size(), 7U);
+  // Repeated eval_state calls return identical output.
+  EXPECT_EQ(resp_with_eval[3], resp_with_eval[4]);
+  EXPECT_NE(resp_with_eval[3].find("= winrate "), std::string::npos);
+  // Intervening eval_state calls match genmove and do not alter it.
+  EXPECT_EQ(resp_with_eval[2], resp_without_eval[2]);
+  EXPECT_EQ(resp_with_eval[5], resp_without_eval[3]);
+  ASSERT_GT(resp_without_eval[3].size(), 2U);
+  EXPECT_NE(
+      resp_with_eval[3].find(" best_move " + resp_without_eval[3].substr(2)),
+      std::string::npos);
+}
+
 }  // namespace

@@ -9,6 +9,12 @@
 
 class AbstractPlayer {
  public:
+  struct EvalResult {
+    game::Action best_move{game::Color::kBlack, game::ActionType::kPass};
+    float winrate = 0.5f;
+    float score_mean = 0.0f;
+  };
+
   AbstractPlayer() = default;
   virtual ~AbstractPlayer() = default;
 
@@ -19,6 +25,12 @@ class AbstractPlayer {
     return get_move(std::move(state));
   }
   virtual game::Action get_move(game::GameState state) = 0;
+  // Evaluates state without changing player tree or RNG state when overridden.
+  virtual EvalResult eval_state(game::GameState state,
+                                std::string* playout_log) {
+    const game::Action best = get_move(state, playout_log);
+    return {best, get_wr(state), get_score_mean(state)};
+  }
   virtual void reset() {}
 };
 

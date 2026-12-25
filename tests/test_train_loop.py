@@ -432,9 +432,10 @@ def test_resolve_target_arch_inherits_on_resume_and_rejects_downgrade(
     assert train_loop._resolve_target_arch(
         run_dir, "t", None, 0, None, None
     ) == (64, 6)
-    assert train_loop._resolve_target_arch(
-        run_dir, "t", None, 0, 96, None
-    ) == (96, 6)
+    assert train_loop._resolve_target_arch(run_dir, "t", None, 0, 96, None) == (
+        96,
+        6,
+    )
 
     # Shrinking channels or blocks fails without allow_arch_downgrade.
     cfg_small = _cfg(run_dir)

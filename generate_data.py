@@ -8,6 +8,7 @@ import os
 import random
 import re
 from typing import Any
+from typing import cast
 
 import numpy as np
 
@@ -34,7 +35,7 @@ def _progress(items: Iterable[Any]) -> Iterable[Any]:
     """Wraps ``items`` in a tqdm progress bar when tqdm is installed."""
     if tqdm is None:
         return items
-    return tqdm.tqdm(items)
+    return cast(Iterable[Any], tqdm.tqdm(items))
 
 
 def _empty_dataset() -> tuple[Any, Any, Any, Any]:

@@ -355,7 +355,9 @@ def load_state(
 ) -> dict[str, Any]:
     """Loads resumable state, or initializes from a seed or fresh Gen 0 net."""
     if cfg.state_path.exists():
-        state = json.loads(cfg.state_path.read_text(encoding="utf-8"))
+        state: dict[str, Any] = json.loads(
+            cfg.state_path.read_text(encoding="utf-8")
+        )
         # Restored on another machine/path: relocate into this CKPT_DIR.
         for key in ("latest_pt", "latest_pth"):
             path = pathlib.Path(state[key])
@@ -824,10 +826,7 @@ def _parse_val_metrics(output_lines: list[str]) -> tuple[int, dict[str, float]]:
         }
         if not all(math.isfinite(val) for val in metrics.values()):
             continue
-        if (
-            not best_metrics
-            or metrics["val_total"] < best_metrics["val_total"]
-        ):
+        if not best_metrics or metrics["val_total"] < best_metrics["val_total"]:
             best_epoch = ep
             best_metrics = metrics
     if best_epoch is None or not best_metrics:

@@ -101,6 +101,7 @@ def _allowed_host_headers(host: str, port: int) -> frozenset[str] | None:
     norm = host.strip().lower()
     if norm in _WILDCARD_HOSTS:
         return None
+    bases: tuple[str, ...]
     if norm in _LOOPBACK_HOSTS:
         bases = ("127.0.0.1", "localhost", "[::1]")
     elif ":" in norm and not norm.startswith("["):

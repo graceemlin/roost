@@ -12,6 +12,7 @@ import os
 import random
 import re
 from typing import Any
+from typing import cast
 from typing import overload
 from typing import Self
 
@@ -160,7 +161,7 @@ def _progress(items: Iterable[Any]) -> Iterable[Any]:
     """Wraps ``items`` in tqdm when available."""
     if tqdm is None:
         return items
-    return tqdm.tqdm(items)
+    return cast(Iterable[Any], tqdm.tqdm(items))
 
 
 def _get_device() -> Any:
@@ -592,15 +593,15 @@ def _run_train_epoch(
     steps = 0
     max_passes = _NUM_DIHEDRAL_SYMMETRIES if augment else 1
     batches = _iter_train_batches(trainset, max_passes, samples_per_epoch)
-    for state, policy_target, win_target, score_target in _progress(batches):
-        state = state.to(target_device)
-        policy_target = policy_target.to(target_device)
+    for raw_state, raw_policy, raw_win, raw_score in _progress(batches):
+        state = raw_state.to(target_device)
+        policy_target = raw_policy.to(target_device)
         if augment:
             state, policy_target = apply_batch_dihedral(
                 state, policy_target, tables=aug_tables
             )
-        win_target = win_target.to(target_device)
-        score_target = score_target.to(target_device)
+        win_target = raw_win.to(target_device)
+        score_target = raw_score.to(target_device)
         optimizer.zero_grad()
         with _autocast_context(amp_dtype):
             pred_policy, pred_win, pred_score = model(state)
@@ -679,13 +680,13 @@ def make_datasets(
             f"No training examples loaded from {dataset_dir!r} "
             f"(train_split={train_split})."
         )
-    trainset = torch_data.DataLoader(
-        GameDataset(train_examples),
+    trainset: Any = torch_data.DataLoader(
+        cast(Any, GameDataset(train_examples)),
         shuffle=True,
         batch_size=batch_size,
     )
-    valset = torch_data.DataLoader(
-        GameDataset(val_examples),
+    valset: Any = torch_data.DataLoader(
+        cast(Any, GameDataset(val_examples)),
         shuffle=False,
         batch_size=batch_size,
     )

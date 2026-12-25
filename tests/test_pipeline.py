@@ -307,11 +307,7 @@ def test_python_match_envgo_records_4_tuple_targets() -> None:
     np.testing.assert_allclose(scores, expected_rem, atol=1e-6)
 
 
-def test_train_net_exports_after_training_and_handles_empty_val(
-    tmp_path: pathlib.Path, monkeypatch: Any
-) -> None:
-    """Verifies epochs=1 exports post-update weights and empty val works."""
-
+def _make_fake_train_doubles() -> tuple[Any, Any, Any, Any]:
     class _FakeTensor:
         """Minimal tensor double supporting ops used by train/val."""
 
@@ -404,10 +400,21 @@ def test_train_net_exports_after_training_and_handles_empty_val(
             del unused_args
             return _FakeTensor(0.1)
 
+    return _FakeTensor, _FakeModel, _FakeOptimizer, _FakeLoss
+
+
+def test_train_net_exports_after_training_and_handles_empty_val(
+    tmp_path: pathlib.Path, monkeypatch: Any
+) -> None:
+    """Verifies epochs=1 exports post-update weights and empty val works."""
+    _FakeTensor, _FakeModel, _FakeOptimizer, _FakeLoss = (  # noqa: N806
+        _make_fake_train_doubles()
+    )
+
     saved_weights: list[float] = []
     script_calls: list[float] = []
     clip_norms: list[float] = []
-    bool_checks = 0
+    bool_checks = [0]
 
     def _fake_clip_grad_norm(unused_params: Any, max_norm: float) -> None:
         del unused_params
@@ -429,8 +436,7 @@ def test_train_net_exports_after_training_and_handles_empty_val(
             return _FakeBoolTensor(self._flag or other._flag)
 
         def __bool__(self) -> bool:
-            nonlocal bool_checks
-            bool_checks += 1
+            bool_checks[0] += 1
             return self._flag
 
     class _FakeJit:
@@ -541,77 +547,90 @@ def test_train_net_exports_after_training_and_handles_empty_val(
     assert pathlib.Path(f"{save_prefix}0.pth").exists()
     assert pathlib.Path(f"{save_prefix}0.pt").exists()
 
-    def _check_best_epoch_and_nan() -> None:
-        nonlocal bool_checks
+    _check_best_epoch_and_nan(
+        tmp_path,
+        (_FakeTensor, _FakeModel, _FakeOptimizer, _FakeLoss),
+        batch,
+        saved_weights,
+        script_calls,
+        bool_checks,
+    )
 
-        class _RisingValLoss(_FakeLoss):
-            """Loss double with rising validation loss and call tracking."""
 
-            def __init__(self) -> None:
-                self.val_calls = 0
+def _check_best_epoch_and_nan(
+    tmp_path: pathlib.Path,
+    doubles: tuple[Any, Any, Any, Any],
+    batch: tuple[Any, ...],
+    saved_weights: list[float],
+    script_calls: list[float],
+    bool_checks: list[int],
+) -> None:
+    fake_tensor, fake_model, fake_optimizer, fake_loss = doubles
 
-            def cross_entropy_loss(self, *unused_args: Any) -> _FakeTensor:
-                del unused_args
-                self.val_calls += 1
-                return _FakeTensor(0.2 * self.val_calls)
+    class _RisingValLoss(fake_loss):
+        """Loss double with rising validation loss and call tracking."""
 
-        saved_weights.clear()
-        script_calls.clear()
-        bool_checks = 0
-        best_model = _FakeModel()
-        best_opt = _FakeOptimizer(best_model)
-        best_prefix = str(tmp_path / "ckpt" / "best_")
-        rising_loss = _RisingValLoss()
+        def __init__(self) -> None:
+            self.val_calls = 0
+
+        def cross_entropy_loss(self, *unused_args: Any) -> Any:
+            del unused_args
+            self.val_calls += 1
+            return fake_tensor(0.2 * self.val_calls)
+
+    saved_weights.clear()
+    script_calls.clear()
+    bool_checks[0] = 0
+    best_model = fake_model()
+    best_prefix = str(tmp_path / "ckpt" / "best_")
+    rising_loss = _RisingValLoss()
+    train_net.train(
+        trainset=[batch, batch],
+        valset=[batch],
+        model=best_model,
+        loss_fn=rising_loss,
+        optimizer=fake_optimizer(best_model),
+        save_name=best_prefix,
+        logger=None,
+        epochs=2,
+        samples_per_epoch=5,
+        device="cpu",
+    )
+    assert rising_loss.val_calls == 2
+    assert bool_checks[0] == 2
+    assert saved_weights == [2.0]
+    assert script_calls == [2.0]
+    assert pathlib.Path(f"{best_prefix}0.pt").exists()
+    assert not pathlib.Path(f"{best_prefix}1.pt").exists()
+
+    class _NanLoss(fake_loss):
+        """Loss double returning NaN."""
+
+        def __call__(self, *unused_args: Any) -> Any:
+            del unused_args
+            return fake_tensor(float("nan"))
+
+    saved_weights.clear()
+    script_calls.clear()
+    nan_model = fake_model()
+    nan_prefix = str(tmp_path / "ckpt" / "nan_")
+    with pytest.raises(ValueError, match="Non-finite training loss"):
         train_net.train(
-            trainset=[batch, batch],
-            valset=[batch],
-            model=best_model,
-            loss_fn=rising_loss,
-            optimizer=best_opt,
-            save_name=best_prefix,
+            trainset=[batch],
+            valset=[],
+            model=nan_model,
+            loss_fn=_NanLoss(),
+            optimizer=fake_optimizer(nan_model),
+            save_name=nan_prefix,
             logger=None,
-            epochs=2,
+            epochs=1,
             samples_per_epoch=5,
             device="cpu",
         )
-        assert rising_loss.val_calls == 2
-        assert bool_checks == 2
-        assert saved_weights == [2.0]
-        assert script_calls == [2.0]
-        assert pathlib.Path(f"{best_prefix}0.pt").exists()
-        assert not pathlib.Path(f"{best_prefix}1.pt").exists()
-
-        class _NanLoss(_FakeLoss):
-            """Loss double returning NaN."""
-
-            def __call__(self, *unused_args: Any) -> _FakeTensor:
-                del unused_args
-                return _FakeTensor(float("nan"))
-
-        saved_weights.clear()
-        script_calls.clear()
-        nan_model = _FakeModel()
-        nan_opt = _FakeOptimizer(nan_model)
-        nan_prefix = str(tmp_path / "ckpt" / "nan_")
-        with pytest.raises(ValueError, match="Non-finite training loss"):
-            train_net.train(
-                trainset=[batch],
-                valset=[],
-                model=nan_model,
-                loss_fn=_NanLoss(),
-                optimizer=nan_opt,
-                save_name=nan_prefix,
-                logger=None,
-                epochs=1,
-                samples_per_epoch=5,
-                device="cpu",
-            )
-        assert saved_weights == []
-        assert script_calls == []
-        assert not pathlib.Path(f"{nan_prefix}0.pth").exists()
-        assert not pathlib.Path(f"{nan_prefix}0.pt").exists()
-
-    _check_best_epoch_and_nan()
+    assert saved_weights == []
+    assert script_calls == []
+    assert not pathlib.Path(f"{nan_prefix}0.pth").exists()
+    assert not pathlib.Path(f"{nan_prefix}0.pt").exists()
 
 
 def test_train_net_cli_and_source_contracts() -> None:

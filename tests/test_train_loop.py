@@ -122,6 +122,7 @@ def test_audit_shard_reports_offboard_win_split(
 def test_load_state_initializes_fresh_gen0(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    pytest.importorskip("torch")
     ckpt = tmp_path / "ckpt"
     ckpt.mkdir()
     monkeypatch.setattr(train_loop, "CKPT_DIR", ckpt)

@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test-eval:
+    name: Build roost_core, test, and eval
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install C++ build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            cmake g++ libgtest-dev
+
+      - name: Build roost_core, core_unit_tests, and roost_oracle (ASan/UBSan)
+        run: |
+          cmake -S cpp -B cpp/build-debug -DCMAKE_BUILD_TYPE=Debug
+          cmake --build cpp/build-debug --target core_unit_tests -j"$(nproc)"
+
+      - name: Run C++ unit tests (ctest)
+        run: ctest --test-dir cpp/build-debug --output-on-failure
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test and eval dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu \
+            numpy pytest ruff torch
+
+      - name: Lint and format check (ruff)
+        run: |
+          ruff check .
+          ruff format --check .
+
+      - name: Run Python test suite (pytest + C++ oracle fuzzer)
+        run: pytest -v tests/
+
+      - name: Run exact 9x9 endgame thermograph & MCTS eval
+        run: |
+          {
+            echo "### Exact 9x9 Environmental Go Endgame Thermograph Eval"
+            echo ""
+            python3 tools/eval_endgame.py --check --require-oracle --markdown
+          } | tee -a "${GITHUB_STEP_SUMMARY}"

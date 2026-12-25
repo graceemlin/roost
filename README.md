@@ -1,5 +1,7 @@
 # Roost (Environmental Go)
 
+[![CI](https://github.com/graceemlin/roost/actions/workflows/ci.yml/badge.svg)](https://github.com/graceemlin/roost/actions/workflows/ci.yml)
+
 >And soon that toil shall end,\
 >Soon shalt thou find a summer home, and rest,\
 >And scream among thy fellows; reeds shall bend,\
@@ -245,6 +247,43 @@ python3 probe_temp.py \
   --komi 7.5 \
   --binary-search --json
 ```
+
+---
+
+## Verification & Sample Endgame Thermograph Results
+
+Every push and pull request runs [`.github/workflows/ci.yml`](.github/workflows/ci.yml), which builds `roost_core`, `core_unit_tests`, and `roost_oracle` with ASan/UBSan, runs `ctest`, `ruff`, the full `pytest` suite (including the 1,000-game C++↔Python differential fuzzer), and verifies the exact 9×9 endgame thermograph suite via:
+
+```bash
+python3 tools/eval_endgame.py --check --require-oracle --markdown
+```
+
+Each benchmark position is constructed legally from an empty 9×9 board, checked bit-for-bit against C++ `roost_oracle` (board, legal actions, exact score, and all 729 NN input floats), and probed through `probe_temp.sweep_thermograph` (step `0.5`) using both an exact memoized minimax solver on `game.Game` and deterministic score-only MCTS (`PythonMctsProbeClient`, 160 playouts, generic area + stack-baseline leaf heuristic with no position-specific priors):
+
+| Position (9x9) | CGT Form | Exact `T*` / `m*` | Exact Probe `T_wall` / `m` | `L(0)` / `R(0)` | Score-Only MCTS `T_wall` (160p) | C++ Oracle |
+|---|---|---:|---:|---:|---:|:---:|
+| Settled Board | `0` (pure number) | `0.0` / `+0.0` | `0.00` / `+0.00` | `+0.0` / `+0.0` | `0.00` | PASS |
+| Single Dame | `{+1 \| -1}` | `1.0` / `+0.0` | `0.75` / `+0.00` | `+1.0` / `-1.0` | `0.75` | PASS |
+| 1-Stone Atari Gote | `{+3 \| -1}` | `2.0` / `+1.0` | `1.75` / `+1.00` | `+3.0` / `-1.0` | `1.75` | PASS |
+| 3-Stone Atari Gote | `{+7 \| -1}` | `4.0` / `+3.0` | `3.75` / `+3.00` | `+7.0` / `-1.0` | `3.25` | PASS |
+| Black Sente | `{{+9 \| +1} \| -5}` | `5.0` / `+0.0` | `4.75` / `+0.00` | `+1.0` / `-5.0` | `3.75` | PASS |
+
+Notes:
+- With discrete coupon step $\delta = 0.5$, exact switch midpoints sit at $T^* - \delta/2$ (within `±0.25` of continuous $T^*$); mast means $m$ and cold walls $L(0), R(0)$ match exact analytical CGT values to `0.00`.
+- Score-only MCTS (with a position-agnostic leaf evaluator) hits exact temperatures through `T* = 2.0` and preserves strict temperature ordering across all five positions, with finite-playout underestimation on the deeper 3-stone capture and sente trees.
+
+Sample thermograph trace — **Black Sente** (`{{+9 | +1} | -5}`, vertical left wall `L(T) = +1.0` for `T <= 4.0`, sloped right wall `R(T) = -5 + T`, step `0.5`):
+
+| `T` | `L(T)` | `R(T)` | Black move | White move |
+|---:|---:|---:|:---:|:---:|
+| `0.0` | `+1.00` | `-5.00` | `E5` | `E5` |
+| `1.0` | `+1.00` | `-4.00` | `E5` | `E5` |
+| `2.0` | `+1.00` | `-3.00` | `E5` | `E5` |
+| `3.0` | `+1.00` | `-2.00` | `E5` | `E5` |
+| `4.0` | `+1.00` | `-1.00` | `E5` | `E5` |
+| `4.5` | `+0.00` | `+0.00` | `E5` | `E5` |
+| `5.0` | `+0.00` | `+0.00` | `COUPON` | `COUPON` |
+| `6.0` | `+0.00` | `+0.00` | `COUPON` | `COUPON` |
 
 ---
 

@@ -3,12 +3,17 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
-#include <iostream>
+#include <cstdlib>
+#include <latch>
 #include <memory>
 #include <numeric>
+#include <sstream>
+#include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
+#include "game/Action.h"
 #include "game/GameState.h"
 #include "game/game_defs.h"
 #include "play/GTP.h"
@@ -16,81 +21,163 @@
 #include "player/Evaluator.h"
 #include "player/MCTSPlayer.h"
 #include "player/NNEvaluator.h"
-#include "player/RandomPlayer.h"
 
 namespace {
 
-TEST(PlayerTest, DISABLED_GameSpeedTest) {
-  constexpr std::size_t kNumIters = 10;
-  constexpr std::size_t kNumGames = 1000;
-  double sum = 0.0;
-  for (std::size_t j = 0; j < kNumIters; ++j) {
-    const auto start = std::chrono::steady_clock::now();
-    for (std::size_t i = 0; i < kNumGames; ++i) {
-      game::GameState state(7.5f);
-      RandomPlayer black_player;
-      RandomPlayer white_player;
-      while (!state.done()) {
-        if (state.get_turn() == game::Color::kBlack) {
-          state.move(black_player.get_move(state));
-        } else {
-          state.move(white_player.get_move(state));
-        }
-      }
-    }
-    const auto end = std::chrono::steady_clock::now();
-    const std::chrono::duration<double> diff = end - start;
-    sum += diff.count();
-  }
-  std::cout << "avg: " << std::fixed << sum / kNumIters << '\n';
+std::string GetFixtureModelPath() {
+  const char* const env_path = std::getenv("ROOST_TEST_MODEL_PT");
+  return (env_path != nullptr) ? std::string(env_path) : std::string();
 }
 
-TEST(PlayerTest, DISABLED_MultiThreadNNTest) {
-  constexpr std::size_t kNumThreads = 16;
-  std::shared_ptr<Evaluator> eval = std::make_shared<NNEvaluator>(
-      "net3.pt",
-      NNEvaluator::Options{.max_batch_size = static_cast<int>(kNumThreads)});
-  std::vector<game::GameState> states;
-  std::vector<float> evals(kNumThreads, 0.0f);
-  states.reserve(kNumThreads);
-  RandomPlayer black_player;
-  RandomPlayer white_player;
-  for (std::size_t i = 0; i < kNumThreads; ++i) {
-    states.emplace_back(7.5f);
-    states[i].move(black_player.get_move(states[i]));
-    states[i].move(white_player.get_move(states[i]));
+testing::AssertionResult CheckValidEvaluation(
+    const Evaluator::Evaluation& eval) {
+  if (eval.policy.size() != static_cast<std::size_t>(game::kNumActions)) {
+    return testing::AssertionFailure()
+           << "Unexpected policy size: " << eval.policy.size();
   }
-  auto task = [&eval, &states, &evals](std::size_t tid) {
-    const Evaluator::Evaluation x = eval->Evaluate(states[tid]);
-    evals[tid] = x.value;
-    ASSERT_TRUE(evals[tid] < 1.001f && evals[tid] > -1.001f);
-    const float sum = std::accumulate(x.policy.begin(), x.policy.end(), 0.0f);
-    ASSERT_TRUE(sum > 1.0f - 1e-3f && sum < 1.0f + 1e-3f);
-  };
+  for (std::size_t i = 0; i < eval.policy.size(); ++i) {
+    if (!std::isfinite(eval.policy[i]) || eval.policy[i] < 0.0f) {
+      return testing::AssertionFailure()
+             << "Invalid policy[" << i << "] = " << eval.policy[i];
+    }
+  }
+  const float sum =
+      std::accumulate(eval.policy.begin(), eval.policy.end(), 0.0f);
+  if (!std::isfinite(sum) || std::abs(sum - 1.0f) > 1e-3f) {
+    return testing::AssertionFailure()
+           << "Policy sum is not normalized: " << sum;
+  }
+  if (!std::isfinite(eval.value) || eval.value < -1.001f ||
+      eval.value > 1.001f) {
+    return testing::AssertionFailure()
+           << "Win value out of range: " << eval.value;
+  }
+  if (!std::isfinite(eval.score_mean)) {
+    return testing::AssertionFailure()
+           << "Score mean is not finite: " << eval.score_mean;
+  }
+  return testing::AssertionSuccess();
+}
 
-  std::vector<std::thread> threads;
-  threads.reserve(kNumThreads);
-  for (std::size_t i = 0; i < kNumThreads; ++i) {
-    threads.emplace_back(task, i);
+TEST(NNEvaluatorTest, InvalidArgsAndMissingModelThrow) {
+  EXPECT_THROW((void)NNEvaluator("unused.pt", {.max_batch_size = 0}),
+               std::invalid_argument);
+  EXPECT_THROW((void)NNEvaluator("unused.pt", {.max_batch_size = -2}),
+               std::invalid_argument);
+  EXPECT_THROW((void)NNEvaluator("unused.pt",
+                                 {.max_batch_size = 1,
+                                  .timeout = std::chrono::milliseconds(-1)}),
+               std::invalid_argument);
+  EXPECT_THROW((void)NNEvaluator("/nonexistent/roost_missing_model.pt",
+                                 {.max_batch_size = 1}),
+               std::runtime_error);
+}
+
+TEST(NNEvaluatorTest, SingleThreadEvaluationReturnsFiniteNormalizedOutputs) {
+  const std::string model_path = GetFixtureModelPath();
+  if (model_path.empty()) {
+    GTEST_SKIP() << "Set ROOST_TEST_MODEL_PT to run TorchScript model tests.";
   }
-  for (auto& worker : threads) {
+
+  NNEvaluator eval(model_path, {.max_batch_size = 1});
+
+  game::GameState state(7.5f);
+  const Evaluator::Evaluation initial_eval = eval.Evaluate(state);
+  EXPECT_TRUE(CheckValidEvaluation(initial_eval));
+
+  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 4, 4));
+  state.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 2, 2));
+  const Evaluator::Evaluation mid_eval = eval.Evaluate(state);
+  EXPECT_TRUE(CheckValidEvaluation(mid_eval));
+
+  game::GameState terminal(7.5f);
+  terminal.move(game::Action(game::Color::kBlack, game::ActionType::kPass));
+  terminal.move(game::Action(game::Color::kWhite, game::ActionType::kPass));
+  ASSERT_TRUE(terminal.done());
+  const Evaluator::Evaluation term_eval = eval.Evaluate(terminal);
+  EXPECT_TRUE(term_eval.policy.empty());
+  EXPECT_FLOAT_EQ(term_eval.value, -1.0f);
+  EXPECT_FLOAT_EQ(term_eval.score_mean, 0.0f);
+}
+
+TEST(NNEvaluatorTest, MultiThreadBatchedMatchesSingleThread) {
+  const std::string model_path = GetFixtureModelPath();
+  if (model_path.empty()) {
+    GTEST_SKIP() << "Set ROOST_TEST_MODEL_PT to run TorchScript model tests.";
+  }
+
+  // Six threads on max batch 4 exercise both full and partial batches.
+  constexpr int kNumThreads = 6;
+  constexpr int kMaxBatchSize = 4;
+
+  std::vector<game::GameState> states;
+  for (int i = 0; i < kNumThreads; ++i) {
+    game::GameState state(7.5f);
+    state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay,
+                            i / game::kBoardSize, i % game::kBoardSize));
+    states.push_back(std::move(state));
+  }
+
+  NNEvaluator batched_eval(model_path, {.max_batch_size = kMaxBatchSize});
+  std::vector<Evaluator::Evaluation> batched_results(
+      static_cast<std::size_t>(kNumThreads), Evaluator::Evaluation({}, 0.0f));
+  std::latch start_gate(kNumThreads);
+  std::vector<std::thread> workers;
+  for (int i = 0; i < kNumThreads; ++i) {
+    workers.push_back(
+        std::thread([&batched_eval, &states, &batched_results, &start_gate, i] {
+          start_gate.arrive_and_wait();
+          batched_results[static_cast<std::size_t>(i)] =
+              batched_eval.Evaluate(states[static_cast<std::size_t>(i)]);
+        }));
+  }
+  for (std::thread& worker : workers) {
     worker.join();
   }
-  std::shared_ptr<Evaluator> st_eval = std::make_shared<NNEvaluator>(
-      "net3.pt", NNEvaluator::Options{.max_batch_size = 1});
-  for (std::size_t i = 0; i < kNumThreads; ++i) {
-    const Evaluator::Evaluation x = st_eval->Evaluate(states[i]);
-    ASSERT_LT(std::abs(x.value - evals[i]), 1e-4f);
+
+  NNEvaluator single_eval(model_path, {.max_batch_size = 1});
+  for (int i = 0; i < kNumThreads; ++i) {
+    SCOPED_TRACE(i);
+    const Evaluator::Evaluation& batched =
+        batched_results[static_cast<std::size_t>(i)];
+    ASSERT_TRUE(CheckValidEvaluation(batched));
+    const Evaluator::Evaluation single =
+        single_eval.Evaluate(states[static_cast<std::size_t>(i)]);
+    ASSERT_TRUE(CheckValidEvaluation(single));
+    EXPECT_NEAR(batched.value, single.value, 1e-4f);
+    EXPECT_NEAR(batched.score_mean, single.score_mean, 1e-4f);
+    for (std::size_t a = 0; a < single.policy.size(); ++a) {
+      EXPECT_NEAR(batched.policy[a], single.policy[a], 1e-4f);
+    }
   }
 }
 
-TEST(PlayerTest, DISABLED_GTPTest) {
-  std::shared_ptr<Evaluator> eval = std::make_shared<NNEvaluator>(
-      "lognet43.pt", NNEvaluator::Options{.max_batch_size = 1});
-  std::shared_ptr<AbstractPlayer> engine =
-      std::make_shared<MCTSPlayer>(eval, 100, true);
-  GTP gtp_runner(engine);
-  gtp_runner.run();
+TEST(NNEvaluatorTest, MctsAndGtpRunWithModel) {
+  const std::string model_path = GetFixtureModelPath();
+  if (model_path.empty()) {
+    GTEST_SKIP() << "Set ROOST_TEST_MODEL_PT to run TorchScript model tests.";
+  }
+
+  auto eval = std::make_shared<NNEvaluator>(
+      model_path, NNEvaluator::Options{.max_batch_size = 1});
+  auto engine = std::make_shared<MCTSPlayer>(eval, /*playouts=*/12,
+                                             /*eval_mode=*/true);
+
+  const game::GameState state(7.5f);
+  std::string playout_log;
+  const game::Action move = engine->get_move(state, &playout_log);
+  EXPECT_TRUE(state.is_legal_action(move));
+  EXPECT_NE(playout_log.find("C["), std::string::npos);
+
+  GTP gtp(engine);
+  std::istringstream in("eval_state\nquit\n");
+  std::ostringstream out;
+  std::ostringstream err;
+  gtp.run(in, out, err);
+  const std::string output = out.str();
+  EXPECT_NE(output.find("= winrate "), std::string::npos);
+  EXPECT_NE(output.find(" score_mean "), std::string::npos);
+  EXPECT_NE(output.find(" best_move "), std::string::npos);
 }
 
 }  // namespace

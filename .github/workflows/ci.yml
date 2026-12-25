@@ -15,44 +15,81 @@ concurrency:
 
 jobs:
   build-test-eval:
-    name: Build roost_core, test, and eval
+    name: Build, test, lint, and eval
     runs-on: ubuntu-latest
+    timeout-minutes: 25
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install C++ build dependencies
+      - name: Install C++ and lint dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends \
-            cmake g++ libgtest-dev
-
-      - name: Build roost_core, core_unit_tests, and roost_oracle (ASan/UBSan)
-        run: |
-          cmake -S cpp -B cpp/build-debug -DCMAKE_BUILD_TYPE=Debug
-          cmake --build cpp/build-debug --target core_unit_tests -j"$(nproc)"
-
-      - name: Run C++ unit tests (ctest)
-        run: ctest --test-dir cpp/build-debug --output-on-failure
+            cmake g++ libgtest-dev clang-format shellcheck
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
 
       - name: Install Python test and eval dependencies
         run: |
           python -m pip install --upgrade pip
-          # C++ NNEvaluator loads TorchScript via torch::jit::load; PyTorch 2.16
-          # removed torch.jit.script.
+          # C++ NNEvaluator loads TorchScript with torch::jit::load; PyTorch
+          # 2.16 removed torch.jit.script.
           python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu \
-            numpy pytest ruff "torch<2.16"
+            numpy pytest ruff mypy "torch<2.16"
 
-      - name: Lint and format check (ruff)
+      - name: Lint and format checks (ruff, mypy, shellcheck, clang-format)
         run: |
           ruff check .
           ruff format --check .
+          mypy --exclude '^(cpp/build|archive|runs|kaggle|tests)/' .
+          shellcheck scripts/*.sh
+          python3 cpp/build_support/run_clang_format.py clang-format \
+            cpp/build_support/clang_format_exclusions.txt \
+            --source_dirs cpp/src,cpp/test --quiet
+
+      - name: Build and run BatchingEvaluator tests (TSan)
+        run: |
+          cmake -S cpp -B cpp/build-tsan \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DROOST_SANITIZER=thread
+          cmake --build cpp/build-tsan --target core_unit_tests -j"$(nproc)"
+          ./cpp/build-tsan/core_unit_tests --gtest_filter='BatchingEvaluator*'
+
+      - name: Build roost_core, core_unit_tests, and roost_oracle (ASan/UBSan)
+        run: |
+          cmake -S cpp -B cpp/build-debug -DCMAKE_BUILD_TYPE=Debug
+          cmake --build cpp/build-debug --target core_unit_tests -j"$(nproc)"
+
+      - name: Run C++ core unit tests (ctest)
+        run: ctest --test-dir cpp/build-debug --output-on-failure
+
+      - name: Build roost and nn_unit_tests with CPU LibTorch (Release)
+        run: |
+          TORCH_CMAKE="$(python -c 'import torch; print(torch.utils.cmake_prefix_path)')"
+          cmake -S cpp -B cpp/build-release \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DROOST_SANITIZER=none \
+            -DCMAKE_PREFIX_PATH="${TORCH_CMAKE}" \
+            -DCMAKE_CXX_FLAGS="-DUSE_CPU_ONLY"
+          cmake --build cpp/build-release --target roost --target nn_unit_tests -j"$(nproc)"
+
+      - name: Run C++ NN unit tests with TorchScript fixture
+        run: |
+          python - << 'EOF'
+          import torch
+          import net
+
+          model = net.Net(board_size=9, num_filters=4, num_blocks=1)
+          model.eval()
+          torch.jit.script(model).save("/tmp/roost_test_model.pt")
+          EOF
+          ROOST_TEST_MODEL_PT=/tmp/roost_test_model.pt \
+            ctest --test-dir cpp/build-release --output-on-failure -R nn_unit_tests
 
       - name: Run Python test suite (pytest + C++ oracle fuzzer)
         run: python -m pytest -v tests/

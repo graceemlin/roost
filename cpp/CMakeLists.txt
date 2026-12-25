@@ -1,6 +1,12 @@
 cmake_minimum_required(VERSION 3.16)
 project(roost LANGUAGES CXX)
 
+if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE "Release" CACHE STRING
+    "Build type (Release, Debug, RelWithDebInfo, MinSizeRel)" FORCE
+  )
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -10,11 +16,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(Torch QUIET)
 find_package(Threads REQUIRED)
 
-set(ROOST_WARNING_FLAGS -fPIC -Wall -Wextra -Werror)
-set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -O3")
-set(
-  CMAKE_CXX_FLAGS_DEBUG
-  "${CMAKE_CXX_FLAGS_DEBUG} -O0 -ggdb -fsanitize=address,undefined -fno-omit-frame-pointer -fno-optimize-sibling-calls"
+set(ROOST_SANITIZER "" CACHE STRING
+  "Sanitizer mode: '' or auto (Debug ASan+UBSan), address, thread, or none"
 )
 
 set(CORE_SOURCES
@@ -30,17 +33,73 @@ set(CORE_SOURCES
 add_library(roost_core STATIC ${CORE_SOURCES})
 target_include_directories(roost_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/include)
 target_link_libraries(roost_core PUBLIC Threads::Threads)
-target_compile_options(roost_core PUBLIC ${ROOST_WARNING_FLAGS})
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-  target_link_options(roost_core PUBLIC -fsanitize=address,undefined)
+
+set(ROOST_GNU_CLANG
+  "$<OR:$<CXX_COMPILER_ID:GNU>,$<CXX_COMPILER_ID:Clang>,$<CXX_COMPILER_ID:AppleClang>>"
+)
+target_compile_options(
+  roost_core
+  PUBLIC
+    "$<${ROOST_GNU_CLANG}:-fPIC;-Wall;-Wextra;-Werror>"
+    "$<$<AND:${ROOST_GNU_CLANG},$<CONFIG:Release>>:-O3>"
+    "$<$<AND:${ROOST_GNU_CLANG},$<CONFIG:Debug>>:-O0;-ggdb>"
+)
+
+string(TOLOWER "${ROOST_SANITIZER}" ROOST_SAN_MODE)
+if(ROOST_SAN_MODE STREQUAL "" OR ROOST_SAN_MODE STREQUAL "auto")
+  set(ROOST_SAN_COND "$<AND:${ROOST_GNU_CLANG},$<CONFIG:Debug>>")
+  target_compile_options(
+    roost_core
+    PUBLIC
+      "$<${ROOST_SAN_COND}:-fsanitize=address;-fsanitize=undefined;-fno-omit-frame-pointer;-fno-optimize-sibling-calls>"
+  )
+  target_link_options(
+    roost_core
+    PUBLIC
+      "$<${ROOST_SAN_COND}:-fsanitize=address;-fsanitize=undefined>"
+  )
+elseif(ROOST_SAN_MODE STREQUAL "address")
+  target_compile_options(
+    roost_core
+    PUBLIC
+      "$<${ROOST_GNU_CLANG}:-fsanitize=address;-fsanitize=undefined;-fno-omit-frame-pointer;-fno-optimize-sibling-calls>"
+  )
+  target_link_options(
+    roost_core
+    PUBLIC
+      "$<${ROOST_GNU_CLANG}:-fsanitize=address;-fsanitize=undefined>"
+  )
+elseif(ROOST_SAN_MODE STREQUAL "thread")
+  target_compile_options(
+    roost_core
+    PUBLIC
+      "$<${ROOST_GNU_CLANG}:-fsanitize=thread;-fno-omit-frame-pointer>"
+  )
+  target_link_options(
+    roost_core
+    PUBLIC
+      "$<${ROOST_GNU_CLANG}:-fsanitize=thread>"
+  )
+elseif(NOT ROOST_SAN_MODE STREQUAL "none")
+  message(FATAL_ERROR
+    "Unsupported ROOST_SANITIZER='${ROOST_SANITIZER}'. "
+    "Use '', auto, address, thread, or none."
+  )
 endif()
 
+set(ROOST_TORCH_OLD_ABI OFF)
 if(Torch_FOUND)
   message(STATUS "Found LibTorch: building roost executable and NN tests.")
   separate_arguments(ROOST_TORCH_CXX_FLAGS NATIVE_COMMAND "${TORCH_CXX_FLAGS}")
+  if(ROOST_TORCH_CXX_FLAGS)
+    # Apply Torch ABI flags to roost_core so all targets share one C++ ABI.
+    target_compile_options(roost_core PUBLIC ${ROOST_TORCH_CXX_FLAGS})
+    if(TORCH_CXX_FLAGS MATCHES "_GLIBCXX_USE_CXX11_ABI=0")
+      set(ROOST_TORCH_OLD_ABI ON)
+    endif()
+  endif()
   add_executable(roost src/main.cpp)
   target_link_libraries(roost PRIVATE roost_core "${TORCH_LIBRARIES}")
-  target_compile_options(roost PRIVATE ${ROOST_TORCH_CXX_FLAGS})
 else()
   message(STATUS "LibTorch not found: skipping roost executable and NN tests; building roost_core and core_unit_tests.")
 endif()
@@ -63,10 +122,19 @@ if(CLANG_FORMAT_BIN AND Python3_FOUND)
   )
 endif()
 
-# GoogleTest: prefer system package, fallback to FetchContent.
+# GoogleTest: prefer system package unless LibTorch uses pre-C++11 ABI,
+# which mismatches ABI=1 system libgtest.
 enable_testing()
-find_package(GTest QUIET)
+set(GTest_FOUND FALSE)
+if(NOT ROOST_TORCH_OLD_ABI)
+  find_package(GTest QUIET)
+else()
+  message(STATUS "LibTorch uses pre-C++11 ABI: building GoogleTest with matching ABI.")
+endif()
 if(NOT GTest_FOUND)
+  if(ROOST_TORCH_OLD_ABI AND ROOST_TORCH_CXX_FLAGS)
+    add_compile_options(${ROOST_TORCH_CXX_FLAGS})
+  endif()
   include(FetchContent)
   FetchContent_Declare(
     googletest
@@ -94,6 +162,5 @@ add_dependencies(core_unit_tests roost_oracle)
 if(Torch_FOUND)
   add_executable(nn_unit_tests test/player_test.cpp)
   target_link_libraries(nn_unit_tests PRIVATE roost_core GTest::gtest_main "${TORCH_LIBRARIES}")
-  target_compile_options(nn_unit_tests PRIVATE ${ROOST_TORCH_CXX_FLAGS})
   add_test(NAME nn_unit_tests COMMAND nn_unit_tests)
 endif()

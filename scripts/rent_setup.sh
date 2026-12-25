@@ -60,11 +60,11 @@ fi
 PY="${PYTHON:-python3}"
 if ! "${PY}" -c "import torch" >/dev/null 2>&1; then
   if command -v nvidia-smi >/dev/null 2>&1 && [[ "${FORCE_CPU}" -eq 0 ]]; then
-    log "Installing CUDA PyTorch..."
-    "${PY}" -m pip install -q torch --index-url https://download.pytorch.org/whl/cu124
+    log "Installing CUDA PyTorch (<2.16 for TorchScript)..."
+    "${PY}" -m pip install -q "torch<2.16" --index-url https://download.pytorch.org/whl/cu124
   else
-    log "Installing CPU PyTorch..."
-    "${PY}" -m pip install -q torch --index-url https://download.pytorch.org/whl/cpu
+    log "Installing CPU PyTorch (<2.16 for TorchScript)..."
+    "${PY}" -m pip install -q "torch<2.16" --index-url https://download.pytorch.org/whl/cpu
   fi
 fi
 "${PY}" -m pip install -q numpy tensorboard

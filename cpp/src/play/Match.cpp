@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -14,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "game/Action.h"
 #include "game/GameState.h"
@@ -119,6 +122,46 @@ void ValidateMatchConfig(const MatchConfig& cfg) {
 }
 
 }  // namespace
+
+std::vector<MatchConfig> BuildPairedOpenings(const int games,
+                                             const std::string& save_dir,
+                                             const std::uint32_t seed) {
+  if (games < 0) {
+    throw std::invalid_argument("BuildPairedOpenings games must be >= 0");
+  }
+  const int num_pairs = (games / 2) + (games % 2);
+  std::vector<MatchConfig> pair_configs;
+  pair_configs.reserve(static_cast<std::size_t>(num_pairs));
+  std::mt19937 rng(seed);
+  std::uniform_int_distribution<int> coord_dist(2, 6);
+  std::uniform_int_distribution<int> stack_steps_dist(4, 28);
+  std::uniform_real_distribution<float> unit_dist(0.0f, 1.0f);
+  for (int p = 0; p < num_pairs; ++p) {
+    MatchConfig cfg;
+    cfg.komi = kDefaultMatchKomi;
+    cfg.resign_enabled = false;
+    cfg.output_dir = save_dir;
+    if (unit_dist(rng) >= 0.25f) {
+      const int steps = stack_steps_dist(rng);
+      cfg.coupon_config =
+          game::CouponConfig{static_cast<float>(steps) * 0.5f, 0.5f, steps};
+    }
+    const int bx = coord_dist(rng);
+    const int by = coord_dist(rng);
+    int wx = coord_dist(rng);
+    int wy = coord_dist(rng);
+    while (wx == bx && wy == by) {
+      wx = coord_dist(rng);
+      wy = coord_dist(rng);
+    }
+    cfg.opening_moves = {
+        game::Action(game::Color::kBlack, game::ActionType::kPlay, bx, by),
+        game::Action(game::Color::kWhite, game::ActionType::kPlay, wx, wy),
+    };
+    pair_configs.push_back(std::move(cfg));
+  }
+  return pair_configs;
+}
 
 Match::Match(std::shared_ptr<AbstractPlayer> black,
              std::shared_ptr<AbstractPlayer> white, MatchConfig config)

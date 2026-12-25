@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -2836,6 +2837,94 @@ TEST(GameTest, GtpEvalStateIsIdempotentAndDoesNotMutateEngine) {
   EXPECT_NE(
       resp_with_eval[3].find(" best_move " + resp_without_eval[3].substr(2)),
       std::string::npos);
+}
+
+TEST(GameTest, BuildPairedOpeningsDeterminismSeedsAndEdgeCases) {
+  EXPECT_TRUE(BuildPairedOpenings(/*games=*/0, "out_dir").empty());
+  EXPECT_THROW((void)BuildPairedOpenings(/*games=*/-1, "out_dir"),
+               std::invalid_argument);
+  EXPECT_EQ(BuildPairedOpenings(/*games=*/1, "out_dir").size(), 1U);
+  EXPECT_EQ(BuildPairedOpenings(/*games=*/5, "out_dir").size(), 3U);
+  EXPECT_EQ(BuildPairedOpenings(/*games=*/6, "out_dir").size(), 3U);
+
+  const std::vector<MatchConfig> default_a =
+      BuildPairedOpenings(/*games=*/12, "eval_dir");
+  const std::vector<MatchConfig> default_b =
+      BuildPairedOpenings(/*games=*/12, "eval_dir", kDefaultOpeningSeed);
+  ASSERT_EQ(default_a.size(), 6U);
+  ASSERT_EQ(default_b.size(), 6U);
+
+#ifdef __GLIBCXX__
+  // Golden first 2 pairs for seed 2026 from libstdc++ mt19937 distributions.
+  EXPECT_EQ(default_a[0].coupon_config.num_coupons, 0);
+  ASSERT_EQ(default_a[0].opening_moves.size(), 2U);
+  EXPECT_EQ(default_a[0].opening_moves[0].get_index(), 49);
+  EXPECT_EQ(default_a[0].opening_moves[1].get_index(), 60);
+  EXPECT_EQ(default_a[1].coupon_config.num_coupons, 6);
+  EXPECT_FLOAT_EQ(default_a[1].coupon_config.top_coupon, 3.0f);
+  ASSERT_EQ(default_a[1].opening_moves.size(), 2U);
+  EXPECT_EQ(default_a[1].opening_moves[0].get_index(), 49);
+  EXPECT_EQ(default_a[1].opening_moves[1].get_index(), 24);
+#endif
+
+  for (std::size_t i = 0; i < default_a.size(); ++i) {
+    SCOPED_TRACE(i);
+    const MatchConfig& cfg_a = default_a[i];
+    const MatchConfig& cfg_b = default_b[i];
+    EXPECT_FLOAT_EQ(cfg_a.komi, kDefaultMatchKomi);
+    EXPECT_FALSE(cfg_a.resign_enabled);
+    EXPECT_EQ(cfg_a.output_dir, "eval_dir");
+    EXPECT_EQ(cfg_a.coupon_config.num_coupons, cfg_b.coupon_config.num_coupons);
+    EXPECT_FLOAT_EQ(cfg_a.coupon_config.top_coupon,
+                    cfg_b.coupon_config.top_coupon);
+    EXPECT_FLOAT_EQ(cfg_a.coupon_config.coupon_step,
+                    cfg_b.coupon_config.coupon_step);
+    ASSERT_EQ(cfg_a.opening_moves.size(), 2U);
+    ASSERT_EQ(cfg_b.opening_moves.size(), 2U);
+    EXPECT_EQ(cfg_a.opening_moves[0].get_index(),
+              cfg_b.opening_moves[0].get_index());
+    EXPECT_EQ(cfg_a.opening_moves[1].get_index(),
+              cfg_b.opening_moves[1].get_index());
+
+    const game::Action& black_move = cfg_a.opening_moves[0];
+    const game::Action& white_move = cfg_a.opening_moves[1];
+    EXPECT_EQ(black_move.get_color(), game::Color::kBlack);
+    EXPECT_EQ(white_move.get_color(), game::Color::kWhite);
+    EXPECT_EQ(black_move.get_type(), game::ActionType::kPlay);
+    EXPECT_EQ(white_move.get_type(), game::ActionType::kPlay);
+    EXPECT_GE(black_move.get_x(), 2);
+    EXPECT_LE(black_move.get_x(), 6);
+    EXPECT_GE(black_move.get_y(), 2);
+    EXPECT_LE(black_move.get_y(), 6);
+    EXPECT_GE(white_move.get_x(), 2);
+    EXPECT_LE(white_move.get_x(), 6);
+    EXPECT_GE(white_move.get_y(), 2);
+    EXPECT_LE(white_move.get_y(), 6);
+    EXPECT_NE(black_move.get_index(), white_move.get_index());
+
+    game::GameState replay_state(cfg_a.komi, cfg_a.coupon_config);
+    EXPECT_TRUE(replay_state.is_legal_action(black_move));
+    replay_state.move(black_move);
+    EXPECT_TRUE(replay_state.is_legal_action(white_move));
+    replay_state.move(white_move);
+  }
+
+  const std::vector<MatchConfig> alt_seed =
+      BuildPairedOpenings(/*games=*/12, "eval_dir", /*seed=*/7777);
+  ASSERT_EQ(alt_seed.size(), default_a.size());
+  bool found_diff = false;
+  for (std::size_t i = 0; i < default_a.size(); ++i) {
+    if (default_a[i].opening_moves[0].get_index() !=
+            alt_seed[i].opening_moves[0].get_index() ||
+        default_a[i].opening_moves[1].get_index() !=
+            alt_seed[i].opening_moves[1].get_index() ||
+        default_a[i].coupon_config.num_coupons !=
+            alt_seed[i].coupon_config.num_coupons) {
+      found_diff = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(found_diff);
 }
 
 }  // namespace

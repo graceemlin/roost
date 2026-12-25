@@ -2,6 +2,7 @@
 #define ROOST_PLAY_MATCH_H_
 
 #include <array>
+#include <cstdint>
 #include <memory>
 #include <random>
 #include <string>
@@ -15,6 +16,7 @@ inline constexpr float kResignThreshold = 0.05f;
 inline constexpr float kNoResignPct = 0.25f;
 inline constexpr int kResignConsecutiveMoves = 8;
 inline constexpr float kDefaultMatchKomi = 7.5f;
+inline constexpr std::uint32_t kDefaultOpeningSeed = 2026;
 
 // Configuration for a single or randomized Environmental Go match.
 struct MatchConfig {
@@ -39,6 +41,12 @@ struct MatchConfig {
   // Directory where "<game_id>.sgf" is written.
   std::string output_dir = ".";
 };
+
+// Builds deterministic color-paired opening configs for strength evaluation.
+// Returns one config per pair of games using the given RNG seed.
+std::vector<MatchConfig> BuildPairedOpenings(
+    int games, const std::string& save_dir,
+    std::uint32_t seed = kDefaultOpeningSeed);
 
 class Match {
  public:

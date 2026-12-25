@@ -4,13 +4,13 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <filesystem>
 #include <iostream>
 #include <limits>
 #include <memory>
 #include <optional>
-#include <random>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -55,6 +55,30 @@ std::optional<int> ParseRequiredIntArg(const std::string_view name,
                                        const int min_value,
                                        const int max_value) {
   const std::optional<int> parsed = ParseStrictInt(raw, min_value, max_value);
+  if (!parsed.has_value()) {
+    std::cerr << "Invalid " << name << " value: " << raw << '\n';
+    return std::nullopt;
+  }
+  return parsed;
+}
+
+std::optional<std::uint32_t> ParseStrictUint32(const std::string_view text) {
+  if (text.empty()) {
+    return std::nullopt;
+  }
+  std::uint32_t parsed = 0;
+  const char* const begin = text.data();
+  const char* const end = begin + text.size();
+  const auto [ptr, ec] = std::from_chars(begin, end, parsed);
+  if (ec != std::errc{} || ptr != end) {
+    return std::nullopt;
+  }
+  return parsed;
+}
+
+std::optional<std::uint32_t> ParseRequiredUint32Arg(
+    const std::string_view name, const std::string_view raw) {
+  const std::optional<std::uint32_t> parsed = ParseStrictUint32(raw);
   if (!parsed.has_value()) {
     std::cerr << "Invalid " << name << " value: " << raw << '\n';
     return std::nullopt;
@@ -254,7 +278,8 @@ std::optional<int> TestStrength(const std::string& model1_file,
                                 const std::string& model2_file,
                                 const int num_threads, const int games,
                                 const int playouts, const std::string& save_dir,
-                                const NNEvaluator::Precision precision) {
+                                const NNEvaluator::Precision precision,
+                                const std::uint32_t opening_seed) {
   const int eval_batch_size = std::clamp(num_threads, 1, 16);
   std::shared_ptr<Evaluator> model1_eval = std::make_shared<NNEvaluator>(
       model1_file, NNEvaluator::Options{.max_batch_size = eval_batch_size,
@@ -267,41 +292,11 @@ std::optional<int> TestStrength(const std::string& model1_file,
   const auto start = std::chrono::system_clock::now();
   fs::create_directories(save_dir);
 
-  // Build deterministic, color-paired Environmental Go opening setups so every
-  // pair (2p, 2p+1) tests both models on the exact same coupon stack and 2-ply
-  // inner-5x5 opening with swapped colors (avoiding duplicate deterministic
-  // games while keeping full-strength argmax eval_mode=true).
-  const int num_pairs = (games + 1) / 2;
-  std::vector<MatchConfig> pair_configs;
-  pair_configs.reserve(static_cast<std::size_t>(num_pairs));
-  std::mt19937 rng(2026);
-  std::uniform_int_distribution<int> coord_dist(2, 6);
-  std::uniform_int_distribution<int> stack_steps_dist(4, 28);
-  std::uniform_real_distribution<float> unit_dist(0.0f, 1.0f);
-  for (int p = 0; p < num_pairs; ++p) {
-    MatchConfig cfg;
-    cfg.komi = kDefaultMatchKomi;
-    cfg.resign_enabled = false;
-    cfg.output_dir = save_dir;
-    if (unit_dist(rng) >= 0.25f) {
-      const int steps = stack_steps_dist(rng);
-      cfg.coupon_config =
-          game::CouponConfig{static_cast<float>(steps) * 0.5f, 0.5f, steps};
-    }
-    const int bx = coord_dist(rng);
-    const int by = coord_dist(rng);
-    int wx = coord_dist(rng);
-    int wy = coord_dist(rng);
-    while (wx == bx && wy == by) {
-      wx = coord_dist(rng);
-      wy = coord_dist(rng);
-    }
-    cfg.opening_moves = {
-        game::Action(game::Color::kBlack, game::ActionType::kPlay, bx, by),
-        game::Action(game::Color::kWhite, game::ActionType::kPlay, wx, wy),
-    };
-    pair_configs.push_back(std::move(cfg));
-  }
+  // Build deterministic, color-paired opening setups so each pair (2p, 2p+1)
+  // tests both models on the same coupon stack and 2-ply opening with swapped
+  // colors.
+  const std::vector<MatchConfig> pair_configs =
+      BuildPairedOpenings(games, save_dir, opening_seed);
 
   auto task = [model1_eval, model2_eval, num_threads, games, playouts,
                &pair_configs, win_counter, game_counter,
@@ -425,7 +420,7 @@ int RunMain(const int argc, char* argv[]) {
     if (argc < 7) {
       std::cerr << "test_strength usage: ./roost test_strength "
                    "<model_1_file> <model_2_file> <num_games> <num_threads> "
-                   "<num_playouts> [--fp16]\n";
+                   "<num_playouts> [--fp16] [--opening-seed <uint32>]\n";
       return 1;
     }
     const std::optional<int> num_games =
@@ -439,10 +434,22 @@ int RunMain(const int argc, char* argv[]) {
       return 1;
     }
     NNEvaluator::Precision precision = NNEvaluator::Precision::kFloat32;
+    std::uint32_t opening_seed = kDefaultOpeningSeed;
     for (int i = 7; i < argc; ++i) {
       const std::string_view arg = argv[i];
       if (arg == "--fp16") {
         precision = NNEvaluator::Precision::kFloat16;
+      } else if (arg == "--opening-seed") {
+        if (i + 1 >= argc) {
+          std::cerr << "--opening-seed requires an integer argument\n";
+          return 1;
+        }
+        const std::optional<std::uint32_t> parsed =
+            ParseRequiredUint32Arg("--opening-seed", argv[++i]);
+        if (!parsed.has_value()) {
+          return 1;
+        }
+        opening_seed = *parsed;
       } else {
         std::cerr << "Unknown flag: " << arg << '\n';
         return 1;
@@ -450,7 +457,7 @@ int RunMain(const int argc, char* argv[]) {
     }
     const std::optional<int> wins =
         TestStrength(argv[2], argv[3], *num_threads, *num_games, *num_playouts,
-                     "test_strength", precision);
+                     "test_strength", precision, opening_seed);
     if (!wins.has_value()) {
       return 1;
     }

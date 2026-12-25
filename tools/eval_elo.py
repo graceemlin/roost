@@ -34,6 +34,7 @@ import generate_data  # noqa: E402
 ROOST_BIN = REPO_ROOT / "cpp" / "build-release" / "roost"
 _GEN_RE = re.compile(r"gen(\d+)(?:_b\d+c\d+)?\.pt$")
 _WILSON_Z = 1.959963984540054
+_MAX_OPENING_SEED = (1 << 32) - 1
 
 
 @dataclasses.dataclass(frozen=True)
@@ -125,6 +126,15 @@ def load_metrics_by_gen(
     return out
 
 
+def _validate_opening_seed(opening_seed: int | None) -> None:
+    """Checks that an optional opening seed fits in uint32."""
+    if opening_seed is not None and (
+        isinstance(opening_seed, bool)
+        or not 0 <= opening_seed <= _MAX_OPENING_SEED
+    ):
+        raise ValueError(f"--opening-seed must be in [0, {_MAX_OPENING_SEED}].")
+
+
 def run_match(
     candidate: pathlib.Path,
     baseline: pathlib.Path,
@@ -132,6 +142,7 @@ def run_match(
     threads: int,
     playouts: int,
     roost_bin: pathlib.Path = ROOST_BIN,
+    opening_seed: int | None = None,
 ) -> tuple[int, int, int]:
     """Runs ``roost test_strength`` in a temp directory and parses results."""
     if games < 2 or games % 2 != 0:
@@ -140,6 +151,7 @@ def run_match(
         )
     if threads < 1:
         raise ValueError("--threads must be >= 1.")
+    _validate_opening_seed(opening_seed)
     env = os.environ.copy()
     env["OMP_NUM_THREADS"] = "1"
     env["MKL_NUM_THREADS"] = "1"
@@ -155,6 +167,8 @@ def run_match(
             str(threads),
             str(playouts),
         ]
+        if opening_seed is not None:
+            cmd.extend(["--opening-seed", str(opening_seed)])
         res = subprocess.run(
             cmd,
             cwd=str(tmp_path),
@@ -280,8 +294,8 @@ def format_markdown(
     return "\n".join(lines)
 
 
-def main(argv: list[str] | None = None) -> None:
-    """CLI entry point for head-to-head checkpoint Elo evaluation."""
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Builds the CLI argument parser for ``tools/eval_elo.py``."""
     parser = argparse.ArgumentParser(
         description="Evaluate Roost TorchScript checkpoints vs a baseline."
     )
@@ -305,19 +319,34 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--threads", type=int, default=48)
     parser.add_argument("--playouts", type=int, default=100)
     parser.add_argument(
+        "--opening-seed",
+        type=int,
+        default=None,
+        help="Optional uint32 seed for test_strength paired openings.",
+    )
+    parser.add_argument(
         "--ladder",
         action="store_true",
         help="Evaluate each checkpoint against the previous milestone.",
     )
     parser.add_argument("--markdown", action="store_true")
     parser.add_argument("--json", action="store_true", dest="as_json")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    """CLI entry point for head-to-head checkpoint Elo evaluation."""
+    args = build_arg_parser().parse_args(argv)
     if args.games < 2 or args.games % 2 != 0:
         raise SystemExit(
             "--games must be a positive even integer for paired openings."
         )
     if args.threads < 1:
         raise SystemExit("--threads must be >= 1.")
+    try:
+        _validate_opening_seed(args.opening_seed)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
 
     baseline = pathlib.Path(args.baseline)
     metrics = (
@@ -351,6 +380,7 @@ def main(argv: list[str] | None = None) -> None:
             args.games,
             args.threads,
             args.playouts,
+            opening_seed=args.opening_seed,
         )
         label = f"Gen {gen}" if gen is not None else ckpt.stem
         step_row = build_row(

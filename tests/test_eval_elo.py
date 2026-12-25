@@ -104,3 +104,131 @@ def test_infer_gen_arch_suffix_even_games_threads_and_stderr(
     with pytest.raises(subprocess.CalledProcessError):
         eval_elo.run_match(cand, base, games=2, threads=4, playouts=10)
     assert "engine crash detail" in capsys.readouterr().err
+
+
+def test_opening_seed_forwarding_omission_and_validation(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cand = tmp_path / "cand.pt"
+    base = tmp_path / "base.pt"
+
+    parser = eval_elo.build_arg_parser()
+    parsed_default = parser.parse_args(
+        ["--baseline", str(base), "--checkpoints", str(cand)]
+    )
+    assert parsed_default.opening_seed is None
+    parsed_seed = parser.parse_args(
+        [
+            "--baseline",
+            str(base),
+            "--checkpoints",
+            str(cand),
+            "--opening-seed",
+            "777",
+        ]
+    )
+    assert parsed_seed.opening_seed == 777
+
+    for bad_seed in (-1, 1 << 32):
+        with pytest.raises(ValueError, match="opening-seed"):
+            eval_elo.run_match(
+                cand,
+                base,
+                games=2,
+                threads=2,
+                playouts=10,
+                opening_seed=bad_seed,
+            )
+
+    seen_cmds: list[list[str]] = []
+
+    def _ok_run(
+        cmd: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        seen_cmds.append(cmd)
+        sgf_dir = pathlib.Path(kwargs["cwd"]) / "test_strength"
+        sgf_dir.mkdir()
+        (sgf_dir / "0.sgf").write_text("(;RE[B+1.5])", encoding="utf-8")
+        (sgf_dir / "1.sgf").write_text("(;RE[W+1.5])", encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(eval_elo.subprocess, "run", _ok_run)
+
+    eval_elo.run_match(
+        cand, base, games=2, threads=2, playouts=10, opening_seed=None
+    )
+    assert "--opening-seed" not in seen_cmds[-1]
+    assert len(seen_cmds[-1]) == 7
+
+    for seed in (0, 2026, (1 << 32) - 1):
+        eval_elo.run_match(
+            cand, base, games=2, threads=2, playouts=10, opening_seed=seed
+        )
+        assert seen_cmds[-1][-2:] == ["--opening-seed", str(seed)]
+
+    seen_seeds: list[int | None] = []
+
+    def _fake_run_match(
+        unused_cand: pathlib.Path,
+        unused_base: pathlib.Path,
+        unused_games: int,
+        unused_threads: int,
+        unused_playouts: int,
+        *,
+        opening_seed: int | None = None,
+    ) -> tuple[int, int, int]:
+        del unused_cand, unused_base, unused_games
+        del unused_threads, unused_playouts
+        seen_seeds.append(opening_seed)
+        return 1, 0, 1
+
+    monkeypatch.setattr(eval_elo, "run_match", _fake_run_match)
+    eval_elo.main(
+        [
+            "--baseline",
+            str(base),
+            "--checkpoints",
+            str(cand),
+            "--games",
+            "2",
+            "--threads",
+            "1",
+            "--playouts",
+            "4",
+        ]
+    )
+    eval_elo.main(
+        [
+            "--baseline",
+            str(base),
+            "--checkpoints",
+            str(cand),
+            "--games",
+            "2",
+            "--threads",
+            "1",
+            "--playouts",
+            "4",
+            "--opening-seed",
+            "777",
+        ]
+    )
+    assert seen_seeds == [None, 777]
+
+    for bad_cli in ("-1", str(1 << 32)):
+        with pytest.raises(SystemExit):
+            eval_elo.main(
+                [
+                    "--baseline",
+                    str(base),
+                    "--checkpoints",
+                    str(cand),
+                    "--games",
+                    "2",
+                    "--threads",
+                    "1",
+                    "--opening-seed",
+                    bad_cli,
+                ]
+            )

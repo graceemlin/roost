@@ -47,7 +47,7 @@ def test_detect_collapse_triggers_and_picks_prior_milestone(
     ckpt = tmp_path / "ckpt"
     ckpt.mkdir()
     monkeypatch.setattr(train_loop, "CKPT_DIR", ckpt)
-    for gen in (5, 10, 15):
+    for gen in (5, 10, 13, 15):
         (ckpt / f"t_gen{gen:04d}.pt").write_bytes(b"x")
         (ckpt / f"t_gen{gen:04d}.pth").write_bytes(b"x")
     cfg = _cfg(tmp_path / "run")
@@ -62,8 +62,8 @@ def test_detect_collapse_triggers_and_picks_prior_milestone(
     _write_metrics(cfg, bwins)
     assert train_loop.detect_collapse(cfg, {}, 6, 0.08) is None
 
-    # 6 consecutive one-sided gens (14..19) -> collapse, roll back to gen 10
-    # (gen 13's model produced gen 14's data; newest milestone <= 13 is 10).
+    # 6 consecutive one-sided gens (14..19) -> collapse, roll back to gen 10.
+    # Checkpoint 13 made gen 14's bad data, so rollback skips 13 (<= 12).
     bwins[19] = 0.0
     _write_metrics(cfg, bwins)
     result = train_loop.detect_collapse(cfg, {}, 6, 0.08)
@@ -232,9 +232,23 @@ def test_warm_start_architecture_and_arch_aware_rollback(
     )
     assert len(same["arch_upgrades"]) == 1
 
-    # Collapse rollback on gens 136..141 skips old 4x48 gen0135 and picks the
-    # 6x64 upgrade anchor instead.
+    # Collapse starting at gen 136 means the gen 135 anchor made bad data, so
+    # rollback does not pick gen 135 (no 6x64 milestone exists <= 134).
     _write_metrics(cfg_wide, dict.fromkeys(range(136, 142), 0.01))
+    collapse_136 = train_loop.detect_collapse(cfg_wide, upgraded, 6, 0.08)
+    assert collapse_136 is not None
+    assert collapse_136["rollback"] is None
+
+    # If gen 136 is healthy and collapse starts at gen 137, rollback skips
+    # broken gen 136 and old 4x48 gen 135 to pick the 6x64 gen 135 anchor.
+    bad_136_pth = ckpt / "t_gen0136.pth"
+    bad_136_pt = ckpt / "t_gen0136.pt"
+    train_loop.init_fresh_checkpoint(
+        bad_136_pth, bad_136_pt, channels=64, num_blocks=6
+    )
+    metrics_137 = {136: 0.45}
+    metrics_137.update(dict.fromkeys(range(137, 143), 0.01))
+    _write_metrics(cfg_wide, metrics_137)
     collapse = train_loop.detect_collapse(cfg_wide, upgraded, 6, 0.08)
     assert collapse is not None
     assert collapse["rollback"] is not None
@@ -380,3 +394,118 @@ def test_run_train_net_streams_log_and_prints_tail_on_failure(
     assert "err line 59" in captured
     assert "err line 10" in captured
     assert "err line 0\n" not in captured
+
+
+def test_resolve_target_arch_inherits_on_resume_and_rejects_downgrade(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    monkeypatch.setattr(train_loop, "CKPT_DIR", ckpt)
+    run_dir = tmp_path / "run"
+
+    # Fresh run without flags uses the default 4x48 shape.
+    assert train_loop._resolve_target_arch(
+        run_dir, "t", None, 0, None, None
+    ) == (48, 4)
+
+    # Resuming a 6x64 state without flags inherits 6x64.
+    run_dir.mkdir(parents=True)
+    (run_dir / "state.json").write_text(
+        json.dumps(
+            {
+                "completed_gen": 135,
+                "latest_pth": str(ckpt / "t_gen0135_b6c64.pth"),
+                "channels": 64,
+                "num_blocks": 6,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert train_loop._resolve_target_arch(
+        run_dir, "t", None, 0, None, None
+    ) == (64, 6)
+    assert train_loop._resolve_target_arch(
+        run_dir, "t", None, 0, 96, None
+    ) == (96, 6)
+
+    # Shrinking channels or blocks fails without allow_arch_downgrade.
+    cfg_small = _cfg(run_dir)
+    state = {
+        "completed_gen": 135,
+        "latest_pth": str(ckpt / "t_gen0135_b6c64.pth"),
+        "channels": 64,
+        "num_blocks": 6,
+    }
+    with pytest.raises(RuntimeError, match="downgrade"):
+        train_loop.warm_start_architecture(cfg_small, state)
+
+
+def test_parse_val_metrics_rejects_empty_or_non_finite() -> None:
+    with pytest.raises(RuntimeError, match="no finite validation metrics"):
+        train_loop._parse_val_metrics([])
+    with pytest.raises(RuntimeError, match="no finite validation metrics"):
+        train_loop._parse_val_metrics(
+            ["val epoch 0: total=nan policy=nan win=nan score=nan"]
+        )
+    ep, metrics = train_loop._parse_val_metrics(
+        [
+            "val epoch 0: total=2.5 policy=1.5 win=0.5 score=0.5",
+            "val epoch 1: total=nan policy=nan win=nan score=nan",
+        ]
+    )
+    assert ep == 0
+    assert metrics["val_total"] == pytest.approx(2.5)
+
+
+def test_handle_collapse_quarantines_checkpoints_and_rolls_back_envgo(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    monkeypatch.setattr(train_loop, "CKPT_DIR", ckpt)
+    cfg = _cfg(tmp_path / "run")
+    cfg.shards_dir.mkdir(parents=True)
+
+    rb_pt = ckpt / "t_gen0010.pt"
+    rb_pth = ckpt / "t_gen0010.pth"
+    rb_pt.write_bytes(b"good-pt")
+    rb_pth.write_bytes(b"good-pth")
+    (ckpt / "t_gen0013.pt").write_bytes(b"bad-src-pt")
+    (ckpt / "t_gen0014.pt").write_bytes(b"bad-pt")
+    (ckpt / "t_gen0014.pth").write_bytes(b"bad-pth")
+    (ckpt / "t_gen0015_b6c64.pt").write_bytes(b"bad-anchor-pt")
+    (ckpt / "envgo_0.pt").write_bytes(b"stale-pt")
+    (ckpt / "envgo_0.pth").write_bytes(b"stale-pth")
+    (cfg.shards_dir / "gen_0014.npy").write_bytes(b"bad-shard")
+
+    collapse = {
+        "detected_at_gen": 19,
+        "first_bad_gen": 14,
+        "b_win_rates": [0.0] * 6,
+        "rollback": {"gen": 10, "pt": str(rb_pt), "pth": str(rb_pth)},
+    }
+    state: dict[str, Any] = {
+        "completed_gen": 19,
+        "latest_pt": str(ckpt / "t_gen0014.pt"),
+        "latest_pth": str(ckpt / "t_gen0014.pth"),
+    }
+    with pytest.raises(SystemExit) as exc_info:
+        train_loop._handle_collapse(cfg, state, collapse, 6, 0.08)
+    assert exc_info.value.code == 3
+    assert (ckpt / "t_latest.pt").read_bytes() == b"good-pt"
+    assert (ckpt / "t_latest.pth").read_bytes() == b"good-pth"
+    assert (ckpt / "envgo_0.pt").read_bytes() == b"good-pt"
+    assert (ckpt / "envgo_0.pth").read_bytes() == b"good-pth"
+    assert (ckpt / "t_gen0010.pt").exists()
+    assert not (ckpt / "t_gen0013.pt").exists()
+    assert not (ckpt / "t_gen0014.pt").exists()
+    assert not (ckpt / "t_gen0015_b6c64.pt").exists()
+    quarantined = sorted(p.name for p in (ckpt / "quarantined").iterdir())
+    assert quarantined == [
+        "t_gen0013.pt",
+        "t_gen0014.pt",
+        "t_gen0014.pth",
+        "t_gen0015_b6c64.pt",
+    ]
+    assert state["collapse"]["quarantined_checkpoints"] == 4

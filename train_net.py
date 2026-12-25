@@ -4,6 +4,7 @@ import argparse
 from collections.abc import Iterable
 from collections.abc import Sequence
 import dataclasses
+import math
 import operator
 import os
 import random
@@ -46,6 +47,7 @@ DEFAULT_WEIGHT_DECAY: float = 1e-4
 DEFAULT_LAMBDA_SCORE: float = 0.5
 DEFAULT_CHANNELS: int = 64
 DEFAULT_NUM_BLOCKS: int = 5
+DEFAULT_MAX_GRAD_NORM: float = 1.0
 
 ExampleTuple = tuple[Any, Any, float, float]
 ShardChunk = tuple[Any, Any, Any, Any]
@@ -468,6 +470,10 @@ def val(
         f"win={round(total_win / denom, 5)} "
         f"score={round(total_score / denom, 5)}"
     )
+    if not math.isfinite(avg_loss):
+        raise ValueError(
+            f"Non-finite validation loss at epoch {log_iter}: {avg_loss}."
+        )
     _log_scalar(logger, "Val/TotalLoss", avg_loss, log_iter)
     _log_scalar(logger, "Val/PolicyLoss", total_policy / denom, log_iter)
     _log_scalar(logger, "Val/WinLoss", total_win / denom, log_iter)
@@ -528,10 +534,17 @@ def train(
                 pred_score,
                 score_target,
             )
+            if not bool(torch.isfinite(loss).all()):
+                raise ValueError(
+                    f"Non-finite training loss at epoch {epoch}, step {steps}."
+                )
             total_loss += float(loss.item())
             steps += 1
             optimizer.zero_grad()
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(), DEFAULT_MAX_GRAD_NORM
+            )
             optimizer.step()
         avg_loss = round(total_loss / max(steps, 1), 5)
         print(f"train epoch {epoch}: total={avg_loss}")

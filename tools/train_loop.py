@@ -427,6 +427,43 @@ def save_state(cfg: RunConfig, state: dict[str, Any]) -> None:
     os.replace(tmp, cfg.state_path)
 
 
+def _find_rollback_checkpoint(
+    cfg: RunConfig, state: dict[str, Any], first_bad: int
+) -> dict[str, Any] | None:
+    """Finds the newest matching-arch milestone before ``first_bad - 1``.
+
+    Checkpoint ``g - 1`` generates gen ``g`` data, so checkpoint
+    ``first_bad - 1`` produced the first bad shard. Rollback starts at
+    ``first_bad - 2``.
+    """
+    target_arch = (cfg.channels, cfg.num_blocks)
+    arch_start = int(state.get("arch_start_gen", 0))
+    for gen in range(first_bad - 2, -1, -1):
+        candidates = [
+            (
+                CKPT_DIR / f"{cfg.ckpt_prefix}_gen{gen:04d}.pt",
+                CKPT_DIR / f"{cfg.ckpt_prefix}_gen{gen:04d}.pth",
+            )
+        ]
+        if arch_start > 0 and gen == arch_start:
+            tag = f"b{cfg.num_blocks}c{cfg.channels}"
+            candidates.insert(
+                0,
+                (
+                    CKPT_DIR / f"{cfg.ckpt_prefix}_gen{gen:04d}_{tag}.pt",
+                    CKPT_DIR / f"{cfg.ckpt_prefix}_gen{gen:04d}_{tag}.pth",
+                ),
+            )
+        for pt, pth in candidates:
+            if not (pt.exists() and pth.exists()):
+                continue
+            arch = checkpoint_arch(pth)
+            if arch is not None and arch != target_arch:
+                continue
+            return {"gen": gen, "pt": str(pt), "pth": str(pth)}
+    return None
+
+
 def detect_collapse(
     cfg: RunConfig,
     state: dict[str, Any],
@@ -459,37 +496,7 @@ def detect_collapse(
     if any(min_bwin <= float(r["b_win_rate"]) <= max_bwin for r in tail):
         return None
     first_bad = int(tail[0]["gen"])
-    # Gen g's checkpoint generated gen g+1's data, so roll back to a milestone
-    # strictly before the first one-sided generation matching the active arch.
-    target_arch = (cfg.channels, cfg.num_blocks)
-    arch_start = int(state.get("arch_start_gen", 0))
-    rollback = None
-    for gen in range(first_bad - 1, -1, -1):
-        candidates = [
-            (
-                CKPT_DIR / f"{cfg.ckpt_prefix}_gen{gen:04d}.pt",
-                CKPT_DIR / f"{cfg.ckpt_prefix}_gen{gen:04d}.pth",
-            )
-        ]
-        if arch_start > 0 and gen == arch_start:
-            tag = f"b{cfg.num_blocks}c{cfg.channels}"
-            candidates.insert(
-                0,
-                (
-                    CKPT_DIR / f"{cfg.ckpt_prefix}_gen{gen:04d}_{tag}.pt",
-                    CKPT_DIR / f"{cfg.ckpt_prefix}_gen{gen:04d}_{tag}.pth",
-                ),
-            )
-        for pt, pth in candidates:
-            if not (pt.exists() and pth.exists()):
-                continue
-            arch = checkpoint_arch(pth)
-            if arch is not None and arch != target_arch:
-                continue
-            rollback = {"gen": gen, "pt": str(pt), "pth": str(pth)}
-            break
-        if rollback is not None:
-            break
+    rollback = _find_rollback_checkpoint(cfg, state, first_bad)
     return {
         "detected_at_gen": int(tail[-1]["gen"]),
         "first_bad_gen": first_bad,
@@ -513,6 +520,34 @@ def quarantine_collapsed_shards(cfg: RunConfig, first_bad_gen: int) -> int:
         if match and int(match.group(1)) >= first_bad_gen:
             quarantine_dir.mkdir(parents=True, exist_ok=True)
             shard.rename(quarantine_dir / shard.name)
+            moved += 1
+    return moved
+
+
+def quarantine_collapsed_checkpoints(cfg: RunConfig, first_bad_gen: int) -> int:
+    """Moves bad checkpoints from ``first_bad_gen - 1`` onward to quarantine.
+
+    Checkpoint ``first_bad_gen - 1`` produced the first collapsed shard, so
+    quarantine starts there (keeping Gen 0 seed checkpoints untouched).
+
+    Returns:
+        Number of checkpoint files moved to ``checkpoints/quarantined``.
+    """
+    if not CKPT_DIR.exists():
+        return 0
+    min_bad_ckpt = max(1, first_bad_gen - 1)
+    quarantine_dir = CKPT_DIR / "quarantined"
+    pattern = re.compile(
+        rf"{re.escape(cfg.ckpt_prefix)}_gen(\d+)(?:_b\d+c\d+)?\.(?:pt|pth)$"
+    )
+    moved = 0
+    for ckpt in sorted(CKPT_DIR.iterdir()):
+        if not ckpt.is_file():
+            continue
+        match = pattern.fullmatch(ckpt.name)
+        if match and int(match.group(1)) >= min_bad_ckpt:
+            quarantine_dir.mkdir(parents=True, exist_ok=True)
+            ckpt.rename(quarantine_dir / ckpt.name)
             moved += 1
     return moved
 
@@ -743,29 +778,38 @@ def _stream_command_to_log(
     return output_lines, elapsed
 
 
-def _parse_val_metrics(
-    output_lines: list[str], epochs: int
-) -> tuple[int, dict[str, float]]:
-    """Extracts the lowest-loss validation epoch metrics from train output."""
-    best_epoch = epochs - 1
+def _parse_val_metrics(output_lines: list[str]) -> tuple[int, dict[str, float]]:
+    """Extracts the lowest-loss finite validation epoch from train output.
+
+    Raises:
+        RuntimeError: If no epoch reported finite validation metrics.
+    """
+    best_epoch: int | None = None
     best_metrics: dict[str, float] = {}
     for line in output_lines:
         match = _VAL_RE.search(line)
-        if match:
-            ep = int(match.group(1))
-            metrics = {
-                "val_total": float(match.group(2)),
-                "val_policy": float(match.group(3)),
-                "val_win": float(match.group(4)),
-                "val_score": float(match.group(5)),
-                "best_epoch": float(ep),
-            }
-            if (
-                not best_metrics
-                or metrics["val_total"] < best_metrics["val_total"]
-            ):
-                best_epoch = ep
-                best_metrics = metrics
+        if not match:
+            continue
+        ep = int(match.group(1))
+        metrics = {
+            "val_total": float(match.group(2)),
+            "val_policy": float(match.group(3)),
+            "val_win": float(match.group(4)),
+            "val_score": float(match.group(5)),
+            "best_epoch": float(ep),
+        }
+        if not all(math.isfinite(val) for val in metrics.values()):
+            continue
+        if (
+            not best_metrics
+            or metrics["val_total"] < best_metrics["val_total"]
+        ):
+            best_epoch = ep
+            best_metrics = metrics
+    if best_epoch is None or not best_metrics:
+        raise RuntimeError(
+            "train_net.py produced no finite validation metrics."
+        )
     return best_epoch, best_metrics
 
 
@@ -821,7 +865,7 @@ def _run_train_net(
         cmd.extend(["--checkpoint", prev_pth])
 
     output_lines, elapsed = _stream_command_to_log(cmd, env, log_path)
-    best_epoch, best_metrics = _parse_val_metrics(output_lines, epochs)
+    best_epoch, best_metrics = _parse_val_metrics(output_lines)
 
     best_pt = pathlib.Path(f"{prefix}{best_epoch}.pt")
     best_pth = pathlib.Path(f"{prefix}{best_epoch}.pth")
@@ -891,6 +935,7 @@ def warm_start_architecture(
     epochs: int = 6,
     lr: float = 1e-3,
     samples_per_epoch: int | None = None,
+    allow_arch_downgrade: bool = False,
 ) -> dict[str, Any]:
     """Warm-starts a resized network from existing replay shards when changed.
 
@@ -907,6 +952,15 @@ def warm_start_architecture(
         state["channels"] = cfg.channels
         state["num_blocks"] = cfg.num_blocks
         return state
+    if (
+        cfg.channels < old_arch[0] or cfg.num_blocks < old_arch[1]
+    ) and not allow_arch_downgrade:
+        raise RuntimeError(
+            f"Refusing architecture downgrade from "
+            f"{old_arch[1]}x{old_arch[0]} to "
+            f"{cfg.num_blocks}x{cfg.channels}; pass --allow-arch-downgrade "
+            "to allow shrinking."
+        )
 
     gen = int(state["completed_gen"])
     win_count, inc_prob = build_replay_window(cfg, MAX_KEPT_SHARDS)
@@ -1126,14 +1180,19 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--channels",
         type=int,
-        default=CHANNELS,
-        help="ResNet channel width (changing on resume triggers warm-start).",
+        default=None,
+        help="ResNet filter width (defaults to resumed arch, else 48).",
     )
     parser.add_argument(
         "--num-blocks",
         type=int,
-        default=NUM_BLOCKS,
-        help="Residual block count (changing on resume triggers warm-start).",
+        default=None,
+        help="Residual block count (defaults to resumed arch, else 4).",
+    )
+    parser.add_argument(
+        "--allow-arch-downgrade",
+        action="store_true",
+        help="Allow shrinking channels or blocks when resuming a run.",
     )
     parser.add_argument(
         "--warm-start-epochs",
@@ -1229,20 +1288,25 @@ def _handle_collapse(
     patience: int,
     min_bwin: float,
 ) -> None:
-    """Rolls back weights, quarantines bad shards, logs, and exits with 3."""
+    """Rolls back weights, quarantines bad shards/ckpts, and exits with 3."""
     rollback = collapse["rollback"]
     if rollback is not None:
         state["latest_pt"] = rollback["pt"]
         state["latest_pth"] = rollback["pth"]
         pfx = cfg.ckpt_prefix
-        _atomic_copy(
-            pathlib.Path(rollback["pt"]), CKPT_DIR / f"{pfx}_latest.pt"
-        )
-        _atomic_copy(
-            pathlib.Path(rollback["pth"]), CKPT_DIR / f"{pfx}_latest.pth"
-        )
-    moved = quarantine_collapsed_shards(cfg, collapse["first_bad_gen"])
-    collapse["quarantined_shards"] = moved
+        rb_pt = pathlib.Path(rollback["pt"])
+        rb_pth = pathlib.Path(rollback["pth"])
+        _atomic_copy(rb_pt, CKPT_DIR / f"{pfx}_latest.pt")
+        _atomic_copy(rb_pth, CKPT_DIR / f"{pfx}_latest.pth")
+        if cfg.promote_envgo:
+            _atomic_copy(rb_pt, CKPT_DIR / "envgo_0.pt")
+            _atomic_copy(rb_pth, CKPT_DIR / "envgo_0.pth")
+    moved_shards = quarantine_collapsed_shards(cfg, collapse["first_bad_gen"])
+    moved_ckpts = quarantine_collapsed_checkpoints(
+        cfg, collapse["first_bad_gen"]
+    )
+    collapse["quarantined_shards"] = moved_shards
+    collapse["quarantined_checkpoints"] = moved_ckpts
     state["collapse"] = collapse
     save_state(cfg, state)
     log("!" * 72)
@@ -1255,11 +1319,43 @@ def _handle_collapse(
     log(
         "Rolled state back to "
         + (rollback["pt"] if rollback else "<no milestone found>")
-        + f" (quarantined {moved} shard(s)). "
+        + f" (quarantined {moved_shards} shard(s), "
+        + f"{moved_ckpts} checkpoint file(s)). "
         + "Training stopped; inspect, fix, then --clear-collapse."
     )
     log("!" * 72)
     sys.exit(3)
+
+
+def _resolve_target_arch(
+    run_dir: pathlib.Path,
+    ckpt_prefix: str,
+    init_pth: pathlib.Path | None,
+    init_gen: int,
+    req_channels: int | None,
+    req_num_blocks: int | None,
+) -> tuple[int, int]:
+    """Resolves target ``(channels, num_blocks)``, inheriting on resume."""
+    inherited: tuple[int, int] | None = None
+    state_path = run_dir / "state.json"
+    if state_path.exists():
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        latest_pth = pathlib.Path(state["latest_pth"])
+        if not latest_pth.exists() and (CKPT_DIR / latest_pth.name).exists():
+            latest_pth = CKPT_DIR / latest_pth.name
+        inherited = checkpoint_arch(latest_pth)
+        if inherited is None and "channels" in state and "num_blocks" in state:
+            inherited = (int(state["channels"]), int(state["num_blocks"]))
+    else:
+        seed = init_pth or (CKPT_DIR / f"{ckpt_prefix}_gen{init_gen:04d}.pth")
+        if seed.exists():
+            inherited = checkpoint_arch(seed)
+    base_c, base_b = (
+        inherited if inherited is not None else (CHANNELS, NUM_BLOCKS)
+    )
+    channels = req_channels if req_channels is not None else base_c
+    num_blocks = req_num_blocks if req_num_blocks is not None else base_b
+    return channels, num_blocks
 
 
 def _handle_sigterm(signum: int, _frame: types.FrameType | None) -> None:
@@ -1267,14 +1363,16 @@ def _handle_sigterm(signum: int, _frame: types.FrameType | None) -> None:
     raise SystemExit(128 + signum)
 
 
-def main() -> None:
-    """Runs the continuous resumable PCR self-play + training loop."""
-    signal.signal(signal.SIGTERM, _handle_sigterm)
-    args = _parse_args()
+def _build_run_config(
+    args: argparse.Namespace,
+) -> tuple[RunConfig, pathlib.Path | None]:
+    """Validates CLI args, resolves target arch, and builds ``RunConfig``."""
     if args.threads <= 96:
         raise SystemExit("--threads must exceed the NN batch size of 96.")
-    if args.channels < 1 or args.num_blocks < 1:
-        raise SystemExit("--channels and --num-blocks must be >= 1.")
+    if args.channels is not None and args.channels < 1:
+        raise SystemExit("--channels must be >= 1.")
+    if args.num_blocks is not None and args.num_blocks < 1:
+        raise SystemExit("--num-blocks must be >= 1.")
     if args.warm_start_epochs < 1 or args.warm_start_lr <= 0.0:
         raise SystemExit(
             "--warm-start-epochs must be >= 1 and --warm-start-lr > 0."
@@ -1282,6 +1380,15 @@ def main() -> None:
     run_dir = pathlib.Path(args.run_dir)
     if not run_dir.is_absolute():
         run_dir = REPO_ROOT / run_dir
+    init_pth = pathlib.Path(args.init_pth) if args.init_pth else None
+    channels, num_blocks = _resolve_target_arch(
+        run_dir=run_dir,
+        ckpt_prefix=args.ckpt_prefix,
+        init_pth=init_pth,
+        init_gen=args.init_gen,
+        req_channels=args.channels,
+        req_num_blocks=args.num_blocks,
+    )
     cfg = RunConfig(
         run_dir=run_dir,
         ckpt_prefix=args.ckpt_prefix,
@@ -1292,12 +1399,19 @@ def main() -> None:
         max_window_bytes=int(args.max_window_gb * 1e9),
         promote_envgo=not args.no_promote_envgo,
         gpus=max(0, args.gpus),
-        channels=args.channels,
-        num_blocks=args.num_blocks,
+        channels=channels,
+        num_blocks=num_blocks,
     )
+    return cfg, init_pth
+
+
+def main() -> None:
+    """Runs the continuous resumable PCR self-play + training loop."""
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+    args = _parse_args()
+    cfg, init_pth = _build_run_config(args)
     if not ROOST_BIN.exists():
         raise SystemExit(f"Missing engine binary {ROOST_BIN}; build it first.")
-    init_pth = pathlib.Path(args.init_pth) if args.init_pth else None
     # checkpoints/ is gitignored, so fresh clones (e.g. Kaggle) lack it.
     CKPT_DIR.mkdir(parents=True, exist_ok=True)
     state = load_state(cfg, init_pth, args.init_gen)
@@ -1317,6 +1431,7 @@ def main() -> None:
         state,
         epochs=args.warm_start_epochs,
         lr=args.warm_start_lr,
+        allow_arch_downgrade=args.allow_arch_downgrade,
     )
     save_state(cfg, state)
 

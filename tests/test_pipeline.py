@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 import contextlib
+import math
 import pathlib
 import random
 import types
@@ -351,6 +352,9 @@ def test_train_net_exports_after_training_and_handles_empty_val(
         def state_dict(self) -> dict[str, float]:
             return {"weight": self.weight}
 
+        def parameters(self) -> list[Any]:
+            return [self]
+
         def __call__(
             self, unused_state: Any
         ) -> tuple[_FakeTensor, _FakeTensor, _FakeTensor]:
@@ -389,6 +393,20 @@ def test_train_net_exports_after_training_and_handles_empty_val(
             return _FakeTensor(0.1)
 
     saved_weights: list[float] = []
+    clip_norms: list[float] = []
+
+    def _fake_clip_grad_norm(unused_params: Any, max_norm: float) -> None:
+        del unused_params
+        clip_norms.append(float(max_norm))
+
+    class _FakeBoolTensor:
+        """Minimal boolean tensor double supporting ``all()``."""
+
+        def __init__(self, flag: bool) -> None:
+            self._flag = flag
+
+        def all(self) -> bool:
+            return self._flag
 
     class _FakeJit:
         """Minimal torch.jit namespace double."""
@@ -410,6 +428,13 @@ def test_train_net_exports_after_training_and_handles_empty_val(
         """Minimal torch namespace double for testing train_net."""
 
         jit = _FakeJit
+        nn = types.SimpleNamespace(
+            utils=types.SimpleNamespace(clip_grad_norm_=_fake_clip_grad_norm)
+        )
+
+        @staticmethod
+        def isfinite(val: _FakeTensor) -> _FakeBoolTensor:
+            return _FakeBoolTensor(math.isfinite(val.item()))
 
         @staticmethod
         def device(name: str) -> str:
@@ -475,8 +500,36 @@ def test_train_net_exports_after_training_and_handles_empty_val(
         device="cpu",
     )
     assert saved_weights == [1.0]
+    assert clip_norms == [1.0]
     assert pathlib.Path(f"{save_prefix}0.pth").exists()
     assert pathlib.Path(f"{save_prefix}0.pt").exists()
+
+    # 3. Non-finite training loss stops before optimizer.step() or export.
+    class _NanLoss(_FakeLoss):
+        """Loss double returning NaN."""
+
+        def __call__(self, *unused_args: Any) -> _FakeTensor:
+            del unused_args
+            return _FakeTensor(float("nan"))
+
+    nan_model = _FakeModel()
+    nan_opt = _FakeOptimizer(nan_model)
+    nan_prefix = str(tmp_path / "ckpt" / "nan_")
+    with pytest.raises(ValueError, match="Non-finite training loss"):
+        train_net.train(
+            trainset=[batch],
+            valset=[],
+            model=nan_model,
+            loss_fn=_NanLoss(),
+            optimizer=nan_opt,
+            save_name=nan_prefix,
+            logger=None,
+            epochs=1,
+            samples_per_epoch=5,
+            device="cpu",
+        )
+    assert nan_model.weight == 0.0
+    assert not pathlib.Path(f"{nan_prefix}0.pth").exists()
 
 
 def test_train_net_cli_and_source_contracts() -> None:

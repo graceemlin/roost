@@ -289,4 +289,4 @@ Sample thermograph trace — **Black Sente** (`{{+9 | +1} | -5}`, vertical left 
 
 ## Code Style
 
-All C++20 code follows the [Google C++ Style Guide](https://google.github.io/styleguide/cppguide.html) (`cpp/.clang-format`, `cpp/.clang-tidy`), and all Python code follows the [Google Python Style Guide](https://google.github.io/styleguide/pyguide.html) (4-space indentation, 80-column limit, PEP 484 type annotations, Google docstrings, configured in `pyproject.toml`).
+All C++20 code follows the [Google C++ Style Guide](https://google.github.io/styleguide/cppguide.html) (2-space indentation, `cpp/.clang-format`, `cpp/.clang-tidy`). All Python code is linted and formatted with `ruff` (4-space indentation, 80-column limit, PEP 484 type annotations, Google-style docstrings; configured in `pyproject.toml` and `.editorconfig`).

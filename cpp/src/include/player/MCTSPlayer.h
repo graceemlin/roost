@@ -112,9 +112,18 @@ class MCTSPlayer : public AbstractPlayer {
 
   static float ComputeUtility(float win_value, float total_score_points,
                               float c_score, bool score_only = false);
+  static MCTSNode BuildExpandedNode(const game::GameState& state,
+                                    std::span<const int> legal_actions,
+                                    const Evaluator::Evaluation& eval);
+  static void ApplyBackupStep(MCTSNode* node, int action_idx,
+                              const BackupResult& result);
   // Static utility plus the root-centered dynamic score term (if enabled).
   [[nodiscard]] float SearchUtility(float win_value,
                                     float total_score_points) const;
+  [[nodiscard]] int SelectAction(const game::GameState& state,
+                                 const MCTSNode& node,
+                                 std::span<const int> legal_actions,
+                                 int depth) const;
   BackupResult Visit(const game::GameState& state, int depth = 0);
   void ApplyDirichletNoise(const game::GameState& state);
 

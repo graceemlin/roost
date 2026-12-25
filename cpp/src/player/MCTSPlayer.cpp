@@ -39,6 +39,12 @@ int CountBoardStones(const game::GameState& state) {
   return count;
 }
 
+float TerminalWinValue(const game::GameState& state) {
+  return state.winner() == game::Color::kBlack
+             ? 1.0f
+             : (state.winner() == game::Color::kWhite ? -1.0f : 0.0f);
+}
+
 }  // namespace
 
 MCTSPlayer::StateKey MCTSPlayer::MakeStateKey(const game::GameState& state) {
@@ -302,19 +308,148 @@ void MCTSPlayer::reset() { map_.clear(); }
 
 double MCTSPlayer::get_eval_time() { return eval_time_; }
 
-MCTSPlayer::BackupResult MCTSPlayer::Visit(const game::GameState& state,
-                                           int depth) {
-  if (state.done()) {
-    float terminal_win = 0.0f;
-    if (state.winner() == game::Color::kBlack) {
-      terminal_win = 1.0f;
-    } else if (state.winner() == game::Color::kWhite) {
-      terminal_win = -1.0f;
-    }
-    return {terminal_win, state.score()};
+MCTSPlayer::MCTSNode MCTSPlayer::BuildExpandedNode(
+    const game::GameState& state, const std::span<const int> legal_actions,
+    const Evaluator::Evaluation& eval) {
+  constexpr auto kPolicySize = static_cast<std::size_t>(game::kNumActions);
+  if (eval.policy.size() != kPolicySize) {
+    throw std::invalid_argument(
+        "Evaluator returned policy with unexpected length");
+  }
+  if (!std::isfinite(eval.value) || !std::isfinite(eval.score_mean)) {
+    throw std::invalid_argument(
+        "Evaluator returned non-finite win value or score mean");
   }
 
-  constexpr auto kPolicySize = static_cast<std::size_t>(game::kNumActions);
+  MCTSNode node;
+
+  // Mask out illegal actions, zero non-finite entries, and normalize priors
+  // strictly over legal moves (identical to Python UCTNode.expand).
+  float prior_sum = 0.0f;
+  for (const int legal_idx : legal_actions) {
+    const float raw_p = eval.policy[legal_idx];
+    const float p = std::isfinite(raw_p) ? std::max(0.0f, raw_p) : 0.0f;
+    node.priors[legal_idx] = p;
+    prior_sum += p;
+  }
+  if (std::isfinite(prior_sum) && prior_sum > 1e-8f) {
+    for (const int legal_idx : legal_actions) {
+      node.priors[legal_idx] /= prior_sum;
+    }
+  } else if (!legal_actions.empty()) {
+    const float uniform = 1.0f / static_cast<float>(legal_actions.size());
+    for (const int legal_idx : legal_actions) {
+      node.priors[legal_idx] = uniform;
+    }
+  }
+
+  // Reconstruct total final score in points (Black perspective) by adding
+  // the known off-board lead (coupon_score_diff - komi) back to predicted
+  // remaining score (final_area_diff + future_coupon_diff).
+  const float total_score = eval.score_mean * game::kScoreScale +
+                            (state.get_coupon_score_diff() - state.get_komi());
+  if (!std::isfinite(total_score)) {
+    throw std::invalid_argument("Evaluator score_mean overflowed finite range");
+  }
+  node.total_visits = 1;
+  node.mean_win = eval.value;
+  node.mean_score = total_score;
+  node.nn_win = eval.value;
+  node.nn_score = total_score;
+  node.inserted_turn = state.get_num_turns();
+  return node;
+}
+
+int MCTSPlayer::SelectAction(const game::GameState& state, const MCTSNode& node,
+                             const std::span<const int> legal_actions,
+                             const int depth) const {
+  int best_action_idx = -1;
+  float max_u = -std::numeric_limits<float>::infinity();
+  const float sqrt_term = std::sqrt(static_cast<float>(node.total_visits));
+  float explored_p = 0.0f;
+  for (const int legal_idx : legal_actions) {
+    if (node.visit_counts[legal_idx] > 0) {
+      explored_p += node.priors[legal_idx];
+    }
+  }
+  const float sign = (state.get_turn() == game::Color::kBlack) ? 1.0f : -1.0f;
+  // Anchor FPU to the stronger of the node's raw NN evaluation and its
+  // backed-up mean: a single blundering high-prior child cannot drag FPU
+  // below raw NN, while an upward turn-flip jump in child evaluations cannot
+  // leave FPU stuck below all children and lock out siblings. Use lighter
+  // (but non-zero) FPU reduction at root so fast PCR searches explore
+  // siblings while still concentrating visits after escaping a blunder.
+  const float parent_nn_u = sign * SearchUtility(node.nn_win, node.nn_score);
+  const float node_mean_u =
+      sign * SearchUtility(node.mean_win, node.mean_score);
+  const float fpu_base = std::max(parent_nn_u, node_mean_u);
+  const float c_fpu = (depth == 0) ? kMctsRootCfpu : kMctsCfpu;
+  float c_fpu_term = fpu_base - c_fpu * std::sqrt(explored_p);
+  if (!score_only_) {
+    c_fpu_term = std::max(c_fpu_term, -1.0f - c_score_ - c_score_dynamic_);
+  }
+
+  for (const int legal_idx : legal_actions) {
+    float q_term = c_fpu_term;
+    if (node.visit_counts[legal_idx] > 0) {
+      q_term =
+          sign * SearchUtility(node.q_win[legal_idx], node.q_score[legal_idx]);
+    } else if (legal_idx == game::kPassActionIndex && state.get_passes() >= 1) {
+      // A second consecutive pass ends the game without changing the board,
+      // coupon diff, or komi: value it directly from state.score() rather
+      // than cloning GameState or falling back to FPU.
+      const float terminal_score = state.score();
+      float terminal_win = 0.0f;
+      if (terminal_score > game::kScoreWinEps) {
+        terminal_win = 1.0f;
+      } else if (terminal_score < -game::kScoreWinEps) {
+        terminal_win = -1.0f;
+      }
+      q_term = sign * SearchUtility(terminal_win, terminal_score);
+    }
+    const float u =
+        q_term + kMctsCpuct * node.priors[legal_idx] * sqrt_term /
+                     static_cast<float>(1 + node.visit_counts[legal_idx]);
+    if (u > max_u) {
+      max_u = u;
+      best_action_idx = legal_idx;
+    }
+  }
+  if (best_action_idx < 0) {
+    throw std::logic_error("invalid mcts action");
+  }
+  return best_action_idx;
+}
+
+void MCTSPlayer::ApplyBackupStep(MCTSNode* const node, const int action_idx,
+                                 const BackupResult& result) {
+  const int old_edge_n = node->visit_counts[action_idx];
+  node->q_win[action_idx] =
+      (node->q_win[action_idx] * static_cast<float>(old_edge_n) +
+       result.win_value) /
+      static_cast<float>(old_edge_n + 1);
+  node->q_score[action_idx] =
+      (node->q_score[action_idx] * static_cast<float>(old_edge_n) +
+       result.total_score) /
+      static_cast<float>(old_edge_n + 1);
+  node->visit_counts[action_idx] = old_edge_n + 1;
+
+  const int old_n = node->total_visits;
+  node->mean_win =
+      (node->mean_win * static_cast<float>(old_n) + result.win_value) /
+      static_cast<float>(old_n + 1);
+  node->mean_score =
+      (node->mean_score * static_cast<float>(old_n) + result.total_score) /
+      static_cast<float>(old_n + 1);
+  node->total_visits = old_n + 1;
+}
+
+MCTSPlayer::BackupResult MCTSPlayer::Visit(const game::GameState& state,
+                                           const int depth) {
+  if (state.done()) {
+    return {TerminalWinValue(state), state.score()};
+  }
+
   std::array<int, game::kNumActions> action_scratch;
   const std::span<const int> legal_actions =
       GetSearchActions(state, &action_scratch);
@@ -327,55 +462,10 @@ MCTSPlayer::BackupResult MCTSPlayer::Visit(const game::GameState& state,
     const std::chrono::duration<double> elapsed_seconds = end - start;
     eval_time_ += elapsed_seconds.count();
 
-    if (eval.policy.size() != kPolicySize) {
-      throw std::invalid_argument(
-          "Evaluator returned policy with unexpected length");
-    }
-    if (!std::isfinite(eval.value) || !std::isfinite(eval.score_mean)) {
-      throw std::invalid_argument(
-          "Evaluator returned non-finite win value or score mean");
-    }
-
-    MCTSNode node;
-
-    // Mask out illegal actions, zero non-finite entries, and normalize priors
-    // strictly over legal moves (identical to Python UCTNode.expand).
-    float prior_sum = 0.0f;
-    for (const int legal_idx : legal_actions) {
-      const float raw_p = eval.policy[legal_idx];
-      const float p = std::isfinite(raw_p) ? std::max(0.0f, raw_p) : 0.0f;
-      node.priors[legal_idx] = p;
-      prior_sum += p;
-    }
-    if (std::isfinite(prior_sum) && prior_sum > 1e-8f) {
-      for (const int legal_idx : legal_actions) {
-        node.priors[legal_idx] /= prior_sum;
-      }
-    } else if (!legal_actions.empty()) {
-      const float uniform = 1.0f / static_cast<float>(legal_actions.size());
-      for (const int legal_idx : legal_actions) {
-        node.priors[legal_idx] = uniform;
-      }
-    }
-
-    // Reconstruct total final score in points (Black perspective) by adding
-    // the known off-board lead (coupon_score_diff - komi) back to predicted
-    // remaining score (final_area_diff + future_coupon_diff).
-    const float total_score =
-        eval.score_mean * game::kScoreScale +
-        (state.get_coupon_score_diff() - state.get_komi());
-    if (!std::isfinite(total_score)) {
-      throw std::invalid_argument(
-          "Evaluator score_mean overflowed finite range");
-    }
-    node.total_visits = 1;
-    node.mean_win = eval.value;
-    node.mean_score = total_score;
-    node.nn_win = eval.value;
-    node.nn_score = total_score;
-    node.inserted_turn = state.get_num_turns();
-    map_.try_emplace(key, node);
-    return {eval.value, total_score};
+    MCTSNode node = BuildExpandedNode(state, legal_actions, eval);
+    const BackupResult result{node.nn_win, node.nn_score};
+    map_.try_emplace(key, std::move(node));
+    return result;
   }
 
   // Rely on C++20 node-based std::unordered_map reference stability: recursive
@@ -390,88 +480,12 @@ MCTSPlayer::BackupResult MCTSPlayer::Visit(const game::GameState& state,
     return {node.mean_win, node.mean_score};
   }
 
-  int best_action_idx = -1;
-  {
-    float max_u = -std::numeric_limits<float>::infinity();
-    const float sqrt_term = std::sqrt(static_cast<float>(node.total_visits));
-    float explored_p = 0.0f;
-    for (const int legal_idx : legal_actions) {
-      if (node.visit_counts[legal_idx] > 0) {
-        explored_p += node.priors[legal_idx];
-      }
-    }
-    const float sign = (state.get_turn() == game::Color::kBlack) ? 1.0f : -1.0f;
-    // Anchor FPU to the stronger of the node's raw NN evaluation and its
-    // backed-up mean: a single blundering high-prior child cannot drag FPU
-    // below raw NN, while an upward turn-flip jump in child evaluations cannot
-    // leave FPU stuck below all children and lock out siblings. Use lighter
-    // (but non-zero) FPU reduction at root so fast PCR searches explore
-    // siblings while still concentrating visits after escaping a blunder.
-    const float parent_nn_u = sign * SearchUtility(node.nn_win, node.nn_score);
-    const float node_mean_u =
-        sign * SearchUtility(node.mean_win, node.mean_score);
-    const float fpu_base = std::max(parent_nn_u, node_mean_u);
-    const float c_fpu = (depth == 0) ? kMctsRootCfpu : kMctsCfpu;
-    float c_fpu_term = fpu_base - c_fpu * std::sqrt(explored_p);
-    if (!score_only_) {
-      c_fpu_term = std::max(c_fpu_term, -1.0f - c_score_ - c_score_dynamic_);
-    }
-
-    for (const int legal_idx : legal_actions) {
-      float q_term = c_fpu_term;
-      if (node.visit_counts[legal_idx] > 0) {
-        q_term = sign *
-                 SearchUtility(node.q_win[legal_idx], node.q_score[legal_idx]);
-      } else if (legal_idx == game::kPassActionIndex &&
-                 state.get_passes() >= 1) {
-        // A second consecutive pass ends the game without changing the board,
-        // coupon diff, or komi: value it directly from state.score() rather
-        // than cloning GameState or falling back to FPU.
-        const float terminal_score = state.score();
-        float terminal_win = 0.0f;
-        if (terminal_score > game::kScoreWinEps) {
-          terminal_win = 1.0f;
-        } else if (terminal_score < -game::kScoreWinEps) {
-          terminal_win = -1.0f;
-        }
-        q_term = sign * SearchUtility(terminal_win, terminal_score);
-      }
-      const float u =
-          q_term + kMctsCpuct * node.priors[legal_idx] * sqrt_term /
-                       static_cast<float>(1 + node.visit_counts[legal_idx]);
-      if (u > max_u) {
-        max_u = u;
-        best_action_idx = legal_idx;
-      }
-    }
-  }
-  if (best_action_idx < 0) {
-    throw std::logic_error("invalid mcts action");
-  }
+  const int best_action_idx = SelectAction(state, node, legal_actions, depth);
 
   game::GameState state_copy = state;
   state_copy.move(game::Action(state.get_turn(), best_action_idx));
   const BackupResult result = Visit(state_copy, depth + 1);
-
-  const int old_edge_n = node.visit_counts[best_action_idx];
-  node.q_win[best_action_idx] =
-      (node.q_win[best_action_idx] * static_cast<float>(old_edge_n) +
-       result.win_value) /
-      static_cast<float>(old_edge_n + 1);
-  node.q_score[best_action_idx] =
-      (node.q_score[best_action_idx] * static_cast<float>(old_edge_n) +
-       result.total_score) /
-      static_cast<float>(old_edge_n + 1);
-  node.visit_counts[best_action_idx] = old_edge_n + 1;
-
-  const int old_n = node.total_visits;
-  node.mean_win =
-      (node.mean_win * static_cast<float>(old_n) + result.win_value) /
-      static_cast<float>(old_n + 1);
-  node.mean_score =
-      (node.mean_score * static_cast<float>(old_n) + result.total_score) /
-      static_cast<float>(old_n + 1);
-  node.total_visits = old_n + 1;
+  ApplyBackupStep(&node, best_action_idx, result);
   return result;
 }
 

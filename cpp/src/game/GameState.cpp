@@ -1,13 +1,14 @@
 #include "game/GameState.h"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
-#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -27,11 +28,58 @@ constexpr std::size_t kZobristSize = kTurnZobristIndex + 1;
 constexpr float kZeroSnapEps = 1e-4f;
 constexpr float kScoreWinEps = 1e-4f;
 
-const std::shared_ptr<Zobrist>& DefaultZobrist() {
-  static const auto kDefaultZobrist =
-      std::make_shared<Zobrist>(static_cast<int>(kZobristSize));
+const Zobrist& DefaultZobrist() {
+  static const Zobrist kDefaultZobrist(static_cast<int>(kZobristSize));
   return kDefaultZobrist;
 }
+
+struct PointNeighbors {
+  std::array<std::uint8_t, 4> idx{};
+  std::uint8_t count = 0;
+};
+
+constexpr std::array<PointNeighbors, kNumBoardPoints> BuildPointNeighbors() {
+  std::array<PointNeighbors, kNumBoardPoints> table{};
+  for (int p = 0; p < kNumBoardPoints; ++p) {
+    const int x = p / kBoardSize;
+    const int y = p % kBoardSize;
+    for (const auto& delta : kNeighbors) {
+      const int nx = x + delta[0];
+      const int ny = y + delta[1];
+      if (0 <= nx && nx < kBoardSize && 0 <= ny && ny < kBoardSize) {
+        table[p].idx[table[p].count++] =
+            static_cast<std::uint8_t>(nx * kBoardSize + ny);
+      }
+    }
+  }
+  return table;
+}
+
+constexpr std::array<PointNeighbors, kNumBoardPoints> kPointNeighbors =
+    BuildPointNeighbors();
+
+int PointIndex(std::int8_t idx) {
+  assert(idx >= 0 && idx < kNumBoardPoints);
+  return static_cast<unsigned char>(idx);
+}
+
+struct BoardBitmask {
+  std::uint64_t lo = 0;
+  std::uint64_t hi = 0;
+
+  void Set(int idx) {
+    assert(0 <= idx && idx < kNumBoardPoints);
+    if (idx < 64) {
+      lo |= (std::uint64_t{1} << idx);
+    } else {
+      hi |= (std::uint64_t{1} << (idx - 64));
+    }
+  }
+
+  [[nodiscard]] int Popcount() const {
+    return std::popcount(lo) + std::popcount(hi);
+  }
+};
 
 std::int64_t QuantizeMillis(float value) {
   return static_cast<std::int64_t>(
@@ -74,14 +122,12 @@ GameState::GameState(float komi, CouponConfig coupon_config,
     remaining_coupons_ = coupon_config.num_coupons;
   }
 
-  if (zobrist == nullptr) {
-    zobrist_ = DefaultZobrist();
-  } else {
-    zobrist_ = zobrist;
-    assert(zobrist_->size() >= kZobristSize);
+  if (zobrist != nullptr) {
+    assert(zobrist->size() >= kZobristSize);
+    custom_zobrist_ = zobrist;
   }
-  std::memset(boards_, 0, sizeof(boards_));
-  std::memset(liberties_, 0, sizeof(liberties_));
+  uf_parent_.fill(-1);
+  chain_next_.fill(-1);
   legal_action_idxes_.reserve(kNumActions);
   for (int i = 0; i < kNumBoardPoints; ++i) {
     legal_action_idxes_.push_back(i);
@@ -92,13 +138,8 @@ GameState::GameState(float komi, CouponConfig coupon_config,
   if (remaining_coupons_ > 0) {
     legal_action_idxes_.push_back(kCouponActionIndex);
   }
-  for (auto& uf_chain : uf_chains_) {
-    for (auto& cell : uf_chain) {
-      cell = std::make_pair(-1, -1);
-    }
-  }
   // Black moves first; all stone features are initially off on an empty board.
-  board_hash_ = zobrist_->get_value(kTurnZobristIndex);
+  board_hash_ = ZobristTable().get_value(kTurnZobristIndex);
 }
 
 GameState::GameState(float komi, const std::shared_ptr<Zobrist>& zobrist)
@@ -111,7 +152,7 @@ Color GameState::get_turn() const {
 
 int GameState::get_num_turns() const { return static_cast<int>(turns_); }
 
-const Color* GameState::get_board(int i) const { return &boards_[i][0][0]; }
+const Color* GameState::get_board(int i) const { return boards_[i].data(); }
 
 float GameState::get_komi() const { return komi_; }
 
@@ -138,9 +179,10 @@ float GameState::score() const {
   std::memset(black_reachable, 0, sizeof(black_reachable));
   for (int x = 0; x < kBoardSize; ++x) {
     for (int y = 0; y < kBoardSize; ++y) {
-      if (boards_[0][x][y] == Color::kBlack) {
+      const Color stone = boards_[0][x * kBoardSize + y];
+      if (stone == Color::kBlack) {
         DfsScore(x, y, Color::kWhite, black_reachable);
-      } else if (boards_[0][x][y] == Color::kWhite) {
+      } else if (stone == Color::kWhite) {
         DfsScore(x, y, Color::kBlack, white_reachable);
       }
     }
@@ -180,10 +222,11 @@ void GameState::move(Action action) {
   if (!is_legal_action(action)) {
     throw std::invalid_argument("illegal action played");
   }
+  const Zobrist& zobrist = ZobristTable();
   const Color mover = turn_;
   ++turns_;
   turn_ = opposite(turn_);
-  board_hash_ ^= zobrist_->get_value(kTurnZobristIndex);
+  board_hash_ ^= zobrist.get_value(kTurnZobristIndex);
   switch (action.get_type()) {
     case ActionType::kResign:
       done_ = true;
@@ -194,10 +237,10 @@ void GameState::move(Action action) {
     case ActionType::kPass:
       ShiftBoardHistory();
       ++passes_;
+      ko_point_ = {-1, -1};
       if (passes_ >= 2) {
         done_ = true;
         SetWinnerFromScore();
-        ko_point_ = {-1, -1};
         legal_action_idxes_.clear();
         return;
       }
@@ -218,130 +261,138 @@ void GameState::move(Action action) {
       }
       passes_ = 0;
       ShiftBoardHistory();
+      ko_point_ = {-1, -1};
       break;
     case ActionType::kPlay: {
       passes_ = 0;
       ShiftBoardHistory();
-      const int x = action.get_x();
-      const int y = action.get_y();
-      boards_[0][x][y] = mover;
-      const std::size_t color_offset =
+      const int p = action.get_index();
+      boards_[0][p] = mover;
+      const std::size_t mover_offset =
           (mover == Color::kBlack ? 0 : kBoardArea);
-      board_hash_ ^= zobrist_->get_value(
-          color_offset + (static_cast<std::size_t>(x) * kBoardSize + y));
-      UfMake(x, y);
-      bool capture = false;
-      std::set<std::pair<int, int>> neighbor_set;
-      for (const auto& a : kNeighbors) {
-        const int nx = a[0] + x;
-        const int ny = a[1] + y;
-        if (0 <= nx && nx < kBoardSize && 0 <= ny && ny < kBoardSize) {
-          if (boards_[0][nx][ny] == mover) {
-            UfUnion(x, y, nx, ny);
-          } else if (boards_[0][nx][ny] == opposite(mover)) {
-            const std::pair<int, int> head = UfFind(nx, ny);
-            if (!neighbor_set.contains(head) &&
-                --(liberties_[head.first][head.second]) == 0) {
-              // Remove dead neighbors and XOR out captured stone coordinates.
-              for (const std::pair<int, int>& stone :
-                   chain_lists_[head.first][head.second]) {
-                const std::size_t cap_offset =
-                    (boards_[0][stone.first][stone.second] == Color::kBlack
-                         ? 0
-                         : kBoardArea);
-                board_hash_ ^= zobrist_->get_value(
-                    cap_offset +
-                    (static_cast<std::size_t>(stone.first) * kBoardSize +
-                     stone.second));
-                boards_[0][stone.first][stone.second] = Color::kEmpty;
-              }
-              capture = true;
-              UfDelete(head.first, head.second);
-            }
-            neighbor_set.insert(head);
-          }
+      board_hash_ ^=
+          zobrist.get_value(mover_offset + static_cast<std::size_t>(p));
+      UfMake(p);
+
+      const PointNeighbors& p_nbrs = kPointNeighbors[p];
+      for (int i = 0; i < p_nbrs.count; ++i) {
+        const int n = p_nbrs.idx[i];
+        if (boards_[0][n] == mover) {
+          UfUnion(p, n);
         }
       }
-      if (capture) {
-        for (int x0 = 0; x0 < kBoardSize; ++x0) {
-          for (int y0 = 0; y0 < kBoardSize; ++y0) {
-            if (boards_[0][x0][y0] == mover && !chain_lists_[x0][y0].empty()) {
-              UpdateLibertiesAtHead(x0, y0);
+
+      const int p_head = UfFind(p);
+      const Color opp = turn_;
+      const std::size_t opp_offset = (opp == Color::kBlack ? 0 : kBoardArea);
+      int captured_count = 0;
+      int captured_stone = -1;
+      std::array<int, 4> seen_opp{};
+      int seen_count = 0;
+      BoardBitmask affected;
+
+      for (int i = 0; i < p_nbrs.count; ++i) {
+        const int n = p_nbrs.idx[i];
+        if (boards_[0][n] != opp) {
+          continue;
+        }
+        const int opp_head = UfFind(n);
+        if (std::find(seen_opp.begin(), seen_opp.begin() + seen_count,
+                      opp_head) != seen_opp.begin() + seen_count) {
+          continue;
+        }
+        seen_opp[seen_count++] = opp_head;
+        assert(liberties_[opp_head] >= 1);
+        if (--liberties_[opp_head] == 0) {
+          // Remove dead stones and record adjacent mover chains to update.
+          int cur = opp_head;
+          do {
+            board_hash_ ^=
+                zobrist.get_value(opp_offset + static_cast<std::size_t>(cur));
+            boards_[0][cur] = Color::kEmpty;
+            captured_stone = cur;
+            ++captured_count;
+            const PointNeighbors& c_nbrs = kPointNeighbors[cur];
+            for (int k = 0; k < c_nbrs.count; ++k) {
+              const int cn = c_nbrs.idx[k];
+              if (boards_[0][cn] == mover) {
+                affected.Set(UfFind(cn));
+              }
             }
+            cur = PointIndex(chain_next_[cur]);
+          } while (cur != opp_head);
+          UfDelete(opp_head);
+        }
+      }
+
+      if (captured_count > 0) {
+        affected.Set(p_head);
+        for (int half = 0; half < 2; ++half) {
+          std::uint64_t bits = (half == 0) ? affected.lo : affected.hi;
+          while (bits != 0) {
+            UpdateLibertiesAtHead(half * 64 + std::countr_zero(bits));
+            bits &= (bits - 1);
           }
         }
       } else {
-        const std::pair<int, int> head = UfFind(x, y);
-        UpdateLibertiesAtHead(head.first, head.second);
+        UpdateLibertiesAtHead(p_head);
+      }
+
+      ko_point_ = {-1, -1};
+      if (captured_count == 1 && chain_size_[p_head] == 1 &&
+          liberties_[p_head] == 1) {
+        bool other_atari = false;
+        const PointNeighbors& cap_nbrs = kPointNeighbors[captured_stone];
+        for (int i = 0; i < cap_nbrs.count; ++i) {
+          const int cn = cap_nbrs.idx[i];
+          if (boards_[0][cn] == mover) {
+            const int nh = UfFind(cn);
+            if (nh != p_head && liberties_[nh] == 1) {
+              other_atari = true;
+              break;
+            }
+          }
+        }
+        if (!other_atari) {
+          ko_point_ = {captured_stone / kBoardSize,
+                       captured_stone % kBoardSize};
+        }
       }
       break;
     }
   }
 
+  if (turns_ >= static_cast<unsigned int>(kMaxGameLength)) {
+    done_ = true;
+    SetWinnerFromScore();
+    ko_point_ = {-1, -1};
+    legal_action_idxes_.clear();
+    return;
+  }
+
   // Recompute all legal actions for the next player.
   legal_action_idxes_.clear();
-  ko_point_ = {-1, -1};
-  Color original_board[kBoardSize][kBoardSize];
-  std::memcpy(original_board, boards_[0], sizeof(original_board));
-  bool dirty_board = false;
-  for (int x = 0; x < kBoardSize; ++x) {
-    for (int y = 0; y < kBoardSize; ++y) {
-      if (dirty_board) {
-        std::memcpy(boards_[0], original_board, sizeof(original_board));
-        dirty_board = false;
+  const int ko_idx = (ko_point_.first >= 0)
+                         ? (ko_point_.first * kBoardSize + ko_point_.second)
+                         : -1;
+  for (int idx = 0; idx < kNumBoardPoints; ++idx) {
+    if (boards_[0][idx] != Color::kEmpty || idx == ko_idx) {
+      continue;
+    }
+    const PointNeighbors& nbrs = kPointNeighbors[idx];
+    for (int i = 0; i < nbrs.count; ++i) {
+      const int n = nbrs.idx[i];
+      const Color c = boards_[0][n];
+      if (c == Color::kEmpty) {
+        legal_action_idxes_.push_back(idx);
+        break;
       }
-      if (boards_[0][x][y] != Color::kEmpty) {
-        continue;
+      const int head = UfFind(n);
+      if ((c == turn_ && liberties_[head] > 1) ||
+          (c == mover && liberties_[head] == 1)) {
+        legal_action_idxes_.push_back(idx);
+        break;
       }
-      bool ext_lib = false;
-      std::set<std::pair<int, int>> chain_heads;
-      for (const auto& a : kNeighbors) {
-        const int nx = a[0] + x;
-        const int ny = a[1] + y;
-        if (0 <= nx && nx < kBoardSize && 0 <= ny && ny < kBoardSize) {
-          if (boards_[0][nx][ny] == turn_) {
-            chain_heads.insert(UfFind(nx, ny));
-          } else if (boards_[0][nx][ny] == Color::kEmpty) {
-            ext_lib = true;
-          }
-        }
-      }
-      bool capture = false;
-      const Color opposite_c = opposite(turn_);
-      for (const auto& a : kNeighbors) {
-        const int nx = a[0] + x;
-        const int ny = a[1] + y;
-        if (0 <= nx && nx < kBoardSize && 0 <= ny && ny < kBoardSize &&
-            boards_[0][nx][ny] == opposite_c) {
-          const std::pair<int, int> head = UfFind(nx, ny);
-          if (liberties_[head.first][head.second] == 1) {
-            capture = true;
-            dirty_board = true;
-            for (const std::pair<int, int>& stone :
-                 chain_lists_[head.first][head.second]) {
-              boards_[0][stone.first][stone.second] = Color::kEmpty;
-            }
-          }
-        }
-      }
-      if (capture) {
-        boards_[0][x][y] = turn_;
-        // Simple ko: forbid immediately recreating the previous board state.
-        if (std::memcmp(boards_[0], boards_[1], sizeof(boards_[0])) == 0) {
-          ko_point_ = {x, y};
-          continue;
-        }
-      } else if (!ext_lib) {
-        for (const std::pair<int, int>& head : chain_heads) {
-          assert(liberties_[head.first][head.second] >= 1);
-          if (liberties_[head.first][head.second] > 1) {
-            legal_action_idxes_.push_back(x * kBoardSize + y);
-            break;
-          }
-        }
-        continue;
-      }
-      legal_action_idxes_.push_back(x * kBoardSize + y);
     }
   }
   if (remaining_coupons_ <= 0 || top_coupon_ <= 0.0f) {
@@ -349,15 +400,6 @@ void GameState::move(Action action) {
   }
   if (remaining_coupons_ > 0) {
     legal_action_idxes_.push_back(kCouponActionIndex);
-  }
-  if (dirty_board) {
-    std::memcpy(boards_[0], original_board, sizeof(original_board));
-  }
-  if (turns_ >= static_cast<unsigned int>(kMaxGameLength)) {
-    done_ = true;
-    SetWinnerFromScore();
-    ko_point_ = {-1, -1};
-    legal_action_idxes_.clear();
   }
 }
 
@@ -411,7 +453,7 @@ bool GameState::operator==(const GameState& other) const {
       QuantizeMillis(komi_) != QuantizeMillis(other.komi_)) {
     return false;
   }
-  return std::memcmp(boards_[0], other.boards_[0], sizeof(boards_[0])) == 0;
+  return boards_[0] == other.boards_[0];
 }
 
 std::string GameState::to_string() const {
@@ -419,7 +461,7 @@ std::string GameState::to_string() const {
   for (int x = 0; x < kBoardSize; ++x) {
     str += '\n';
     for (int y = 0; y < kBoardSize; ++y) {
-      switch (boards_[0][x][y]) {
+      switch (boards_[0][x * kBoardSize + y]) {
         case Color::kBlack:
           str += 'X';
           break;
@@ -435,9 +477,13 @@ std::string GameState::to_string() const {
   return str;
 }
 
+const Zobrist& GameState::ZobristTable() const {
+  return custom_zobrist_ ? *custom_zobrist_ : DefaultZobrist();
+}
+
 void GameState::ShiftBoardHistory() {
   for (int i = kGameHistoryLen - 1; i > 0; --i) {
-    std::memcpy(boards_[i], boards_[i - 1], sizeof(boards_[i]));
+    boards_[i] = boards_[i - 1];
   }
 }
 
@@ -462,80 +508,74 @@ void GameState::DfsScore(int x, int y, Color opposite_color,
     const int nx = a[0] + x;
     const int ny = a[1] + y;
     if (0 <= nx && nx < kBoardSize && 0 <= ny && ny < kBoardSize &&
-        boards_[0][nx][ny] != opposite_color) {
+        boards_[0][nx * kBoardSize + ny] != opposite_color) {
       DfsScore(nx, ny, opposite_color, reachable);
     }
   }
 }
 
-void GameState::UpdateLibertiesAtHead(int x, int y) {
-  assert(UfFind(x, y) == std::make_pair(x, y));
-  std::set<std::pair<int, int>> lib_set;
-  for (const std::pair<int, int>& stone : chain_lists_[x][y]) {
-    const int x0 = stone.first;
-    const int y0 = stone.second;
-    for (const auto& a : kNeighbors) {
-      const int nx = a[0] + x0;
-      const int ny = a[1] + y0;
-      if (0 <= nx && nx < kBoardSize && 0 <= ny && ny < kBoardSize &&
-          boards_[0][nx][ny] == Color::kEmpty) {
-        lib_set.insert({nx, ny});
+void GameState::UpdateLibertiesAtHead(int head) {
+  assert(UfFind(head) == head);
+  BoardBitmask libs;
+  int cur = head;
+  do {
+    const PointNeighbors& nbrs = kPointNeighbors[cur];
+    for (int i = 0; i < nbrs.count; ++i) {
+      const int n = nbrs.idx[i];
+      if (boards_[0][n] == Color::kEmpty) {
+        libs.Set(n);
       }
     }
+    cur = PointIndex(chain_next_[cur]);
+  } while (cur != head);
+  liberties_[head] = static_cast<std::int8_t>(libs.Popcount());
+}
+
+void GameState::UfMake(int idx) {
+  uf_parent_[idx] = static_cast<std::int8_t>(idx);
+  chain_next_[idx] = static_cast<std::int8_t>(idx);
+  chain_size_[idx] = 1;
+  liberties_[idx] = 0;
+}
+
+int GameState::UfFind(int idx) {
+  int parent = PointIndex(uf_parent_[idx]);
+  while (parent != idx) {
+    const int grandparent = PointIndex(uf_parent_[parent]);
+    uf_parent_[idx] = static_cast<std::int8_t>(grandparent);
+    idx = parent;
+    parent = grandparent;
   }
-  liberties_[x][y] = static_cast<int>(lib_set.size());
+  return idx;
 }
 
-void GameState::UfMake(int x, int y) {
-  uf_chains_[x][y].first = x;
-  uf_chains_[x][y].second = y;
-  chain_lists_[x][y].emplace(x, y);
-}
-
-std::pair<int, int> GameState::UfFind(int x, int y) {
-  int parent_x = uf_chains_[x][y].first;
-  int parent_y = uf_chains_[x][y].second;
-  while (parent_x != x || parent_y != y) {
-    uf_chains_[x][y] = uf_chains_[parent_x][parent_y];
-    x = parent_x;
-    y = parent_y;
-    parent_x = uf_chains_[x][y].first;
-    parent_y = uf_chains_[x][y].second;
-  }
-  return {x, y};
-}
-
-void GameState::UfUnion(int x1, int y1, int x2, int y2) {
-  const std::pair<int, int> head_1 = UfFind(x1, y1);
-  const std::pair<int, int> head_2 = UfFind(x2, y2);
-  if (head_1 == head_2) {
+void GameState::UfUnion(int idx1, int idx2) {
+  int h1 = UfFind(idx1);
+  int h2 = UfFind(idx2);
+  if (h1 == h2) {
     return;
   }
-  if (chain_lists_[head_1.first][head_1.second].size() >=
-      chain_lists_[head_2.first][head_2.second].size()) {
-    uf_chains_[head_2.first][head_2.second] = head_1;
-    chain_lists_[head_1.first][head_1.second].insert(
-        chain_lists_[head_2.first][head_2.second].begin(),
-        chain_lists_[head_2.first][head_2.second].end());
-    chain_lists_[head_2.first][head_2.second].clear();
-    liberties_[head_2.first][head_2.second] = 0;
-  } else {
-    uf_chains_[head_1.first][head_1.second] = head_2;
-    chain_lists_[head_2.first][head_2.second].insert(
-        chain_lists_[head_1.first][head_1.second].begin(),
-        chain_lists_[head_1.first][head_1.second].end());
-    chain_lists_[head_1.first][head_1.second].clear();
-    liberties_[head_1.first][head_1.second] = 0;
+  if (chain_size_[h1] < chain_size_[h2]) {
+    std::swap(h1, h2);
   }
+  uf_parent_[h2] = static_cast<std::int8_t>(h1);
+  std::swap(chain_next_[h1], chain_next_[h2]);
+  chain_size_[h1] = static_cast<std::int8_t>(chain_size_[h1] + chain_size_[h2]);
+  chain_size_[h2] = 0;
+  liberties_[h2] = 0;
 }
 
-void GameState::UfDelete(int x1, int y1) {
-  const std::pair<int, int> head = UfFind(x1, y1);
-  for (const std::pair<int, int>& stone :
-       chain_lists_[head.first][head.second]) {
-    uf_chains_[stone.first][stone.second] = {-1, -1};
-  }
-  chain_lists_[head.first][head.second].clear();
+void GameState::UfDelete(int idx) {
+  const int head = UfFind(idx);
+  int cur = head;
+  do {
+    const int next = PointIndex(chain_next_[cur]);
+    uf_parent_[cur] = -1;
+    chain_next_[cur] = -1;
+    cur = next;
+  } while (cur != head);
+  chain_size_[head] = 0;
+  liberties_[head] = 0;
 }
 
 }  // namespace game

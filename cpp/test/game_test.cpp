@@ -9,6 +9,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <random>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1656,6 +1657,513 @@ TEST(GameTest, MctsRootFpuBreaksTurnOscillationPassLockout) {
   const game::Action move = larger_player.get_move(state);
   EXPECT_EQ(move.get_type(), game::ActionType::kPlay);
   EXPECT_EQ(move.get_index(), kCenter);
+}
+
+TEST(GameTest, MultiChainCaptureNoKo) {
+  auto zobrist = std::make_shared<Zobrist>(game::kNumBoardPoints * 2 + 1);
+  game::GameState state(7.5f, zobrist);
+
+  // Surround two separate 1-stone White chains at (0, 0) and (0, 2) with a
+  // single shared liberty at (0, 1).
+  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 1, 0));
+  state.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 0, 0));
+  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 1, 2));
+  state.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 0, 2));
+  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 3));
+  state.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 8, 8));
+  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 1));
+
+  const game::Color* board = state.get_board(0);
+  EXPECT_EQ(board[0], game::Color::kEmpty);
+  EXPECT_EQ(board[1], game::Color::kBlack);
+  EXPECT_EQ(board[2], game::Color::kEmpty);
+  EXPECT_EQ(state.get_ko_point(), std::pair(-1, -1));
+
+  // Build the exact same board directly without captures to verify Zobrist XOR.
+  game::GameState direct(7.5f, zobrist);
+  direct.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 1, 0));
+  direct.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 8, 8));
+  direct.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 1, 2));
+  direct.move(game::Action(game::Color::kWhite, game::ActionType::kPass));
+  direct.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 3));
+  direct.move(game::Action(game::Color::kWhite, game::ActionType::kPass));
+  direct.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 1));
+  EXPECT_EQ(state, direct);
+  EXPECT_EQ(state.hash(), direct.hash());
+
+  // Capturing a 2-stone chain {(0, 0), (1, 0)} and a 1-stone chain {(0, 2)} in
+  // one move sets no ko and leaves (0, 0) immediately legal for White.
+  game::GameState two_chains(7.5f);
+  two_chains.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 1, 1));
+  two_chains.move(
+      game::Action(game::Color::kWhite, game::ActionType::kPlay, 0, 0));
+  two_chains.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 2, 0));
+  two_chains.move(
+      game::Action(game::Color::kWhite, game::ActionType::kPlay, 1, 0));
+  two_chains.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 1, 2));
+  two_chains.move(
+      game::Action(game::Color::kWhite, game::ActionType::kPlay, 0, 2));
+  two_chains.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 3));
+  two_chains.move(
+      game::Action(game::Color::kWhite, game::ActionType::kPlay, 8, 8));
+  two_chains.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 1));
+  EXPECT_EQ(two_chains.get_board(0)[0], game::Color::kEmpty);
+  EXPECT_EQ(two_chains.get_board(0)[game::kBoardSize], game::Color::kEmpty);
+  EXPECT_EQ(two_chains.get_board(0)[2], game::Color::kEmpty);
+  EXPECT_EQ(two_chains.get_ko_point(), std::pair(-1, -1));
+  EXPECT_TRUE(two_chains.is_legal_action(
+      game::Action(game::Color::kWhite, game::ActionType::kPlay, 0, 0)));
+}
+
+TEST(GameTest, MultiChainRecaptureNoKo) {
+  auto zobrist = std::make_shared<Zobrist>(game::kNumBoardPoints * 2 + 1);
+  game::GameState state(7.5f, zobrist);
+
+  // Set up a simple ko at (0, 1) where Black at (0, 0) captures White (0, 1).
+  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 2));
+  state.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 0, 1));
+  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 0));
+  state.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 1, 0));
+  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 1, 1));
+  state.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 8, 8));
+  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 0));
+  ASSERT_EQ(state.get_ko_point(), std::pair(0, 1));
+  ASSERT_FALSE(state.is_legal_action(
+      game::Action(game::Color::kWhite, game::ActionType::kPlay, 0, 1)));
+
+  // White lifts ko and puts a second 2-stone Black chain {(0, 2), (0, 3)} in
+  // atari at (0, 1) alongside Black (0, 0).
+  state.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 1, 2));
+  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 3));
+  state.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 1, 3));
+  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 8, 0));
+  state.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 0, 4));
+  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 7, 0));
+
+  // White recaptures at (0, 1), removing both Black chains {(0, 0)} and
+  // {(0, 2), (0, 3)}.
+  const game::Action recapture(game::Color::kWhite, game::ActionType::kPlay, 0,
+                               1);
+  ASSERT_TRUE(state.is_legal_action(recapture));
+  state.move(recapture);
+
+  const game::Color* board = state.get_board(0);
+  EXPECT_EQ(board[0], game::Color::kEmpty);
+  EXPECT_EQ(board[1], game::Color::kWhite);
+  EXPECT_EQ(board[2], game::Color::kEmpty);
+  EXPECT_EQ(board[3], game::Color::kEmpty);
+  EXPECT_EQ(state.get_ko_point(), std::pair(-1, -1));
+  EXPECT_TRUE(state.is_legal_action(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 2)));
+  EXPECT_TRUE(state.is_legal_action(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 3)));
+  EXPECT_FALSE(state.is_legal_action(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 0)));
+
+  // Verify Zobrist hash against a capture-free board with identical stones.
+  game::GameState direct(7.5f, zobrist);
+  direct.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 1, 1));
+  direct.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 1, 0));
+  direct.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 8, 0));
+  direct.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 8, 8));
+  direct.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 7, 0));
+  direct.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 1, 2));
+  direct.move(game::Action(game::Color::kBlack, game::ActionType::kPass));
+  direct.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 1, 3));
+  direct.move(game::Action(game::Color::kBlack, game::ActionType::kPass));
+  direct.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 0, 4));
+  direct.move(game::Action(game::Color::kBlack, game::ActionType::kPass));
+  direct.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 0, 1));
+  EXPECT_EQ(state, direct);
+  EXPECT_EQ(state.hash(), direct.hash());
+}
+
+TEST(GameTest, SnapbackNoKo) {
+  game::GameState state(7.5f);
+
+  // Corner snapback: Black captures White (0, 1) by playing (0, 0), merging
+  // into a 3-stone chain {(0, 0), (1, 0), (1, 1)} with sole liberty (0, 1).
+  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 1, 0));
+  state.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 2, 0));
+  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 1, 1));
+  state.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 2, 1));
+  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 2));
+  state.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 1, 2));
+  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 8, 8));
+  state.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 0, 1));
+  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 0));
+
+  EXPECT_EQ(state.get_board(0)[0], game::Color::kBlack);
+  EXPECT_EQ(state.get_board(0)[1], game::Color::kEmpty);
+  EXPECT_EQ(state.get_ko_point(), std::pair(-1, -1));
+
+  // Immediate snapback recapture by White at (0, 1) must be legal.
+  const game::Action snapback(game::Color::kWhite, game::ActionType::kPlay, 0,
+                              1);
+  ASSERT_TRUE(state.is_legal_action(snapback));
+  state.move(snapback);
+
+  const game::Color* board = state.get_board(0);
+  EXPECT_EQ(board[0], game::Color::kEmpty);
+  EXPECT_EQ(board[game::kBoardSize], game::Color::kEmpty);
+  EXPECT_EQ(board[game::kBoardSize + 1], game::Color::kEmpty);
+  EXPECT_EQ(board[1], game::Color::kWhite);
+  EXPECT_EQ(state.get_ko_point(), std::pair(-1, -1));
+  EXPECT_TRUE(state.is_legal_action(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 0)));
+}
+
+TEST(GameTest, CustomZobristCopyAndMovePreserveHashing) {
+  auto zobrist = std::make_shared<Zobrist>(game::kNumBoardPoints * 2 + 1);
+  game::GameState custom_orig(7.5f, zobrist);
+  custom_orig.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 1));
+  custom_orig.move(
+      game::Action(game::Color::kWhite, game::ActionType::kPlay, 0, 0));
+
+  game::GameState custom_copied(custom_orig);
+  game::GameState custom_copy_assigned(0.0f);
+  custom_copy_assigned = custom_orig;
+  game::GameState custom_moved(std::move(custom_copied));
+  game::GameState custom_move_assigned(0.0f);
+  custom_move_assigned = std::move(custom_copy_assigned);
+
+  // Moved-from states remain safely assignable and destructible.
+  custom_copied = game::GameState(7.5f);
+  EXPECT_FALSE(custom_copied.done());
+
+  // Continue playing a capture on original, move-constructed, and move-assigned
+  // states; all must use the same custom Zobrist table.
+  const game::Action capture(game::Color::kBlack, game::ActionType::kPlay, 1,
+                             0);
+  custom_orig.move(capture);
+  custom_moved.move(capture);
+  custom_move_assigned.move(capture);
+
+  EXPECT_EQ(custom_orig, custom_moved);
+  EXPECT_EQ(custom_orig.hash(), custom_moved.hash());
+  EXPECT_EQ(custom_orig, custom_move_assigned);
+  EXPECT_EQ(custom_orig.hash(), custom_move_assigned.hash());
+
+  // Compare against a capture-free custom-Zobrist state with the same board.
+  game::GameState direct_custom(7.5f, zobrist);
+  direct_custom.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 1));
+  direct_custom.move(
+      game::Action(game::Color::kWhite, game::ActionType::kPass));
+  direct_custom.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 1, 0));
+  EXPECT_EQ(custom_moved, direct_custom);
+  EXPECT_EQ(custom_moved.hash(), direct_custom.hash());
+
+  // Verify default-Zobrist copy/move preserves equality and hash parity too.
+  game::GameState def_orig(7.5f);
+  def_orig.move(
+      game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 1));
+  def_orig.move(
+      game::Action(game::Color::kWhite, game::ActionType::kPlay, 0, 0));
+  game::GameState def_copy(def_orig);
+  game::GameState def_moved(std::move(def_copy));
+  def_orig.move(capture);
+  def_moved.move(capture);
+  EXPECT_EQ(def_orig, def_moved);
+  EXPECT_EQ(def_orig.hash(), def_moved.hash());
+}
+
+TEST(GameTest, FlatGameStateBitForBitParityWithReference) {
+  using Board = std::array<game::Color, game::kNumBoardPoints>;
+
+  // Independent brute-force BFS and full-board-copy simple-ko reference.
+  struct RefState {
+    Board board{};
+    Board prev_board{};
+    game::Color turn = game::Color::kBlack;
+    float top_coupon = 0.0f;
+    float coupon_step = 0.0f;
+    int remaining_coupons = 0;
+    int turns = 0;
+    int passes = 0;
+    bool done = false;
+    std::pair<int, int> ko{-1, -1};
+    std::vector<int> legal;
+
+    static bool HasLiberty(const Board& b, int start,
+                           std::vector<int>* chain = nullptr) {
+      const game::Color color = b[start];
+      std::array<bool, game::kNumBoardPoints> visited{};
+      std::array<int, game::kNumBoardPoints> stack{};
+      int sp = 0;
+      stack[sp++] = start;
+      visited[start] = true;
+      bool has_lib = false;
+      while (sp > 0) {
+        const int cur = stack[--sp];
+        if (chain != nullptr) {
+          chain->push_back(cur);
+        }
+        const int x = cur / game::kBoardSize;
+        const int y = cur % game::kBoardSize;
+        for (const auto& d : game::kNeighbors) {
+          const int nx = x + d[0];
+          const int ny = y + d[1];
+          if (nx < 0 || nx >= game::kBoardSize || ny < 0 ||
+              ny >= game::kBoardSize) {
+            continue;
+          }
+          const int n = nx * game::kBoardSize + ny;
+          if (b[n] == game::Color::kEmpty) {
+            has_lib = true;
+          } else if (b[n] == color && !visited[n]) {
+            visited[n] = true;
+            stack[sp++] = n;
+          }
+        }
+      }
+      return has_lib;
+    }
+
+    static void RemoveCapturedAround(Board* b, int idx, game::Color opp) {
+      const int x = idx / game::kBoardSize;
+      const int y = idx % game::kBoardSize;
+      for (const auto& d : game::kNeighbors) {
+        const int nx = x + d[0];
+        const int ny = y + d[1];
+        if (nx < 0 || nx >= game::kBoardSize || ny < 0 ||
+            ny >= game::kBoardSize) {
+          continue;
+        }
+        const int n = nx * game::kBoardSize + ny;
+        if ((*b)[n] != opp) {
+          continue;
+        }
+        std::vector<int> chain;
+        if (!HasLiberty(*b, n, &chain)) {
+          for (const int s : chain) {
+            (*b)[s] = game::Color::kEmpty;
+          }
+        }
+      }
+    }
+
+    void RecomputeLegal() {
+      legal.clear();
+      ko = {-1, -1};
+      const game::Color opp = game::opposite(turn);
+      for (int idx = 0; idx < game::kNumBoardPoints; ++idx) {
+        if (board[idx] != game::Color::kEmpty) {
+          continue;
+        }
+        Board trial = board;
+        trial[idx] = turn;
+        RemoveCapturedAround(&trial, idx, opp);
+        if (!HasLiberty(trial, idx)) {
+          continue;
+        }
+        if (trial == prev_board) {
+          ko = {idx / game::kBoardSize, idx % game::kBoardSize};
+          continue;
+        }
+        legal.push_back(idx);
+      }
+      if (remaining_coupons <= 0 || top_coupon <= 0.0f) {
+        legal.push_back(game::kPassActionIndex);
+      }
+      if (remaining_coupons > 0) {
+        legal.push_back(game::kCouponActionIndex);
+      }
+    }
+
+    void Init(game::CouponConfig cfg) {
+      if (cfg.num_coupons > 0) {
+        top_coupon = (cfg.top_coupon < 1e-4f) ? 0.0f : cfg.top_coupon;
+        coupon_step = cfg.coupon_step;
+        remaining_coupons = cfg.num_coupons;
+      }
+      RecomputeLegal();
+    }
+
+    void Apply(int action_idx) {
+      const game::Color mover = turn;
+      ++turns;
+      turn = game::opposite(turn);
+      if (action_idx == game::kPassActionIndex) {
+        prev_board = board;
+        ++passes;
+        if (passes >= 2) {
+          done = true;
+          ko = {-1, -1};
+          legal.clear();
+          return;
+        }
+      } else if (action_idx == game::kCouponActionIndex) {
+        --remaining_coupons;
+        if (remaining_coupons > 0) {
+          top_coupon -= coupon_step;
+          if (top_coupon < 1e-4f) {
+            top_coupon = 0.0f;
+          }
+        } else {
+          top_coupon = 0.0f;
+          coupon_step = 0.0f;
+        }
+        passes = 0;
+        prev_board = board;
+      } else {
+        passes = 0;
+        prev_board = board;
+        board[action_idx] = mover;
+        RemoveCapturedAround(&board, action_idx, turn);
+      }
+      if (turns >= game::kMaxGameLength) {
+        done = true;
+        ko = {-1, -1};
+        legal.clear();
+        return;
+      }
+      RecomputeLegal();
+    }
+  };
+
+  auto check_parity = [](const game::GameState& state,
+                         const RefState& ref) -> testing::AssertionResult {
+    if (state.done() != ref.done) {
+      return testing::AssertionFailure()
+             << "done mismatch: actual=" << state.done()
+             << " expected=" << ref.done;
+    }
+    if (state.get_num_turns() != ref.turns) {
+      return testing::AssertionFailure()
+             << "turns mismatch: actual=" << state.get_num_turns()
+             << " expected=" << ref.turns;
+    }
+    if (state.get_passes() != ref.passes) {
+      return testing::AssertionFailure()
+             << "passes mismatch: actual=" << state.get_passes()
+             << " expected=" << ref.passes;
+    }
+    if (const std::pair<int, int> ko = state.get_ko_point(); ko != ref.ko) {
+      return testing::AssertionFailure()
+             << "ko mismatch: actual=(" << ko.first << "," << ko.second
+             << ") expected=(" << ref.ko.first << "," << ref.ko.second << ")";
+    }
+    const game::Color* const cur = state.get_board(0);
+    const game::Color* const prev = state.get_board(1);
+    for (int i = 0; i < game::kNumBoardPoints; ++i) {
+      if (cur[i] != ref.board[i]) {
+        return testing::AssertionFailure()
+               << "board mismatch at idx=" << i
+               << ": actual=" << static_cast<int>(cur[i])
+               << " expected=" << static_cast<int>(ref.board[i]);
+      }
+      if (prev[i] != ref.prev_board[i]) {
+        return testing::AssertionFailure()
+               << "prev board mismatch at idx=" << i
+               << ": actual=" << static_cast<int>(prev[i])
+               << " expected=" << static_cast<int>(ref.prev_board[i]);
+      }
+    }
+    if (ref.done) {
+      if (state.get_legal_action_indexes() != nullptr) {
+        return testing::AssertionFailure()
+               << "expected null legal_action_indexes when done";
+      }
+      return testing::AssertionSuccess();
+    }
+    if (state.get_turn() != ref.turn) {
+      return testing::AssertionFailure()
+             << "turn mismatch: actual=" << static_cast<int>(state.get_turn())
+             << " expected=" << static_cast<int>(ref.turn);
+    }
+    const std::vector<int>* const legal = state.get_legal_action_indexes();
+    if (legal == nullptr) {
+      return testing::AssertionFailure()
+             << "expected non-null legal_action_indexes";
+    }
+    if (*legal != ref.legal) {
+      return testing::AssertionFailure()
+             << "legal actions mismatch: actual="
+             << testing::PrintToString(*legal)
+             << " expected=" << testing::PrintToString(ref.legal);
+    }
+    return testing::AssertionSuccess();
+  };
+
+  // Seeded random playout parity covering captures, kos, coupons, and copies.
+  std::mt19937 rng(20261225U);
+  for (int game_idx = 0; game_idx < 60; ++game_idx) {
+    SCOPED_TRACE(testing::Message() << "game_idx=" << game_idx);
+    game::CouponConfig cfg{};
+    if (game_idx % 3 == 1) {
+      cfg = {.top_coupon = 4.0f, .coupon_step = 0.5f, .num_coupons = 8};
+    } else if (game_idx % 3 == 2) {
+      cfg = {.top_coupon = 1.5f, .coupon_step = 1.0f, .num_coupons = 3};
+    }
+    game::GameState state(7.5f, cfg);
+    RefState ref;
+    ref.Init(cfg);
+    ASSERT_TRUE(check_parity(state, ref));
+
+    const int max_steps = (game_idx < 10) ? game::kMaxGameLength : 60;
+    for (int step = 0; step < max_steps && !ref.done; ++step) {
+      SCOPED_TRACE(testing::Message() << "step=" << step);
+      const int action_idx = ref.legal[rng() % ref.legal.size()];
+      state.move(game::Action(state.get_turn(), action_idx));
+      ref.Apply(action_idx);
+      ASSERT_TRUE(check_parity(state, ref));
+
+      if (step % 15 == 14) {
+        game::GameState copy = state;
+        const std::size_t expected_hash = state.hash();
+        state = std::move(copy);
+        ASSERT_EQ(state.hash(), expected_hash);
+        ASSERT_TRUE(check_parity(state, ref));
+      }
+    }
+  }
+
+  // Exercise kMaxGameLength termination landing directly on a ko capture:
+  // set up two corner kos and alternate captures with pass lifts until turn
+  // kMaxGameLength.
+  game::GameState max_state(0.0f);
+  RefState max_ref;
+  max_ref.Init({});
+  auto play_both = [&](int idx) {
+    max_state.move(game::Action(max_state.get_turn(), idx));
+    max_ref.Apply(idx);
+  };
+  auto pt = [](int x, int y) { return x * game::kBoardSize + y; };
+  // Top-left ko (0,0)/(0,1) and bottom-right ko (8,8)/(8,7), plus 2 neutral
+  // stones so turn kMaxGameLength lands on B(8,8) capturing W(8,7).
+  const std::array<int, 14> setup = {
+      pt(0, 2), pt(0, 1), pt(1, 1), pt(1, 0), pt(8, 6), pt(8, 7), pt(7, 7),
+      pt(7, 8), pt(4, 4), pt(4, 5), pt(3, 4), pt(3, 5), pt(5, 4), pt(5, 5),
+  };
+  for (std::size_t step = 0; step < setup.size(); ++step) {
+    SCOPED_TRACE(testing::Message() << "setup step=" << step);
+    play_both(setup[step]);
+    ASSERT_TRUE(check_parity(max_state, max_ref));
+  }
+  const std::array<int, 6> cycle = {
+      pt(0, 0), game::kPassActionIndex, pt(8, 8),
+      pt(0, 1), game::kPassActionIndex, pt(8, 7),
+  };
+  std::size_t ci = 0;
+  while (!max_ref.done) {
+    SCOPED_TRACE(testing::Message()
+                 << "turn=" << max_ref.turns << " ci=" << ci);
+    play_both(cycle[ci]);
+    ASSERT_TRUE(check_parity(max_state, max_ref));
+    ci = (ci + 1) % cycle.size();
+  }
+  EXPECT_EQ(max_state.get_num_turns(), game::kMaxGameLength);
+  EXPECT_TRUE(max_state.done());
+  EXPECT_EQ(max_state.get_ko_point(), std::pair(-1, -1));
+  EXPECT_EQ(max_state.get_legal_action_indexes(), nullptr);
 }
 
 }  // namespace

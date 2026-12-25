@@ -1,10 +1,11 @@
 #ifndef ROOST_GAME_GAMESTATE_H_
 #define ROOST_GAME_GAMESTATE_H_
 
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
-#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -48,18 +49,19 @@ class GameState {
   [[nodiscard]] std::string to_string() const;
 
  private:
+  [[nodiscard]] const Zobrist& ZobristTable() const;
   void ShiftBoardHistory();
   void SetWinnerFromScore();
   void DfsScore(int x, int y, Color opposite_color,
                 bool reachable[][kBoardSize]) const;
-  void UpdateLibertiesAtHead(int x, int y);
-  void UfMake(int x, int y);
-  std::pair<int, int> UfFind(int x, int y);
-  void UfUnion(int x1, int y1, int x2, int y2);
-  void UfDelete(int x1, int y1);
+  void UpdateLibertiesAtHead(int head);
+  void UfMake(int idx);
+  int UfFind(int idx);
+  void UfUnion(int idx1, int idx2);
+  void UfDelete(int idx);
 
   // boards_[0] is the most recent board, followed by boards_[1], etc.
-  Color boards_[kGameHistoryLen][kBoardSize][kBoardSize];
+  std::array<std::array<Color, kNumBoardPoints>, kGameHistoryLen> boards_{};
   Color turn_ = Color::kBlack;
   Color winner_ = Color::kEmpty;
   float komi_ = 7.5f;
@@ -72,12 +74,13 @@ class GameState {
   unsigned int turns_ = 0;
   unsigned int passes_ = 0;
   bool done_ = false;
-  std::pair<int, int> uf_chains_[kBoardSize][kBoardSize];
-  std::set<std::pair<int, int>> chain_lists_[kBoardSize][kBoardSize];
-  int liberties_[kBoardSize][kBoardSize];
+  std::array<std::int8_t, kNumBoardPoints> uf_parent_{};
+  std::array<std::int8_t, kNumBoardPoints> chain_next_{};
+  std::array<std::int8_t, kNumBoardPoints> chain_size_{};
+  std::array<std::int8_t, kNumBoardPoints> liberties_{};
   // Valid unless done_ is true.
   std::vector<int> legal_action_idxes_;
-  std::shared_ptr<Zobrist> zobrist_;
+  std::shared_ptr<Zobrist> custom_zobrist_;
 };
 
 }  // namespace game

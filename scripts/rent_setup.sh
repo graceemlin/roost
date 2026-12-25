@@ -43,16 +43,16 @@ SEED_NAME="$(printf 'seed_gen%04d.pth' "${SEED_GEN}")"
 
 log() { echo "[rent_setup] $*"; }
 
-SUDO=""
+SUDO=()
 if [[ "$(id -u)" -ne 0 ]] && command -v sudo >/dev/null 2>&1; then
-  SUDO="sudo"
+  SUDO=(sudo)
 fi
 
 # 1. System packages.
 if command -v apt-get >/dev/null 2>&1; then
   log "Installing system packages (cmake, g++, gtest, tmux, curl)..."
-  ${SUDO} apt-get update -y -qq
-  DEBIAN_FRONTEND=noninteractive ${SUDO} apt-get install -y -qq \
+  "${SUDO[@]}" apt-get update -y -qq
+  "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
     build-essential cmake git libgtest-dev tmux curl ca-certificates >/dev/null
 fi
 
@@ -68,6 +68,11 @@ if ! "${PY}" -c "import torch" >/dev/null 2>&1; then
   fi
 fi
 "${PY}" -m pip install -q numpy tensorboard
+if ! "${PY}" -c 'import torch; assert hasattr(torch.jit, "script")' \
+  >/dev/null 2>&1; then
+  echo "ERROR: installed PyTorch lacks torch.jit.script (need torch<2.16)." >&2
+  exit 1
+fi
 
 USE_CUDA="$("${PY}" -c 'import torch; print(int(torch.cuda.is_available()))')"
 if [[ "${FORCE_CPU}" -eq 1 ]]; then
@@ -148,8 +153,9 @@ CMD=("${PY}" -u tools/train_loop.py --run-dir "${RUN_DIR}" \
 log "Launching: ${CMD[*]}"
 if command -v tmux >/dev/null 2>&1 && [[ -z "${ROOST_NO_TMUX:-}" ]]; then
   tmux kill-session -t roost 2>/dev/null || true
-  tmux new-session -d -s roost \
-    "$(printf '%q ' "${CMD[@]}") 2>&1 | tee -a ${RUN_DIR}/train.log"
+  CMD_Q="$(printf '%q ' "${CMD[@]}")"
+  LOG_Q="$(printf '%q' "${RUN_DIR}/train.log")"
+  tmux new-session -d -s roost "${CMD_Q}2>&1 | tee -a ${LOG_Q}"
   log "Training in tmux session 'roost'. Attach: tmux attach -t roost"
   log "Logs: ${RUN_DIR}/train.log | metrics: ${RUN_DIR}/metrics.jsonl"
 else

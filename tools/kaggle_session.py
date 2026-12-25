@@ -20,9 +20,12 @@ Example:
 """
 
 import argparse
+from collections.abc import Callable
+import contextlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import signal
 import subprocess
@@ -37,18 +40,73 @@ STATE_TARBALL = "roost_state.tar.gz"
 # Replay shards kept in the tarball (largest curriculum window is 16 gens).
 KEEP_SHARDS = 16
 
+_SAFE_SHARD_RE = re.compile(r"gen_[A-Za-z0-9_-]+\.npy")
+_SAFE_CKPT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.(?:pt|pth)")
+
 
 def log(msg: str) -> None:
     """Prints a timestamped log line immediately."""
     print(f"[kaggle_session {time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
-def _tarball_gen(path: pathlib.Path) -> int:
+def _normalize_tar_path(name: str) -> pathlib.PurePosixPath | None:
+    """Returns a safe relative POSIX path for a tar member, or None."""
+    if not name or name.startswith("/") or "\\" in name:
+        return None
+    if ".." in name.split("/"):
+        return None
+    norm = pathlib.PurePosixPath(name)
+    if not norm.parts or norm.is_absolute() or ".." in norm.parts:
+        return None
+    return norm
+
+
+def _rel_run_posix(run_dir: pathlib.Path) -> pathlib.PurePosixPath:
+    """Returns ``run_dir`` relative to ``REPO_ROOT`` as a PurePosixPath."""
+    rel = run_dir.resolve().relative_to(REPO_ROOT.resolve())
+    return pathlib.PurePosixPath(*rel.parts)
+
+
+def _is_allowed_member(
+    norm: pathlib.PurePosixPath, rel_run: pathlib.PurePosixPath
+) -> bool:
+    """Returns True if ``norm`` matches the resumable state allowlist."""
+    if norm in {
+        rel_run / "state.json",
+        rel_run / "metrics.jsonl",
+        rel_run / "train.log",
+    }:
+        return True
+    if norm.parent == rel_run / "shards":
+        return bool(_SAFE_SHARD_RE.fullmatch(norm.name))
+    if norm.parent == pathlib.PurePosixPath("checkpoints"):
+        return ".." not in norm.name and bool(
+            _SAFE_CKPT_RE.fullmatch(norm.name)
+        )
+    return False
+
+
+def _tarball_gen(
+    path: pathlib.Path, run_dir: pathlib.Path | None = None
+) -> int:
     """Returns ``completed_gen`` recorded inside a state tarball (or -1)."""
+    target_state = (
+        _rel_run_posix(run_dir) / "state.json" if run_dir is not None else None
+    )
     try:
         with tarfile.open(path, "r:gz") as tar:
             for member in tar.getmembers():
-                if member.name.endswith("state.json"):
+                if not member.isfile() or member.issym() or member.islnk():
+                    continue
+                norm = _normalize_tar_path(member.name)
+                if norm is None:
+                    continue
+                matches = (
+                    norm == target_state
+                    if target_state is not None
+                    else norm.name == "state.json"
+                )
+                if matches:
                     fobj = tar.extractfile(member)
                     if fobj is not None:
                         return int(json.load(fobj)["completed_gen"])
@@ -57,8 +115,99 @@ def _tarball_gen(path: pathlib.Path) -> int:
     return -1
 
 
-def restore(input_root: pathlib.Path, run_dir: pathlib.Path) -> bool:
-    """Unpacks the most advanced prior state tarball found under input_root.
+def _reexport_pt_from_pth(
+    pth_path: pathlib.Path, pt_path: pathlib.Path
+) -> None:
+    """Re-exports a TorchScript ``.pt`` from a weights-only ``.pth`` file."""
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    import torch  # noqa: PLC0415
+
+    import macros  # noqa: PLC0415
+    import net  # noqa: PLC0415
+
+    state_dict = torch.load(pth_path, map_location="cpu", weights_only=True)
+    stem = state_dict["conv_block.conv1.weight"]
+    channels = int(stem.shape[0])
+    num_blocks = sum(
+        1
+        for key in state_dict
+        if re.fullmatch(r"res_blocks\.\d+\.conv1\.weight", str(key))
+    )
+    model = net.Net(macros.BOARD_SIZE, channels, num_blocks)
+    model.load_state_dict(state_dict)
+    model.eval()
+    tmp_pt = pt_path.with_name(pt_path.name + ".tmp")
+    torch.jit.script(model).save(str(tmp_pt))
+    os.replace(tmp_pt, pt_path)
+
+
+def _select_safe_members(
+    tar: tarfile.TarFile, run_dir: pathlib.Path, reexport_pt: bool
+) -> tuple[
+    list[tarfile.TarInfo],
+    list[tuple[pathlib.Path, pathlib.Path]],
+    list[pathlib.Path],
+]:
+    """Validates all tar members and separates paired ``.pt`` files."""
+    rel_run = _rel_run_posix(run_dir)
+    allowed_dirs = {
+        pathlib.PurePosixPath(*base.parts[:idx])
+        for base in (rel_run / "shards", pathlib.PurePosixPath("checkpoints"))
+        for idx in range(1, len(base.parts) + 1)
+    }
+    regular_members: list[tuple[tarfile.TarInfo, pathlib.PurePosixPath]] = []
+    for member in tar.getmembers():
+        norm = _normalize_tar_path(member.name)
+        if norm is None:
+            raise ValueError(f"Unsafe tarball member path: {member.name!r}")
+        if member.isdir() and not member.issym() and not member.islnk():
+            if norm in allowed_dirs:
+                continue
+            raise ValueError(f"Disallowed tarball directory: {member.name!r}")
+        if not member.isfile() or member.issym() or member.islnk():
+            raise ValueError(
+                f"Disallowed non-regular tarball member: {member.name!r}"
+            )
+        if not _is_allowed_member(norm, rel_run):
+            raise ValueError(f"Disallowed tarball member: {member.name!r}")
+        regular_members.append((member, norm))
+
+    ckpt_dir_posix = pathlib.PurePosixPath("checkpoints")
+    pth_norms = {
+        norm
+        for _, norm in regular_members
+        if norm.parent == ckpt_dir_posix and norm.suffix == ".pth"
+    }
+    safe_members: list[tarfile.TarInfo] = []
+    reexport_pairs: list[tuple[pathlib.Path, pathlib.Path]] = []
+    orphan_pts: list[pathlib.Path] = []
+    for member, norm in regular_members:
+        if norm.parent == ckpt_dir_posix and norm.suffix == ".pt":
+            matching_pth = norm.with_suffix(".pth")
+            if reexport_pt and matching_pth in pth_norms:
+                reexport_pairs.append(
+                    (REPO_ROOT / matching_pth, REPO_ROOT / norm)
+                )
+                continue
+            if matching_pth not in pth_norms:
+                orphan_pts.append(REPO_ROOT / norm)
+        safe_members.append(member)
+    return safe_members, reexport_pairs, orphan_pts
+
+
+def restore(
+    input_root: pathlib.Path,
+    run_dir: pathlib.Path,
+    state_path: pathlib.Path | None = None,
+    reexport_pt: bool = True,
+    reexport_fn: Callable[[pathlib.Path, pathlib.Path], None] | None = None,
+) -> bool:
+    """Unpacks a validated prior state tarball into ``REPO_ROOT``.
+
+    Uses ``state_path`` when given, else scans ``input_root`` for the most
+    advanced ``roost_state.tar.gz``. Re-exports paired ``.pt`` checkpoints
+    from ``weights_only=True`` ``.pth`` weights when ``reexport_pt`` is True.
 
     Returns:
         True if prior state was restored.
@@ -66,19 +215,34 @@ def restore(input_root: pathlib.Path, run_dir: pathlib.Path) -> bool:
     if (run_dir / "state.json").exists():
         log(f"State already present in {run_dir}; skipping restore.")
         return True
-    candidates = (
-        sorted(input_root.rglob(STATE_TARBALL)) if input_root.exists() else []
-    )
-    if not candidates:
-        log(f"No {STATE_TARBALL} under {input_root}; starting fresh Gen 0.")
-        return False
-    best = max(candidates, key=_tarball_gen)
-    log(f"Restoring gen {_tarball_gen(best)} from {best}")
+    if state_path is not None:
+        if not state_path.exists():
+            raise FileNotFoundError(f"State tarball not found: {state_path}")
+        best = state_path
+    else:
+        candidates = (
+            sorted(input_root.rglob(STATE_TARBALL))
+            if input_root.exists()
+            else []
+        )
+        if not candidates:
+            log(f"No {STATE_TARBALL} under {input_root}; starting fresh Gen 0.")
+            return False
+        best = max(candidates, key=lambda p: _tarball_gen(p, run_dir))
+    log(f"Restoring gen {_tarball_gen(best, run_dir)} from {best}")
     with tarfile.open(best, "r:gz") as tar:
-        try:
-            tar.extractall(REPO_ROOT, filter="data")
-        except TypeError:  # Python without extraction filters.
-            tar.extractall(REPO_ROOT)
+        safe_members, reexport_pairs, orphan_pts = _select_safe_members(
+            tar, run_dir, reexport_pt=reexport_pt
+        )
+        tar.extractall(REPO_ROOT, members=safe_members, filter="data")
+    for orphan in orphan_pts:
+        log(
+            f"Warning: keeping orphan TorchScript file {orphan} "
+            "(no matching .pth in archive)."
+        )
+    exporter = reexport_fn if reexport_fn is not None else _reexport_pt_from_pth
+    for pth_path, pt_path in reexport_pairs:
+        exporter(pth_path, pt_path)
     return (run_dir / "state.json").exists()
 
 
@@ -88,8 +252,13 @@ def train(
     hours: float,
     hard_hours: float,
     extra: list[str],
-) -> int:
-    """Runs train_loop.py under a soft and a hard time budget."""
+) -> tuple[int, bool]:
+    """Runs train_loop.py under soft and hard time budgets.
+
+    Returns:
+        Tuple ``(return_code, hard_stopped)`` where ``hard_stopped`` is True
+        when the hard wall-clock timer terminated the trainer.
+    """
     cmd = [
         sys.executable,
         "-u",
@@ -104,6 +273,7 @@ def train(
     cmd += extra
     log("Launching: " + " ".join(cmd))
     run_dir.mkdir(parents=True, exist_ok=True)
+    hard_stopped = False
     with (run_dir / "train.log").open("a", encoding="utf-8") as logf:
         proc = subprocess.Popen(
             cmd,
@@ -115,24 +285,31 @@ def train(
         )
 
         def _hard_stop() -> None:
+            """Sends SIGTERM to the trainer process group at hard_hours."""
+            nonlocal hard_stopped
+            hard_stopped = True
             log("Hard time limit reached; terminating trainer.")
             # Whole group: includes generate_data_pcr / train_net children.
-            os.killpg(proc.pid, signal.SIGTERM)
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(proc.pid, signal.SIGTERM)
 
         watchdog = threading.Timer(hard_hours * 3600.0, _hard_stop)
         watchdog.daemon = True
         watchdog.start()
         try:
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                sys.stdout.write(line)
-                logf.write(line)
-                logf.flush()
+            if proc.stdout is not None:
+                for line in proc.stdout:
+                    sys.stdout.write(line)
+                    logf.write(line)
+                    logf.flush()
             try:
-                return proc.wait(timeout=60)
+                rc = proc.wait(timeout=60)
             except subprocess.TimeoutExpired:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
                 proc.kill()
-                return proc.wait()
+                rc = proc.wait()
+            return rc, hard_stopped
         finally:
             watchdog.cancel()
 
@@ -180,10 +357,15 @@ def package(run_dir: pathlib.Path, prefix: str, out_dir: pathlib.Path) -> None:
     )
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     """Restores, trains for a time budget, and packages state."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--input-root", default="/kaggle/input")
+    parser.add_argument(
+        "--state-path",
+        default=None,
+        help="Explicit path to roost_state.tar.gz (skips --input-root scan).",
+    )
     parser.add_argument("--output-dir", default="/kaggle/working")
     parser.add_argument("--run-dir", default="runs/gpu")
     parser.add_argument("--prefix", default="gpu")
@@ -203,16 +385,23 @@ def main() -> None:
         "--package-only", action="store_true", help="Skip restore/train."
     )
     parser.add_argument("extra", nargs="*", help="Args for train_loop.py.")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     run_dir = pathlib.Path(args.run_dir)
     if not run_dir.is_absolute():
         run_dir = REPO_ROOT / run_dir
     out_dir = pathlib.Path(args.output_dir)
+    state_path = pathlib.Path(args.state_path) if args.state_path else None
+    rc = 0
+    hard_stopped = False
     try:
         if not args.package_only:
-            restore(pathlib.Path(args.input_root), run_dir)
-            rc = train(
+            restore(
+                pathlib.Path(args.input_root),
+                run_dir,
+                state_path=state_path,
+            )
+            rc, hard_stopped = train(
                 run_dir,
                 args.prefix,
                 args.hours,
@@ -229,6 +418,8 @@ def main() -> None:
                 )
     finally:
         package(run_dir, args.prefix, out_dir)
+    if not hard_stopped and rc != 0:
+        sys.exit(rc if rc > 0 else 1)
 
 
 if __name__ == "__main__":

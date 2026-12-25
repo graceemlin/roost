@@ -715,3 +715,93 @@ def test_python_mcts_root_fpu_breaks_turn_oscillation_pass_lockout() -> None:
     move = larger_player.get_move(state)
     assert move.type == macros.PLAY
     assert move.to_index() == center
+
+
+def test_terminal_pass_utility_zero_clone_and_exact_parity(
+    monkeypatch: Any,
+) -> None:
+    """Verifies _terminal_pass_utility matches clone+move(PASS) without copy."""
+    # Cover Black win, White win, exact 0 draw, and within-SCORE_WIN_EPS ties.
+    scenarios: list[tuple[float, list[game.Action]]] = [
+        (0.0, [game.Action(macros.BLACK, macros.PLAY, 4, 4)]),
+        (7.5, []),
+        (0.0, []),
+        (5e-5, []),
+        (-5e-5, []),
+    ]
+    configs: list[tuple[float, bool, float, float]] = [
+        (mcts_player.DEFAULT_C_SCORE, False, 0.0, 0.0),
+        (
+            mcts_player.DEFAULT_C_SCORE,
+            False,
+            mcts_player.DEFAULT_C_SCORE_DYNAMIC,
+            -3.5,
+        ),
+        (0.0, True, 0.0, 0.0),
+    ]
+
+    for komi, setup_moves in scenarios:
+        state = game.Game(board_size=9, komi=komi, gui=False)
+        for action in setup_moves:
+            state.move(action)
+        state.move(game.Action(state.turn, macros.PASS))
+        assert state.passes == 1
+
+        # Compute reference outcome via explicit clone + second PASS.
+        ref_game = game.Game.from_other(state)
+        ref_game.move(
+            mcts_player.to_action(macros.PASS_ACTION_INDEX, ref_game.turn)
+        )
+        assert ref_game.done is True
+        ref_win = 0.0
+        if ref_game.winner == macros.BLACK:
+            ref_win = 1.0
+        elif ref_game.winner == macros.WHITE:
+            ref_win = -1.0
+        ref_score = ref_game.score()
+
+        for c_score, score_only, c_dyn, score_center in configs:
+            node = mcts_player.UCTNode(
+                state,
+                move=None,
+                parent=mcts_player.DummyNode(),
+                c_score=c_score,
+                eval_mode=True,
+                score_only=score_only,
+                c_score_dynamic=c_dyn,
+                score_center=score_center,
+            )
+            for sign in (1.0, -1.0):
+                expected = sign * node._utility(  # pylint: disable=protected-access
+                    ref_win, ref_score
+                )
+                score_calls = 0
+                orig_score = state.score
+
+                def _counting_score(
+                    fn: Any = orig_score,
+                ) -> float:
+                    nonlocal score_calls
+                    score_calls += 1
+                    return float(fn())
+
+                def _forbid_clone(cls: Any, other: Any) -> Any:
+                    raise AssertionError(
+                        f"Game.from_other called on {cls}({other})"
+                    )
+
+                with monkeypatch.context() as patcher:
+                    patcher.setattr(
+                        game.Game,
+                        "from_other",
+                        classmethod(_forbid_clone),
+                    )
+                    patcher.setattr(state, "score", _counting_score)
+                    got = node._terminal_pass_utility(  # pylint: disable=protected-access
+                        sign
+                    )
+
+                assert got == pytest.approx(expected, rel=0.0, abs=1e-12)
+                assert score_calls == 1
+                assert state.done is False
+                assert state.passes == 1

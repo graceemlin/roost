@@ -230,14 +230,13 @@ class UCTNode:
 
     def _terminal_pass_utility(self, sign: float) -> float:
         """Exact player-perspective utility of a game-ending second pass."""
-        terminal = game.Game.from_other(self.game)
-        terminal.move(to_action(macros.PASS_ACTION_INDEX, terminal.turn))
+        final_score = self.game.score()
         win_val = 0.0
-        if terminal.winner == macros.BLACK:
+        if final_score > game.SCORE_WIN_EPS:
             win_val = 1.0
-        elif terminal.winner == macros.WHITE:
+        elif final_score < -game.SCORE_WIN_EPS:
             win_val = -1.0
-        return sign * self._utility(win_val, terminal.score())
+        return sign * self._utility(win_val, final_score)
 
     def best_child(self) -> int | None:
         """Selects the legal child index maximizing player-perspective PUCT."""

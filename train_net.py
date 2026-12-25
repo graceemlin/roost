@@ -3,6 +3,7 @@
 import argparse
 from collections.abc import Iterable
 from collections.abc import Sequence
+import contextlib
 import dataclasses
 import hashlib
 import math
@@ -152,6 +153,7 @@ class TrainConfig:
     seed: int | None = None
     augment: bool = False
     legacy_before_gen: int = 0
+    amp: bool = False
 
 
 def _progress(items: Iterable[Any]) -> Iterable[Any]:
@@ -516,6 +518,128 @@ class TensorBatchLoader:
                 )
 
 
+def _amp_settings(device: Any, amp: bool) -> tuple[Any | None, Any | None]:
+    """Returns ``(autocast_dtype, grad_scaler)`` for CUDA AMP when enabled."""
+    if not amp or torch is None or getattr(device, "type", None) != "cuda":
+        return None, None
+    major, _ = torch.cuda.get_device_capability(device)
+    if major >= 8:
+        return torch.bfloat16, None
+    return torch.float16, torch.amp.GradScaler("cuda")
+
+
+def _autocast_context(amp_dtype: Any | None) -> Any:
+    """Returns a CUDA autocast context or a null context."""
+    if amp_dtype is None or torch is None:
+        return contextlib.nullcontext()
+    return torch.amp.autocast("cuda", dtype=amp_dtype)
+
+
+def _snapshot_state_dict(model: Any) -> dict[str, Any]:
+    """Captures a detached CPU snapshot of ``model.state_dict()``."""
+    snap: dict[str, Any] = {}
+    for key, val in model.state_dict().items():
+        if hasattr(val, "detach"):
+            snap[key] = val.detach().cpu().clone()
+        else:
+            snap[key] = val
+    return snap
+
+
+def _iter_train_batches(
+    trainset: Any, max_passes: int, samples_per_epoch: int
+) -> Iterable[tuple[Any, Any, Any, Any]]:
+    """Yields up to ``samples_per_epoch`` batches across ``max_passes``."""
+    yielded = 0
+    for _ in range(max_passes):
+        iterator = iter(trainset)
+        pass_batches = 0
+        while yielded < samples_per_epoch:
+            try:
+                batch = next(iterator)
+            except StopIteration:
+                break
+            yield batch
+            yielded += 1
+            pass_batches += 1
+        if yielded >= samples_per_epoch or pass_batches == 0:
+            break
+
+
+def _accumulate_tensor(acc: Any | None, tensor: Any) -> Any:
+    """Sums detached scalar tensors without per-step host synchronization."""
+    detached = tensor.detach() if hasattr(tensor, "detach") else tensor
+    return detached if acc is None else acc + detached
+
+
+def _run_train_epoch(
+    trainset: Any,
+    model: Any,
+    loss_fn: Any,
+    optimizer: Any,
+    target_device: Any,
+    epoch: int,
+    samples_per_epoch: int,
+    augment: bool,
+    aug_tables: tuple[Any, Any] | None,
+    amp_dtype: Any | None,
+    scaler: Any | None,
+) -> float:
+    """Runs one training epoch and returns mean training loss."""
+    model.train()
+    loss_sum: Any = None
+    bad_loss = torch.zeros((), dtype=torch.bool, device=target_device)
+    steps = 0
+    max_passes = _NUM_DIHEDRAL_SYMMETRIES if augment else 1
+    batches = _iter_train_batches(trainset, max_passes, samples_per_epoch)
+    for state, policy_target, win_target, score_target in _progress(batches):
+        state = state.to(target_device)
+        policy_target = policy_target.to(target_device)
+        if augment:
+            state, policy_target = apply_batch_dihedral(
+                state, policy_target, tables=aug_tables
+            )
+        win_target = win_target.to(target_device)
+        score_target = score_target.to(target_device)
+        optimizer.zero_grad()
+        with _autocast_context(amp_dtype):
+            pred_policy, pred_win, pred_score = model(state)
+            loss = loss_fn(
+                pred_policy,
+                policy_target,
+                pred_win,
+                win_target,
+                pred_score,
+                score_target,
+            )
+        bad_loss = bad_loss | (~torch.isfinite(loss.detach()).all())
+        loss_sum = _accumulate_tensor(loss_sum, loss)
+        steps += 1
+        if scaler is not None:
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(), DEFAULT_MAX_GRAD_NORM
+            )
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(
+                model.parameters(), DEFAULT_MAX_GRAD_NORM
+            )
+            optimizer.step()
+    if bool(bad_loss):
+        raise ValueError(f"Non-finite training loss at epoch {epoch}.")
+    if steps < samples_per_epoch:
+        print(
+            f"warning: train epoch {epoch} ran {steps}/"
+            f"{samples_per_epoch} steps (dataset exhausted)"
+        )
+    total_loss = float(loss_sum.item()) if loss_sum is not None else 0.0
+    return round(total_loss / max(steps, 1), 5)
+
+
 def make_datasets(
     dataset_dir: str,
     batch_size: int = DEFAULT_BATCH_SIZE,
@@ -625,8 +749,10 @@ def val(
     log_iter: int = 0,
     samples_per_epoch: int = DEFAULT_SAMPLES_PER_EPOCH,
     device: Any | None = None,
+    save_checkpoint: bool = True,
+    amp_dtype: Any | None = None,
 ) -> float:
-    """Evaluates validation dual-head loss and exports a model checkpoint.
+    """Evaluates validation dual-head loss and optionally exports a checkpoint.
 
     Args:
         valset: Validation DataLoader yielding 4-tuples.
@@ -638,6 +764,8 @@ def val(
         log_iter: Epoch index used for scalar logging and checkpoint names.
         samples_per_epoch: Maximum mini-batches to evaluate per epoch.
         device: Target PyTorch compute device.
+        save_checkpoint: Whether to export ``.pth`` and ``.pt`` immediately.
+        amp_dtype: Optional CUDA autocast dtype.
 
     Returns:
         Mean validation loss across evaluated mini-batches.
@@ -645,11 +773,12 @@ def val(
     if torch is None:
         raise ImportError("PyTorch is required for validation.")
     target_device = device if device is not None else _get_device()
-    total_loss = 0.0
-    total_policy = 0.0
-    total_win = 0.0
-    total_score = 0.0
+    loss_sum: Any = None
+    policy_sum: Any = None
+    win_sum: Any = None
+    score_sum: Any = None
     iterations = 0
+    lambda_score = float(getattr(loss_fn, "lambda_score", DEFAULT_LAMBDA_SCORE))
     model.eval()
     with torch.no_grad():
         iterator = iter(valset)
@@ -662,31 +791,28 @@ def val(
             policy_target = policy_target.to(target_device)
             win_target = win_target.to(target_device)
             score_target = score_target.to(target_device)
-            pred_policy, pred_win, pred_score = model(state)
-            loss = loss_fn(
-                pred_policy,
-                policy_target,
-                pred_win,
-                win_target,
-                pred_score,
-                score_target,
-            )
-            total_loss += float(loss.item())
-            total_policy += float(
-                loss_fn.cross_entropy_loss(pred_policy, policy_target).item()
-            )
-            total_win += float(
-                loss_fn.mse_loss(
+            with _autocast_context(amp_dtype):
+                pred_policy, pred_win, pred_score = model(state)
+                policy_loss = loss_fn.cross_entropy_loss(
+                    pred_policy, policy_target
+                )
+                win_loss = loss_fn.mse_loss(
                     pred_win.reshape(-1), win_target.reshape(-1)
-                ).item()
-            )
-            total_score += float(
-                loss_fn.score_loss(
+                )
+                score_loss = loss_fn.score_loss(
                     pred_score.reshape(-1), score_target.reshape(-1)
-                ).item()
-            )
+                )
+                loss = policy_loss + win_loss + score_loss * lambda_score
+            loss_sum = _accumulate_tensor(loss_sum, loss)
+            policy_sum = _accumulate_tensor(policy_sum, policy_loss)
+            win_sum = _accumulate_tensor(win_sum, win_loss)
+            score_sum = _accumulate_tensor(score_sum, score_loss)
             iterations += 1
     denom = max(iterations, 1)
+    total_loss = float(loss_sum.item()) if loss_sum is not None else 0.0
+    total_policy = float(policy_sum.item()) if policy_sum is not None else 0.0
+    total_win = float(win_sum.item()) if win_sum is not None else 0.0
+    total_score = float(score_sum.item()) if score_sum is not None else 0.0
     avg_loss = round(total_loss / denom, 5)
     print(
         f"val epoch {log_iter}: total={avg_loss} "
@@ -702,7 +828,8 @@ def val(
     _log_scalar(logger, "Val/PolicyLoss", total_policy / denom, log_iter)
     _log_scalar(logger, "Val/WinLoss", total_win / denom, log_iter)
     _log_scalar(logger, "Val/ScoreLoss", total_score / denom, log_iter)
-    save_trace(model, save_name, log_iter, device=target_device)
+    if save_checkpoint:
+        save_trace(model, save_name, log_iter, device=target_device)
     return avg_loss
 
 
@@ -718,12 +845,16 @@ def train(
     samples_per_epoch: int = DEFAULT_SAMPLES_PER_EPOCH,
     device: Any | None = None,
     augment: bool = False,
+    amp: bool = False,
 ) -> None:
     """Runs the main dual-head training and validation epoch loop.
 
+    Exports ``.pth`` and ``.pt`` one time for the lowest-loss validation
+    epoch.
+
     Args:
-        trainset: Training DataLoader yielding 4-tuples.
-        valset: Validation DataLoader yielding 4-tuples.
+        trainset: Training iterable yielding 4-tuples.
+        valset: Validation iterable yielding 4-tuples.
         model: Dual-head neural network module to optimize.
         loss_fn: Combined policy/win/score loss module.
         optimizer: Optimizer updating model parameters.
@@ -733,65 +864,33 @@ def train(
         samples_per_epoch: Maximum mini-batches per epoch.
         device: Target PyTorch compute device.
         augment: Whether to apply random D4 dihedral transforms per batch.
+        amp: Whether to enable CUDA mixed precision.
     """
     if torch is None:
         raise ImportError("PyTorch is required for training.")
     target_device = device if device is not None else _get_device()
     aug_tables = _dihedral_tables(target_device) if augment else None
-    max_passes = _NUM_DIHEDRAL_SYMMETRIES if augment else 1
+    amp_dtype, scaler = _amp_settings(target_device, amp)
+    best_val_loss = math.inf
+    best_epoch = -1
+    best_state_dict: dict[str, Any] | None = None
     for epoch in range(epochs):
-        model.train()
-        total_loss = 0.0
-        steps = 0
-        passes_used = 1
-        iterator = iter(trainset)
-        for _ in _progress(range(samples_per_epoch)):
-            try:
-                state, policy_target, win_target, score_target = next(iterator)
-            except StopIteration:
-                if passes_used >= max_passes or steps == 0:
-                    break
-                passes_used += 1
-                iterator = iter(trainset)
-                try:
-                    state, policy_target, win_target, score_target = next(
-                        iterator
-                    )
-                except StopIteration:
-                    break
-            state = state.to(target_device)
-            policy_target = policy_target.to(target_device)
-            if augment:
-                state, policy_target = apply_batch_dihedral(
-                    state, policy_target, tables=aug_tables
-                )
-            win_target = win_target.to(target_device)
-            score_target = score_target.to(target_device)
-            pred_policy, pred_win, pred_score = model(state)
-            loss = loss_fn(
-                pred_policy,
-                policy_target,
-                pred_win,
-                win_target,
-                pred_score,
-                score_target,
-            )
-            if not bool(torch.isfinite(loss).all()):
-                raise ValueError(
-                    f"Non-finite training loss at epoch {epoch}, step {steps}."
-                )
-            total_loss += float(loss.item())
-            steps += 1
-            optimizer.zero_grad()
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(
-                model.parameters(), DEFAULT_MAX_GRAD_NORM
-            )
-            optimizer.step()
-        avg_loss = round(total_loss / max(steps, 1), 5)
+        avg_loss = _run_train_epoch(
+            trainset=trainset,
+            model=model,
+            loss_fn=loss_fn,
+            optimizer=optimizer,
+            target_device=target_device,
+            epoch=epoch,
+            samples_per_epoch=samples_per_epoch,
+            augment=augment,
+            aug_tables=aug_tables,
+            amp_dtype=amp_dtype,
+            scaler=scaler,
+        )
         print(f"train epoch {epoch}: total={avg_loss}")
         _log_scalar(logger, "Train/TotalLoss", avg_loss, epoch)
-        val(
+        val_loss = val(
             valset,
             model,
             loss_fn,
@@ -800,7 +899,17 @@ def train(
             log_iter=epoch,
             samples_per_epoch=samples_per_epoch,
             device=target_device,
+            save_checkpoint=False,
+            amp_dtype=amp_dtype,
         )
+        if best_epoch < 0 or val_loss < best_val_loss:
+            best_val_loss = val_loss
+            best_epoch = epoch
+            best_state_dict = _snapshot_state_dict(model)
+    if best_state_dict is not None:
+        if best_epoch != epochs - 1:
+            model.load_state_dict(best_state_dict)
+        save_trace(model, save_name, best_epoch, device=target_device)
 
 
 def start_train(config: TrainConfig) -> None:
@@ -888,6 +997,7 @@ def start_train(config: TrainConfig) -> None:
             samples_per_epoch=config.samples_per_epoch,
             device=device,
             augment=config.augment,
+            amp=config.amp,
         )
     finally:
         if logger is not None:
@@ -947,6 +1057,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=0,
         help="Deduplicate 8x gen_NNNN.npy shards before this generation.",
     )
+    parser.add_argument(
+        "--amp",
+        action="store_true",
+        help="Enable CUDA mixed precision (FP16 + GradScaler or BF16).",
+    )
     return parser
 
 
@@ -971,6 +1086,7 @@ def main(argv: list[str] | None = None) -> None:
         seed=args.seed,
         augment=args.augment,
         legacy_before_gen=args.legacy_before_gen,
+        amp=args.amp,
     )
     start_train(config)
 

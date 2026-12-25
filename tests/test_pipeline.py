@@ -1,7 +1,9 @@
 """Phase 4 pipeline tests: SGF parsing, 8-fold symmetry, Match, and shards."""
 
+from collections.abc import Sequence
 import contextlib
 import pathlib
+import random
 import types
 from typing import Any
 
@@ -573,3 +575,396 @@ def test_skip_after_pass_omits_passes_ge_one_targets(
     with cli_out.open("rb") as fin:
         cli_states = np.load(fin)
     assert cli_states.shape[0] == 3
+
+
+def _write_tagged_shard(
+    path: pathlib.Path,
+    block_sizes: Sequence[int],
+    start_id: int = 0,
+) -> int:
+    """Writes tagged 4-tuple shard blocks and returns the next row ID."""
+    next_id = start_id
+    with path.open("wb") as fout:
+        for size in block_sizes:
+            ids = np.arange(next_id, next_id + size, dtype=np.float32)
+            states = np.zeros(
+                (
+                    size,
+                    macros.INPUT_CHANNELS,
+                    macros.BOARD_SIZE,
+                    macros.BOARD_SIZE,
+                ),
+                dtype=np.float32,
+            )
+            policies = np.zeros((size, macros.NUM_ACTIONS), dtype=np.float32)
+            if size > 0:
+                states[:, 0, 0, 0] = ids
+                policies[:, 0] = ids
+            wins = ids.copy()
+            scores = (ids + np.float32(0.25)).astype(np.float32)
+            np.save(fout, states)
+            np.save(fout, policies)
+            np.save(fout, wins)
+            np.save(fout, scores)
+            next_id += size
+    return next_id
+
+
+def test_load_numpy_shards_subsampling_releases_dropped_rows(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verifies subsampling drops unkept rows from backing array storage."""
+    state_row_bytes = (
+        macros.INPUT_CHANNELS * macros.BOARD_SIZE * macros.BOARD_SIZE * 4
+    )
+    policy_row_bytes = macros.NUM_ACTIONS * 4
+
+    multi_dir = tmp_path / "multi"
+    multi_dir.mkdir()
+    _write_tagged_shard(multi_dir / "s0.npy", [50, 50])
+    _write_tagged_shard(multi_dir / "s1.npy", [50, 50], start_id=100)
+
+    train_ex, val_ex = train_net.load_numpy_shards(
+        str(multi_dir),
+        train_split=0.7,
+        sample_include_prob=0.1,
+        seed=123,
+    )
+    assert isinstance(train_ex, train_net.ShardExamples)
+    assert isinstance(val_ex, train_net.ShardExamples)
+    assert isinstance(train_ex, Sequence)
+    assert 0 < len(train_ex) < 200
+    assert 0 < len(val_ex) < 200
+    assert len(train_ex) + len(val_ex) < 60
+
+    for split in (train_ex, val_ex):
+        assert split.states.base is None
+        assert split.policies.base is None
+        assert split.wins.base is None
+        assert split.scores.base is None
+        assert split.states.flags["C_CONTIGUOUS"]
+        assert split.policies.flags["C_CONTIGUOUS"]
+        assert split.wins.flags["C_CONTIGUOUS"]
+        assert split.scores.flags["C_CONTIGUOUS"]
+        assert split.states.dtype == np.float32
+        assert split.policies.dtype == np.float32
+        assert split.wins.dtype == np.float32
+        assert split.scores.dtype == np.float32
+        assert split.states.nbytes == len(split) * state_row_bytes
+        assert split.policies.nbytes == len(split) * policy_row_bytes
+        assert split.wins.nbytes == len(split) * 4
+        assert split.scores.nbytes == len(split) * 4
+
+        sample_state, sample_policy, sample_win, sample_score = split[0]
+        assert sample_state.base is split.states
+        assert sample_state.base.nbytes == len(split) * state_row_bytes
+        assert sample_policy.base is split.policies
+        assert sample_policy.base.nbytes == len(split) * policy_row_bytes
+        assert isinstance(sample_win, float)
+        assert isinstance(sample_score, float)
+
+    # Single-chunk subsampling must also release dropped rows.
+    single_dir = tmp_path / "single"
+    single_dir.mkdir()
+    _write_tagged_shard(single_dir / "one.npy", [100])
+    single_train, single_val = train_net.load_numpy_shards(
+        str(single_dir),
+        train_split=1.0,
+        sample_include_prob=0.1,
+        seed=123,
+    )
+    assert 0 < len(single_train) < 40
+    assert len(single_val) == 0
+    assert single_train.states.base is None
+    assert single_train.states.nbytes == len(single_train) * state_row_bytes
+    assert single_train.states.nbytes < 100 * state_row_bytes
+
+
+def test_load_numpy_shards_seeded_split_parity(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verifies exact seeded split and row parity across blocks and probs."""
+    shard_dir = tmp_path / "parity"
+    shard_dir.mkdir()
+    blocks_a = [4, 0, 7]
+    blocks_b = [9, 5]
+    mid_id = _write_tagged_shard(shard_dir / "a.npy", blocks_a, start_id=0)
+    _write_tagged_shard(shard_dir / "b.npy", blocks_b, start_id=mid_id)
+    all_blocks = blocks_a + blocks_b
+
+    for prob in (1.0, 0.35):
+        ref_rng = random.Random(123)
+        ref_train_ids: list[float] = []
+        ref_val_ids: list[float] = []
+        next_id = 0
+        for size in all_blocks:
+            target = ref_train_ids if ref_rng.random() < 0.7 else ref_val_ids
+            for offset in range(size):
+                if ref_rng.random() < prob:
+                    target.append(float(next_id + offset))
+            next_id += size
+
+        train_ex, val_ex = train_net.load_numpy_shards(
+            str(shard_dir),
+            train_split=0.7,
+            sample_include_prob=prob,
+            seed=123,
+        )
+        assert [float(item[0][0, 0, 0]) for item in train_ex] == ref_train_ids
+        assert [float(item[0][0, 0, 0]) for item in val_ex] == ref_val_ids
+        assert [item[2] for item in train_ex] == ref_train_ids
+        assert [item[3] for item in val_ex] == [
+            row_id + 0.25 for row_id in ref_val_ids
+        ]
+        for item in (*train_ex, *val_ex):
+            assert isinstance(item[2], float)
+            assert isinstance(item[3], float)
+
+
+def _assert_empty_shard_examples(examples: train_net.ShardExamples) -> None:
+    """Checks canonical empty float32 shapes and bounds on ShardExamples."""
+    expected_state_shape = (
+        0,
+        macros.INPUT_CHANNELS,
+        macros.BOARD_SIZE,
+        macros.BOARD_SIZE,
+    )
+    assert len(examples) == 0
+    assert not examples
+    assert examples.states.shape == expected_state_shape
+    assert examples.policies.shape == (0, macros.NUM_ACTIONS)
+    assert examples.wins.shape == (0,)
+    assert examples.scores.shape == (0,)
+    assert examples.states.dtype == np.float32
+    assert examples.policies.dtype == np.float32
+    assert examples.wins.dtype == np.float32
+    assert examples.scores.dtype == np.float32
+    assert examples.states.nbytes == 0
+    with pytest.raises(IndexError):
+        _ = examples[0]
+    with pytest.raises(IndexError):
+        _ = examples[-1]
+    sliced_empty = examples[:]
+    assert len(sliced_empty) == 0
+    assert sliced_empty.states.shape == expected_state_shape
+
+
+def test_shard_examples_empty_splits_and_single_chunk_reuse(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verifies empty splits return canonical arrays and reuse 1 chunk."""
+    shard_dir = tmp_path / "empty_splits"
+    shard_dir.mkdir()
+    _write_tagged_shard(shard_dir / "one.npy", [5])
+
+    full_train, empty_val = train_net.load_numpy_shards(
+        str(shard_dir), train_split=1.0, seed=123
+    )
+    assert len(full_train) == 5
+    _assert_empty_shard_examples(empty_val)
+
+    empty_train, full_val = train_net.load_numpy_shards(
+        str(shard_dir), train_split=0.0, seed=123
+    )
+    _assert_empty_shard_examples(empty_train)
+    assert len(full_val) == 5
+
+    zero_train, zero_val = train_net.load_numpy_shards(
+        str(shard_dir), train_split=0.5, sample_include_prob=0.0, seed=123
+    )
+    _assert_empty_shard_examples(zero_train)
+    _assert_empty_shard_examples(zero_val)
+
+    # Single-chunk construction reuses contiguous float32 arrays directly.
+    raw_states = np.zeros(
+        (3, macros.INPUT_CHANNELS, macros.BOARD_SIZE, macros.BOARD_SIZE),
+        dtype=np.float32,
+    )
+    raw_policies = np.zeros((3, macros.NUM_ACTIONS), dtype=np.float32)
+    raw_wins = np.array([1.0, -1.0, 0.0], dtype=np.float32)
+    raw_scores = np.array([0.5, -0.5, 0.0], dtype=np.float32)
+    reused = train_net.ShardExamples.from_chunks(
+        [(raw_states, raw_policies, raw_wins, raw_scores)]
+    )
+    assert reused.states is raw_states
+    assert reused.policies is raw_policies
+    assert reused.wins is raw_wins
+    assert reused.scores is raw_scores
+
+
+def test_shard_examples_negative_slice_and_bounds_indexing(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verifies negative, slice, out-of-bounds indexing, and float targets."""
+    shard_dir = tmp_path / "indexing"
+    shard_dir.mkdir()
+    _write_tagged_shard(shard_dir / "one.npy", [5])
+    examples, _ = train_net.load_numpy_shards(
+        str(shard_dir), train_split=1.0, seed=123
+    )
+
+    first_s, first_p, first_w, first_sc = examples[-5]
+    last_s, last_p, last_w, last_sc = examples[-1]
+    assert float(first_s[0, 0, 0]) == pytest.approx(0.0)
+    assert float(first_p[0]) == pytest.approx(0.0)
+    assert first_w == pytest.approx(0.0)
+    assert first_sc == pytest.approx(0.25)
+    assert isinstance(first_w, float)
+    assert isinstance(first_sc, float)
+    assert float(last_s[0, 0, 0]) == pytest.approx(4.0)
+    assert float(last_p[0]) == pytest.approx(4.0)
+    assert last_w == pytest.approx(4.0)
+    assert last_sc == pytest.approx(4.25)
+    assert isinstance(last_w, float)
+    assert isinstance(last_sc, float)
+
+    with pytest.raises(IndexError):
+        _ = examples[5]
+    with pytest.raises(IndexError):
+        _ = examples[-6]
+
+    mid = examples[1:4]
+    assert isinstance(mid, train_net.ShardExamples)
+    assert len(mid) == 3
+    assert mid.states.base is None
+    assert mid.states.flags["C_CONTIGUOUS"]
+    assert [item[2] for item in mid] == [1.0, 2.0, 3.0]
+    assert all(
+        isinstance(item[2], float) and isinstance(item[3], float)
+        for item in mid
+    )
+
+    reversed_ex = examples[::-1]
+    assert len(reversed_ex) == 5
+    assert reversed_ex.states.base is None
+    assert reversed_ex.states.flags["C_CONTIGUOUS"]
+    assert [item[2] for item in reversed_ex] == [4.0, 3.0, 2.0, 1.0, 0.0]
+
+    _assert_empty_shard_examples(examples[10:20])
+
+    with pytest.raises(ValueError, match="Mismatched example counts"):
+        train_net.ShardExamples(
+            examples.states,
+            examples.policies[:2],
+            examples.wins,
+            examples.scores,
+        )
+
+
+def test_game_dataset_torch_free_init_and_fake_torch(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies GameDataset.__init__ stays Torch-free with fake or no torch."""
+    shard_dir = tmp_path / "ds_fake"
+    shard_dir.mkdir()
+    _write_tagged_shard(shard_dir / "g.npy", [3])
+    shard_ex, _ = train_net.load_numpy_shards(
+        str(shard_dir), train_split=1.0, seed=1
+    )
+
+    monkeypatch.setattr(train_net, "torch", None)
+    ds_no_torch = train_net.GameDataset(shard_ex)
+    assert len(ds_no_torch) == 3
+    with pytest.raises(ImportError, match="PyTorch"):
+        _ = ds_no_torch[0]
+
+    class _MinimalFakeTorch:
+        """Minimal namespace lacking tensor constructors."""
+
+    def _fake_data_loader(
+        dataset: Any, shuffle: bool, batch_size: int
+    ) -> list[Any]:
+        del shuffle, batch_size
+        return list(dataset.examples)
+
+    monkeypatch.setattr(train_net, "torch", _MinimalFakeTorch)
+    monkeypatch.setattr(
+        train_net,
+        "torch_data",
+        types.SimpleNamespace(DataLoader=_fake_data_loader),
+    )
+    train_loader, val_loader = train_net.make_datasets(
+        str(shard_dir), batch_size=2, train_split=1.0, seed=1
+    )
+    assert len(train_loader) == 3
+    assert len(val_loader) == 0
+    with pytest.raises(ValueError, match="No training examples"):
+        train_net.make_datasets(str(shard_dir), sample_include_prob=0.0, seed=1)
+
+
+def test_game_dataset_lazy_tensor_views_and_list_fallback(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies lazy cached tensor views for ShardExamples and list fallback."""
+    real_torch = train_net.torch
+    shard_dir = tmp_path / "ds_views"
+    shard_dir.mkdir()
+    _write_tagged_shard(shard_dir / "g.npy", [3])
+    shard_ex, _ = train_net.load_numpy_shards(
+        str(shard_dir), train_split=1.0, seed=1
+    )
+    list_ex = list(shard_ex)
+
+    counts = {"from_numpy": 0, "tensor": 0}
+
+    class _CountingFakeTorch:
+        """Torch double tracking from_numpy and tensor allocations."""
+
+        float32 = np.float32
+
+        @staticmethod
+        def from_numpy(arr: Any) -> Any:
+            counts["from_numpy"] += 1
+            return arr
+
+        @staticmethod
+        def tensor(val: float, dtype: Any = None) -> Any:
+            counts["tensor"] += 1
+            return np.asarray(val, dtype=dtype)
+
+    monkeypatch.setattr(train_net, "torch", _CountingFakeTorch)
+    ds_shard = train_net.GameDataset(shard_ex)
+    assert counts == {"from_numpy": 0, "tensor": 0}
+
+    st0, pol0, win0, sc0 = ds_shard[0]
+    assert counts == {"from_numpy": 4, "tensor": 0}
+    assert np.shares_memory(st0, shard_ex.states)
+    assert np.shares_memory(pol0, shard_ex.policies)
+    assert float(win0) == pytest.approx(0.0)
+    assert float(sc0) == pytest.approx(0.25)
+
+    st2, pol2, win2, sc2 = ds_shard[-1]
+    assert counts == {"from_numpy": 4, "tensor": 0}
+    assert float(st2[0, 0, 0]) == pytest.approx(2.0)
+    assert float(pol2[0]) == pytest.approx(2.0)
+    assert float(win2) == pytest.approx(2.0)
+    assert float(sc2) == pytest.approx(2.25)
+
+    counts["from_numpy"] = 0
+    counts["tensor"] = 0
+    ds_list = train_net.GameDataset(list_ex)
+    lst0, lpol0, lwin0, lsc0 = ds_list[0]
+    assert counts == {"from_numpy": 2, "tensor": 2}
+    assert float(lst0[0, 0, 0]) == pytest.approx(0.0)
+    assert float(lpol0[0]) == pytest.approx(0.0)
+    assert float(lwin0) == pytest.approx(0.0)
+    assert float(lsc0) == pytest.approx(0.25)
+
+    if real_torch is not None:
+        monkeypatch.setattr(train_net, "torch", real_torch)
+        ds_real = train_net.GameDataset(shard_ex)
+        rt_s, rt_p, rt_w, rt_sc = ds_real[1]
+        assert rt_s.shape == (
+            macros.INPUT_CHANNELS,
+            macros.BOARD_SIZE,
+            macros.BOARD_SIZE,
+        )
+        assert rt_p.shape == (macros.NUM_ACTIONS,)
+        assert rt_w.shape == ()
+        assert rt_sc.shape == ()
+        assert rt_s.dtype == real_torch.float32
+        assert rt_p.dtype == real_torch.float32
+        assert float(rt_w.item()) == pytest.approx(1.0)
+        assert float(rt_sc.item()) == pytest.approx(1.25)

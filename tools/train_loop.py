@@ -197,7 +197,13 @@ def _atomic_copy(src: pathlib.Path, dst: pathlib.Path) -> None:
 
 
 def _audit_shard(shard_path: pathlib.Path) -> dict[str, Any]:
-    """Computes quick health telemetry (B win rate, offboard split, pass)."""
+    """Computes quick health telemetry (B win rate, offboard split, pass).
+
+    Raises:
+        ValueError: If the shard is empty or contains no training examples.
+    """
+    if not shard_path.exists() or shard_path.stat().st_size == 0:
+        raise ValueError(f"Shard {shard_path} is empty (0 bytes).")
     wins: list[float] = []
     pos_offb_wins: list[float] = []
     neg_offb_wins: list[float] = []
@@ -228,14 +234,7 @@ def _audit_shard(shard_path: pathlib.Path) -> dict[str, Any]:
                 elif offb < -0.25:
                     neg_offb_wins.append(win_val)
     if not wins:
-        return {
-            "b_win_rate": 0.0,
-            "b_win_pos_offb": None,
-            "b_win_neg_offb": None,
-            "mean_pass_p": 0.0,
-            "mean_coupon_p": 0.0,
-            "mean_score_norm": 0.0,
-        }
+        raise ValueError(f"Shard {shard_path} contains no training examples.")
     wins_arr = np.array(wins, dtype=np.float32)
     pos_rate = (
         round(float(np.mean(np.array(pos_offb_wins) > 0.0)), 4)
@@ -705,6 +704,71 @@ def build_replay_window(cfg: RunConfig, window_gens: int) -> tuple[int, float]:
     return len(selected), include_prob
 
 
+def _stream_command_to_log(
+    cmd: list[str], env: dict[str, str], log_path: pathlib.Path
+) -> tuple[list[str], float]:
+    """Runs a subprocess, saves combined output, and logs tail on error."""
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    t0 = time.monotonic()
+    output_lines: list[str] = []
+    with log_path.open("w", encoding="utf-8") as logf:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(REPO_ROOT),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        try:
+            if proc.stdout is not None:
+                for line in proc.stdout:
+                    logf.write(line)
+                    logf.flush()
+                    output_lines.append(line)
+            rc = proc.wait()
+        finally:
+            if proc.poll() is None:
+                _stop_procs([proc])
+    elapsed = time.monotonic() - t0
+    if rc != 0:
+        tail = [line.rstrip("\n") for line in output_lines[-50:]]
+        if tail:
+            log(f"train_net.py failed (rc={rc}); last {len(tail)} line(s):")
+            for line in tail:
+                log(f"  {line}")
+        raise subprocess.CalledProcessError(
+            rc, cmd, output="".join(output_lines)
+        )
+    return output_lines, elapsed
+
+
+def _parse_val_metrics(
+    output_lines: list[str], epochs: int
+) -> tuple[int, dict[str, float]]:
+    """Extracts the lowest-loss validation epoch metrics from train output."""
+    best_epoch = epochs - 1
+    best_metrics: dict[str, float] = {}
+    for line in output_lines:
+        match = _VAL_RE.search(line)
+        if match:
+            ep = int(match.group(1))
+            metrics = {
+                "val_total": float(match.group(2)),
+                "val_policy": float(match.group(3)),
+                "val_win": float(match.group(4)),
+                "val_score": float(match.group(5)),
+                "best_epoch": float(ep),
+            }
+            if (
+                not best_metrics
+                or metrics["val_total"] < best_metrics["val_total"]
+            ):
+                best_epoch = ep
+                best_metrics = metrics
+    return best_epoch, best_metrics
+
+
 def _run_train_net(
     cfg: RunConfig,
     prefix: pathlib.Path,
@@ -714,15 +778,19 @@ def _run_train_net(
     samples_per_epoch: int,
     include_prob: float,
     seed: int,
+    log_path: pathlib.Path | None = None,
 ) -> tuple[pathlib.Path, pathlib.Path, dict[str, float], float]:
     """Runs train_net.py on ``cfg.window_dir`` and returns best-epoch paths."""
     cfg.tmp_ckpt_dir.mkdir(parents=True, exist_ok=True)
+    if log_path is None:
+        log_path = cfg.logs_dir / f"train_net_{prefix.name}.log"
     env = os.environ.copy()
     env["OMP_NUM_THREADS"] = str(cfg.cpu_workers)
     env["MKL_NUM_THREADS"] = str(cfg.cpu_workers)
 
     cmd = [
         sys.executable,
+        "-u",
         str(REPO_ROOT / "train_net.py"),
         "--data-dir",
         str(cfg.window_dir),
@@ -752,36 +820,8 @@ def _run_train_net(
     if prev_pth is not None:
         cmd.extend(["--checkpoint", prev_pth])
 
-    t0 = time.monotonic()
-    res = subprocess.run(
-        cmd,
-        cwd=str(REPO_ROOT),
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    elapsed = time.monotonic() - t0
-
-    best_epoch = epochs - 1
-    best_metrics: dict[str, float] = {}
-    for line in res.stdout.splitlines():
-        match = _VAL_RE.search(line)
-        if match:
-            ep = int(match.group(1))
-            metrics = {
-                "val_total": float(match.group(2)),
-                "val_policy": float(match.group(3)),
-                "val_win": float(match.group(4)),
-                "val_score": float(match.group(5)),
-                "best_epoch": float(ep),
-            }
-            if (
-                not best_metrics
-                or metrics["val_total"] < best_metrics["val_total"]
-            ):
-                best_epoch = ep
-                best_metrics = metrics
+    output_lines, elapsed = _stream_command_to_log(cmd, env, log_path)
+    best_epoch, best_metrics = _parse_val_metrics(output_lines, epochs)
 
     best_pt = pathlib.Path(f"{prefix}{best_epoch}.pt")
     best_pth = pathlib.Path(f"{prefix}{best_epoch}.pth")
@@ -826,6 +866,7 @@ def train_generation(
         samples_per_epoch=sched.samples_per_epoch,
         include_prob=include_prob,
         seed=1000 + gen,
+        log_path=cfg.logs_dir / f"train_net_gen{gen:04d}.log",
     )
     pfx = cfg.ckpt_prefix
     out_pt = CKPT_DIR / f"{pfx}_gen{gen:04d}.pt"
@@ -896,6 +937,7 @@ def warm_start_architecture(
         samples_per_epoch=spe,
         include_prob=inc_prob,
         seed=5000 + gen,
+        log_path=cfg.logs_dir / f"train_net_upgrade_gen{gen:04d}.log",
     )
     tag = f"b{cfg.num_blocks}c{cfg.channels}"
     out_pt = CKPT_DIR / f"{cfg.ckpt_prefix}_gen{gen:04d}_{tag}.pt"
@@ -981,11 +1023,20 @@ def run_generation(cfg: RunConfig, state: dict[str, Any]) -> dict[str, Any]:
         cwd=str(REPO_ROOT),
         check=True,
     )
+    if not shard_tmp.exists() or shard_tmp.stat().st_size == 0:
+        shard_tmp.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Gen {gen:04d} produced an empty shard from {n_games} games."
+        )
+    try:
+        health = _audit_shard(shard_tmp)
+    except ValueError:
+        shard_tmp.unlink(missing_ok=True)
+        raise
     os.replace(shard_tmp, shard_path)
     sh_secs = time.monotonic() - sh_t0
     shutil.rmtree(sgf_dir, ignore_errors=True)
 
-    health = _audit_shard(shard_path)
     win_count, inc_prob = build_replay_window(cfg, sched.window_gens)
     pos_s = (
         f"{health['b_win_pos_offb']:.0%}"

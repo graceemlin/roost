@@ -1,6 +1,7 @@
 """Unit tests for the tools/train_loop.py collapse guard."""
 
 import importlib.util
+import io
 import json
 import pathlib
 import subprocess
@@ -241,6 +242,26 @@ def test_warm_start_architecture_and_arch_aware_rollback(
     assert collapse["rollback"]["pth"].endswith("t_gen0135_b6c64.pth")
 
 
+def test_audit_shard_rejects_empty_and_zero_example_shards(
+    tmp_path: pathlib.Path,
+) -> None:
+    import numpy as np  # noqa: PLC0415
+
+    empty_shard = tmp_path / "empty.npy"
+    empty_shard.write_bytes(b"")
+    with pytest.raises(ValueError, match="empty"):
+        train_loop._audit_shard(empty_shard)
+
+    zero_rows = tmp_path / "zero_rows.npy"
+    with zero_rows.open("wb") as fout:
+        np.save(fout, np.zeros((0, 9, 9, 9), dtype=np.float32))
+        np.save(fout, np.zeros((0, 83), dtype=np.float32))
+        np.save(fout, np.zeros((0,), dtype=np.float32))
+        np.save(fout, np.zeros((0,), dtype=np.float32))
+    with pytest.raises(ValueError, match="no training examples"):
+        train_loop._audit_shard(zero_rows)
+
+
 def test_harvest_selfplay_uses_exact_quota_and_captures_stderr(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -310,3 +331,52 @@ def test_harvest_selfplay_uses_exact_quota_and_captures_stderr(
         train_loop.harvest_selfplay(cfg, "m.pt", sgf_dir, sched, gen=2)
     out = capsys.readouterr().out
     assert "CUDA out of memory" in out
+
+
+def test_run_train_net_streams_log_and_prints_tail_on_failure(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cfg = _cfg(tmp_path / "run")
+    lines = [f"err line {idx}\n" for idx in range(60)]
+
+    class _FailTrainProc:
+        """Minimal Popen double returning 60 output lines and exit code 1."""
+
+        def __init__(self) -> None:
+            self.stdout = io.StringIO("".join(lines))
+            self.returncode: int | None = None
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            self.returncode = 1
+            return 1
+
+    def _fake_popen(*unused_args: Any, **unused_kwargs: Any) -> _FailTrainProc:
+        del unused_args, unused_kwargs
+        return _FailTrainProc()
+
+    monkeypatch.setattr(train_loop.subprocess, "Popen", _fake_popen)
+    log_path = cfg.logs_dir / "train_net_gen0003.log"
+    with pytest.raises(subprocess.CalledProcessError):
+        train_loop._run_train_net(
+            cfg=cfg,
+            prefix=cfg.tmp_ckpt_dir / "gen_0003_e",
+            prev_pth=None,
+            epochs=2,
+            lr=1e-3,
+            samples_per_epoch=10,
+            include_prob=1.0,
+            seed=1003,
+            log_path=log_path,
+        )
+    assert log_path.exists()
+    assert len(log_path.read_text(encoding="utf-8").splitlines()) == 60
+    captured = capsys.readouterr().out
+    assert "err line 59" in captured
+    assert "err line 10" in captured
+    assert "err line 0\n" not in captured

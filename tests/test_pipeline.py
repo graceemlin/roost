@@ -656,10 +656,19 @@ def test_train_net_cli_and_source_contracts() -> None:
     assert parsed.lambda_score == pytest.approx(0.75)
     assert parsed.augment is True
     assert parsed.amp is False
+    assert parsed.export_onnx is False
     amp_parsed = parser.parse_args(
-        ["--data-dir", "/tmp/d", "--save-name", "/tmp/m", "--amp"]
+        [
+            "--data-dir",
+            "/tmp/d",
+            "--save-name",
+            "/tmp/m",
+            "--amp",
+            "--export-onnx",
+        ]
     )
     assert amp_parsed.amp is True
+    assert amp_parsed.export_onnx is True
 
     train_source = pathlib.Path(train_net.__file__).read_text(encoding="utf-8")
     assert "net10.pth" not in train_source

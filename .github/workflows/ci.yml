@@ -40,7 +40,7 @@ jobs:
           # C++ NNEvaluator loads TorchScript with torch::jit::load; PyTorch
           # 2.16 removed torch.jit.script.
           python -m pip install --extra-index-url https://download.pytorch.org/whl/cpu \
-            numpy pytest ruff mypy "torch<2.16"
+            numpy onnx onnxruntime pytest ruff mypy "torch<2.16"
 
       - name: Lint and format checks (ruff, mypy, shellcheck, clang-format)
         run: |

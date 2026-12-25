@@ -6,6 +6,8 @@ from collections.abc import Sequence
 import contextlib
 import dataclasses
 import hashlib
+import importlib.util
+import inspect
 import math
 import operator
 import os
@@ -52,6 +54,7 @@ DEFAULT_LAMBDA_SCORE: float = 0.5
 DEFAULT_CHANNELS: int = 64
 DEFAULT_NUM_BLOCKS: int = 5
 DEFAULT_MAX_GRAD_NORM: float = 1.0
+DEFAULT_ONNX_OPSET: int = 17
 _NUM_DIHEDRAL_SYMMETRIES: int = 8
 _MAX_GPU_RESIDENT_BYTES: int = 2 * 1024 * 1024 * 1024
 _SHARD_GEN_RE = re.compile(r"gen_(\d+)\.npy")
@@ -155,6 +158,7 @@ class TrainConfig:
     augment: bool = False
     legacy_before_gen: int = 0
     amp: bool = False
+    export_onnx: bool = False
 
 
 def _progress(items: Iterable[Any]) -> Iterable[Any]:
@@ -735,6 +739,70 @@ def save_trace(
     return pth_path, pt_path
 
 
+def save_onnx(
+    model: Any,
+    onnx_path: str,
+    device: Any | None = None,
+    opset_version: int = DEFAULT_ONNX_OPSET,
+) -> str:
+    """Exports ``model`` to ONNX with a dynamic batch axis.
+
+    Args:
+        model: Dual-head neural network returning
+            ``(policy_logits, win_value, score_mean)``.
+        onnx_path: Destination ``.onnx`` file path.
+        device: Compute device to restore ``model`` onto after CPU export.
+        opset_version: Target ONNX opset version.
+
+    Returns:
+        The written ``onnx_path``.
+
+    Raises:
+        ImportError: If PyTorch or ``onnx`` is not installed.
+        ValueError: If ``opset_version`` is less than 1.
+    """
+    if torch is None:
+        raise ImportError("PyTorch is required to export ONNX models.")
+    if importlib.util.find_spec("onnx") is None:
+        raise ImportError("onnx is required to export ONNX models.")
+    if opset_version < 1:
+        raise ValueError(f"opset_version must be >= 1, got {opset_version}.")
+    target_device = device if device is not None else _get_device()
+    parent_dir = os.path.dirname(onnx_path)
+    if parent_dir:
+        os.makedirs(parent_dir, exist_ok=True)
+
+    was_training = model.training
+    model.eval()
+    try:
+        model = model.to(torch.device("cpu"))
+        dummy_input = torch.zeros(
+            (1, macros.INPUT_CHANNELS, macros.BOARD_SIZE, macros.BOARD_SIZE),
+            dtype=torch.float32,
+        )
+        export_kwargs: dict[str, Any] = {
+            "input_names": ["state"],
+            "output_names": ["policy", "value", "score"],
+            "dynamic_axes": {
+                "state": {0: "batch"},
+                "policy": {0: "batch"},
+                "value": {0: "batch"},
+                "score": {0: "batch"},
+            },
+            "opset_version": opset_version,
+        }
+        if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+            export_kwargs["dynamo"] = False
+        with torch.no_grad():
+            torch.onnx.export(model, (dummy_input,), onnx_path, **export_kwargs)
+    finally:
+        model.to(target_device)
+        if was_training:
+            model.train()
+    print(f"saved {onnx_path}")
+    return onnx_path
+
+
 def _log_scalar(logger: Any, tag: str, value: float, step: int) -> None:
     """Logs a scalar to TensorBoard if a logger is configured."""
     if logger is not None:
@@ -847,11 +915,12 @@ def train(
     device: Any | None = None,
     augment: bool = False,
     amp: bool = False,
+    export_onnx: bool = False,
 ) -> None:
     """Runs the main dual-head training and validation epoch loop.
 
     Exports ``.pth`` and ``.pt`` one time for the lowest-loss validation
-    epoch.
+    epoch, and writes ``.onnx`` when ``export_onnx`` is True.
 
     Args:
         trainset: Training iterable yielding 4-tuples.
@@ -866,6 +935,7 @@ def train(
         device: Target PyTorch compute device.
         augment: Whether to apply random D4 dihedral transforms per batch.
         amp: Whether to enable CUDA mixed precision.
+        export_onnx: Whether to also export the best checkpoint to ONNX.
     """
     if torch is None:
         raise ImportError("PyTorch is required for training.")
@@ -911,6 +981,12 @@ def train(
         if best_epoch != epochs - 1:
             model.load_state_dict(best_state_dict)
         save_trace(model, save_name, best_epoch, device=target_device)
+        if export_onnx:
+            save_onnx(
+                model,
+                f"{save_name}{best_epoch}.onnx",
+                device=target_device,
+            )
 
 
 def start_train(config: TrainConfig) -> None:
@@ -920,12 +996,15 @@ def start_train(config: TrainConfig) -> None:
         config: Training configuration specifying paths and hyperparameters.
 
     Raises:
-        ImportError: If PyTorch is not installed.
+        ImportError: If PyTorch is missing, or ``onnx`` is missing with
+            ``config.export_onnx``.
         FileNotFoundError: If ``config.checkpoint`` is specified but missing.
         ValueError: If training or requested validation examples are empty.
     """
     if torch is None or net is None:
         raise ImportError("PyTorch is required to run training.")
+    if config.export_onnx and importlib.util.find_spec("onnx") is None:
+        raise ImportError("onnx is required when --export-onnx is enabled.")
     if config.seed is not None:
         torch.manual_seed(config.seed)
         if torch.cuda.is_available():
@@ -999,6 +1078,7 @@ def start_train(config: TrainConfig) -> None:
             device=device,
             augment=config.augment,
             amp=config.amp,
+            export_onnx=config.export_onnx,
         )
     finally:
         if logger is not None:
@@ -1063,6 +1143,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Enable CUDA mixed precision (FP16 + GradScaler or BF16).",
     )
+    parser.add_argument(
+        "--export-onnx",
+        action="store_true",
+        help="Export the best checkpoint to ONNX alongside .pt and .pth.",
+    )
     return parser
 
 
@@ -1088,6 +1173,7 @@ def main(argv: list[str] | None = None) -> None:
         augment=args.augment,
         legacy_before_gen=args.legacy_before_gen,
         amp=args.amp,
+        export_onnx=args.export_onnx,
     )
     start_train(config)
 

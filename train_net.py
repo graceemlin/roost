@@ -51,6 +51,7 @@ DEFAULT_CHANNELS: int = 64
 DEFAULT_NUM_BLOCKS: int = 5
 DEFAULT_MAX_GRAD_NORM: float = 1.0
 _NUM_DIHEDRAL_SYMMETRIES: int = 8
+_MAX_GPU_RESIDENT_BYTES: int = 2 * 1024 * 1024 * 1024
 _SHARD_GEN_RE = re.compile(r"gen_(\d+)\.npy")
 
 ExampleTuple = tuple[Any, Any, float, float]
@@ -433,6 +434,88 @@ class GameDataset:
         )
 
 
+class TensorBatchLoader:
+    """Vectorized batch slicer over ``ShardExamples`` with CUDA residency."""
+
+    def __init__(
+        self,
+        examples: ShardExamples,
+        batch_size: int,
+        shuffle: bool,
+        device: Any | None = None,
+    ) -> None:
+        if torch is None:
+            raise ImportError("PyTorch is required for TensorBatchLoader.")
+        if batch_size < 1:
+            raise ValueError(f"batch_size must be >= 1, got {batch_size}.")
+        self._batch_size = batch_size
+        self._shuffle = shuffle
+        self._num_examples = len(examples)
+        states_t = torch.from_numpy(examples.states)
+        policies_t = torch.from_numpy(examples.policies)
+        wins_t = torch.from_numpy(examples.wins)
+        scores_t = torch.from_numpy(examples.scores)
+        if self._fits_on_cuda(examples, device):
+            states_t = states_t.to(device)
+            policies_t = policies_t.to(device)
+            wins_t = wins_t.to(device)
+            scores_t = scores_t.to(device)
+        self._states = states_t
+        self._policies = policies_t
+        self._wins = wins_t
+        self._scores = scores_t
+        self._tensor_device = states_t.device
+
+    @staticmethod
+    def _fits_on_cuda(examples: ShardExamples, device: Any | None) -> bool:
+        """Returns True when ``examples`` fits within safe CUDA RAM limits."""
+        if device is None or getattr(device, "type", None) != "cuda":
+            return False
+        total_bytes = (
+            examples.states.nbytes
+            + examples.policies.nbytes
+            + examples.wins.nbytes
+            + examples.scores.nbytes
+        )
+        if total_bytes > _MAX_GPU_RESIDENT_BYTES:
+            return False
+        try:
+            free_bytes, _ = torch.cuda.mem_get_info(device)
+        except (AttributeError, RuntimeError):
+            return False
+        return total_bytes <= free_bytes // 2
+
+    def __len__(self) -> int:
+        if self._num_examples == 0:
+            return 0
+        return math.ceil(self._num_examples / self._batch_size)
+
+    def __iter__(self) -> Iterable[tuple[Any, Any, Any, Any]]:
+        if self._num_examples == 0:
+            return
+        if self._shuffle:
+            perm = torch.randperm(
+                self._num_examples, device=self._tensor_device
+            )
+            for start in range(0, self._num_examples, self._batch_size):
+                idx = perm[start : start + self._batch_size]
+                yield (
+                    self._states[idx],
+                    self._policies[idx],
+                    self._wins[idx],
+                    self._scores[idx],
+                )
+        else:
+            for start in range(0, self._num_examples, self._batch_size):
+                end = start + self._batch_size
+                yield (
+                    self._states[start:end],
+                    self._policies[start:end],
+                    self._wins[start:end],
+                    self._scores[start:end],
+                )
+
+
 def make_datasets(
     dataset_dir: str,
     batch_size: int = DEFAULT_BATCH_SIZE,
@@ -729,6 +812,7 @@ def start_train(config: TrainConfig) -> None:
     Raises:
         ImportError: If PyTorch is not installed.
         FileNotFoundError: If ``config.checkpoint`` is specified but missing.
+        ValueError: If training or requested validation examples are empty.
     """
     if torch is None or net is None:
         raise ImportError("PyTorch is required to run training.")
@@ -737,13 +821,36 @@ def start_train(config: TrainConfig) -> None:
         if torch.cuda.is_available():
             torch.cuda.manual_seed_all(config.seed)
     device = _get_device()
-    trainset, valset = make_datasets(
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+    train_examples, val_examples = load_numpy_shards(
         dataset_dir=config.data_dir,
-        batch_size=config.batch_size,
         train_split=config.train_split,
         sample_include_prob=config.sample_include_prob,
         seed=config.seed,
         legacy_before_gen=config.legacy_before_gen,
+    )
+    if not train_examples:
+        raise ValueError(
+            f"No training examples loaded from {config.data_dir!r} "
+            f"(train_split={config.train_split})."
+        )
+    if config.train_split < 1.0 and not val_examples:
+        raise ValueError(
+            f"No validation examples loaded from {config.data_dir!r} "
+            f"(train_split={config.train_split})."
+        )
+    trainset = TensorBatchLoader(
+        train_examples,
+        batch_size=config.batch_size,
+        shuffle=True,
+        device=device,
+    )
+    valset = TensorBatchLoader(
+        val_examples,
+        batch_size=config.batch_size,
+        shuffle=False,
+        device=device,
     )
     model = net.Net(macros.BOARD_SIZE, config.channels, config.num_blocks)
     if config.checkpoint is not None:

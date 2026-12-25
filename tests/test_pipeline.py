@@ -879,6 +879,52 @@ def test_load_numpy_shards_deduplicates_legacy_8x_shards(
     assert parsed.legacy_before_gen == 151
 
 
+def test_tensor_batch_loader_slices_and_handles_empty(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verifies TensorBatchLoader batch counts and shuffled row coverage."""
+    torch_mod = pytest.importorskip("torch")
+    shard_dir = tmp_path / "tbl"
+    shard_dir.mkdir()
+    _write_tagged_shard(shard_dir / "g.npy", [5])
+    train_ex, val_ex = train_net.load_numpy_shards(
+        str(shard_dir), train_split=1.0
+    )
+    torch_mod.manual_seed(0)
+    loader = train_net.TensorBatchLoader(
+        train_ex, batch_size=2, shuffle=True, device=torch_mod.device("cpu")
+    )
+    assert len(loader) == 3
+    seen: list[float] = []
+    for states_b, pol_b, win_b, sc_b in loader:
+        assert states_b.shape[1:] == (9, 9, 9)
+        assert pol_b.shape[1:] == (83,)
+        assert win_b.shape == sc_b.shape
+        seen.extend(win_b.tolist())
+    assert sorted(seen) == [0.0, 1.0, 2.0, 3.0, 4.0]
+
+    empty_loader = train_net.TensorBatchLoader(
+        val_ex, batch_size=2, shuffle=False, device=torch_mod.device("cpu")
+    )
+    assert len(empty_loader) == 0
+    assert list(empty_loader) == []
+
+    # start_train rejects an empty validation split when train_split < 1.0.
+    val_dir = tmp_path / "no_val"
+    val_dir.mkdir()
+    _write_tagged_shard(val_dir / "only_train.npy", [4])
+    cfg = train_net.TrainConfig(
+        data_dir=str(val_dir),
+        save_name=str(tmp_path / "out_"),
+        train_split=0.999999999,
+        epochs=1,
+        samples_per_epoch=1,
+        log_dir=None,
+    )
+    with pytest.raises(ValueError, match="No validation examples"):
+        train_net.start_train(cfg)
+
+
 def _assert_empty_shard_examples(examples: train_net.ShardExamples) -> None:
     """Checks canonical empty float32 shapes and bounds on ShardExamples."""
     expected_state_shape = (

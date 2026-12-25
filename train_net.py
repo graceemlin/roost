@@ -4,10 +4,12 @@ import argparse
 from collections.abc import Iterable
 from collections.abc import Sequence
 import dataclasses
+import hashlib
 import math
 import operator
 import os
 import random
+import re
 from typing import Any
 from typing import overload
 from typing import Self
@@ -48,9 +50,84 @@ DEFAULT_LAMBDA_SCORE: float = 0.5
 DEFAULT_CHANNELS: int = 64
 DEFAULT_NUM_BLOCKS: int = 5
 DEFAULT_MAX_GRAD_NORM: float = 1.0
+_NUM_DIHEDRAL_SYMMETRIES: int = 8
+_SHARD_GEN_RE = re.compile(r"gen_(\d+)\.npy")
 
 ExampleTuple = tuple[Any, Any, float, float]
 ShardChunk = tuple[Any, Any, Any, Any]
+
+
+def _build_dihedral_perms(
+    board_size: int = macros.BOARD_SIZE,
+) -> tuple[list[list[int]], list[list[int]]]:
+    """Builds 8 gather-index tables for D4 board and policy symmetries."""
+    base = [
+        [row * board_size + col for col in range(board_size)]
+        for row in range(board_size)
+    ]
+    board_area = board_size * board_size
+    board_perms: list[list[int]] = []
+    policy_perms: list[list[int]] = []
+    for sym_idx in range(_NUM_DIHEDRAL_SYMMETRIES):
+        grid = [row[:] for row in base]
+        for _ in range(sym_idx % 4):
+            grid = [
+                [grid[col][board_size - 1 - row] for col in range(board_size)]
+                for row in range(board_size)
+            ]
+        if sym_idx >= 4:
+            grid = [row[::-1] for row in grid]
+        flat = [val for row in grid for val in row]
+        board_perms.append(flat)
+        policy_perms.append([*flat, board_area, board_area + 1])
+    return board_perms, policy_perms
+
+
+_DIHEDRAL_BOARD_PERMS, _DIHEDRAL_POLICY_PERMS = _build_dihedral_perms()
+
+
+def _dihedral_tables(device: Any) -> tuple[Any, Any]:
+    """Returns ``(board_perms, policy_perms)`` long tensors on ``device``."""
+    if torch is None:
+        raise ImportError("PyTorch is required for dihedral augmentation.")
+    return (
+        torch.tensor(_DIHEDRAL_BOARD_PERMS, dtype=torch.long, device=device),
+        torch.tensor(_DIHEDRAL_POLICY_PERMS, dtype=torch.long, device=device),
+    )
+
+
+def apply_batch_dihedral(
+    states: Any,
+    policies: Any,
+    sym_indices: Any | None = None,
+    tables: tuple[Any, Any] | None = None,
+) -> tuple[Any, Any]:
+    """Applies per-sample D4 symmetries to batched ``(states, policies)``.
+
+    Transforms all spatial channels and board policy entries ``0..80``
+    identically while keeping ``PASS`` (81) and ``COUPON`` (82) unchanged.
+    """
+    if torch is None:
+        raise ImportError("PyTorch is required for dihedral augmentation.")
+    batch_size, channels, height, width = states.shape
+    board_area = height * width
+    board_perms, policy_perms = (
+        tables if tables is not None else _dihedral_tables(states.device)
+    )
+    if sym_indices is None:
+        syms = torch.randint(
+            0, _NUM_DIHEDRAL_SYMMETRIES, (batch_size,), device=states.device
+        )
+    else:
+        syms = sym_indices.to(device=states.device, dtype=torch.long)
+    state_idx = board_perms[syms].unsqueeze(1).expand(-1, channels, -1)
+    aug_states = (
+        states.reshape(batch_size, channels, board_area)
+        .gather(2, state_idx)
+        .reshape(batch_size, channels, height, width)
+    )
+    aug_policies = policies.gather(1, policy_perms[syms])
+    return aug_states, aug_policies
 
 
 @dataclasses.dataclass
@@ -72,6 +149,8 @@ class TrainConfig:
     num_blocks: int = DEFAULT_NUM_BLOCKS
     log_dir: str | None = "runs/envgo"
     seed: int | None = None
+    augment: bool = False
+    legacy_before_gen: int = 0
 
 
 def _progress(items: Iterable[Any]) -> Iterable[Any]:
@@ -176,20 +255,77 @@ def _subsample_chunk(
     return (states[kept], policies[kept], wins[kept], scores[kept])
 
 
+def _assign_train_split(
+    shard_name: str, record_idx: int, train_split: float
+) -> bool:
+    """Assigns one shard game block to train or val using a stable hash."""
+    if train_split <= 0.0:
+        return False
+    if train_split >= 1.0:
+        return True
+    digest = hashlib.blake2b(
+        f"{shard_name}:{record_idx}".encode(), digest_size=8
+    ).digest()
+    unit = int.from_bytes(digest, "big") / float(1 << 64)
+    return unit < train_split
+
+
+def _discover_shard_paths(dataset_dir: str) -> list[str]:
+    """Lists ``.npy`` shard paths under ``dataset_dir``, skipping quarantine."""
+    shard_paths: list[str] = []
+    for root, dirs, files in os.walk(dataset_dir, topdown=True):
+        dirs[:] = sorted(name for name in dirs if name != "quarantined")
+        for name in sorted(files):
+            if name.endswith(".npy"):
+                shard_paths.append(os.path.join(root, name))
+    shard_paths.sort()
+    return shard_paths
+
+
+def _is_legacy_shard(shard_name: str, legacy_before_gen: int) -> bool:
+    """Returns True when ``shard_name`` is a legacy 8x pre-augmented shard."""
+    if legacy_before_gen <= 0:
+        return False
+    match = _SHARD_GEN_RE.fullmatch(shard_name)
+    return match is not None and int(match.group(1)) < legacy_before_gen
+
+
+def _dedup_legacy_chunk(chunk: ShardChunk) -> ShardChunk:
+    """Keeps every 8th (identity) row from a legacy 8x pre-augmented block."""
+    states, policies, wins, scores = chunk
+    num_items = states.shape[0]
+    if num_items == 0 or num_items % _NUM_DIHEDRAL_SYMMETRIES != 0:
+        return chunk
+    step = _NUM_DIHEDRAL_SYMMETRIES
+    return (
+        states[::step].copy(),
+        policies[::step].copy(),
+        wins[::step].copy(),
+        scores[::step].copy(),
+    )
+
+
 def load_numpy_shards(
     dataset_dir: str,
     train_split: float = DEFAULT_TRAIN_TEST_SPLIT,
     sample_include_prob: float = DEFAULT_SAMPLE_INCLUDE_PROB,
     seed: int | None = None,
+    legacy_before_gen: int = 0,
 ) -> tuple[ShardExamples, ShardExamples]:
     """Loads 4-tuple ``(state, policy, win, score)`` NumPy shards.
+
+    Assigns each game block to train or validation with a stable hash of
+    ``(shard_basename, record_index)`` so games never cross splits across
+    generations. Ignores non-``.npy`` files and ``quarantined`` directories.
 
     Args:
         dataset_dir: Directory containing NumPy shard files written by
             ``generate_data.py``.
-        train_split: Probability of assigning a game block to the train split.
+        train_split: Fraction of game blocks assigned to the train split.
         sample_include_prob: Subsampling probability per state.
-        seed: Optional RNG seed for deterministic splitting.
+        seed: Optional RNG seed for deterministic row subsampling.
+        legacy_before_gen: Deduplicate 8x pre-augmented ``gen_NNNN.npy`` shards
+            with ``NNNN < legacy_before_gen`` down to 1x identity rows.
 
     Returns:
         Tuple of ``(train_examples, val_examples)`` where each item is
@@ -207,13 +343,12 @@ def load_numpy_shards(
         macros.BOARD_SIZE,
     )
 
-    shard_paths: list[str] = []
-    for root, _, files in os.walk(dataset_dir, topdown=False):
-        for name in sorted(files):
-            shard_paths.append(os.path.join(root, name))
-    shard_paths.sort()
+    shard_paths = _discover_shard_paths(dataset_dir)
 
     for path in _progress(shard_paths):
+        shard_name = os.path.basename(path)
+        is_legacy = _is_legacy_shard(shard_name, legacy_before_gen)
+        record_idx = 0
         with open(path, "rb") as fin:
             while fin.peek(1):
                 try:
@@ -250,12 +385,15 @@ def load_numpy_shards(
                         f"Invalid target shapes wins={wins.shape}, "
                         f"scores={scores.shape} in {path}."
                     )
-                target_chunks = (
-                    train_chunks if rng.random() < train_split else val_chunks
+                is_train = _assign_train_split(
+                    shard_name, record_idx, train_split
                 )
-                chunk = _subsample_chunk(
-                    (states, policies, wins, scores), sample_include_prob, rng
-                )
+                record_idx += 1
+                target_chunks = train_chunks if is_train else val_chunks
+                raw_chunk: ShardChunk = (states, policies, wins, scores)
+                if is_legacy:
+                    raw_chunk = _dedup_legacy_chunk(raw_chunk)
+                chunk = _subsample_chunk(raw_chunk, sample_include_prob, rng)
                 if chunk is not None:
                     target_chunks.append(chunk)
     train_examples = ShardExamples.from_chunks(train_chunks)
@@ -301,6 +439,7 @@ def make_datasets(
     train_split: float = DEFAULT_TRAIN_TEST_SPLIT,
     sample_include_prob: float = DEFAULT_SAMPLE_INCLUDE_PROB,
     seed: int | None = None,
+    legacy_before_gen: int = 0,
 ) -> tuple[Any, Any]:
     """Loads 4-tuple training shards from ``dataset_dir`` into DataLoaders.
 
@@ -310,6 +449,7 @@ def make_datasets(
         train_split: Fraction of game records assigned to training.
         sample_include_prob: Subsampling probability per state.
         seed: Optional RNG seed for deterministic train/val split.
+        legacy_before_gen: Deduplicate 8x ``gen_NNNN.npy`` shards before gen.
 
     Returns:
         Tuple of ``(train_loader, val_loader)``.
@@ -325,6 +465,7 @@ def make_datasets(
         train_split=train_split,
         sample_include_prob=sample_include_prob,
         seed=seed,
+        legacy_before_gen=legacy_before_gen,
     )
     if not train_examples:
         raise ValueError(
@@ -493,6 +634,7 @@ def train(
     epochs: int = DEFAULT_EPOCHS,
     samples_per_epoch: int = DEFAULT_SAMPLES_PER_EPOCH,
     device: Any | None = None,
+    augment: bool = False,
 ) -> None:
     """Runs the main dual-head training and validation epoch loop.
 
@@ -507,22 +649,39 @@ def train(
         epochs: Number of epochs to run.
         samples_per_epoch: Maximum mini-batches per epoch.
         device: Target PyTorch compute device.
+        augment: Whether to apply random D4 dihedral transforms per batch.
     """
     if torch is None:
         raise ImportError("PyTorch is required for training.")
     target_device = device if device is not None else _get_device()
+    aug_tables = _dihedral_tables(target_device) if augment else None
+    max_passes = _NUM_DIHEDRAL_SYMMETRIES if augment else 1
     for epoch in range(epochs):
         model.train()
         total_loss = 0.0
         steps = 0
+        passes_used = 1
         iterator = iter(trainset)
         for _ in _progress(range(samples_per_epoch)):
             try:
                 state, policy_target, win_target, score_target = next(iterator)
             except StopIteration:
-                break
+                if passes_used >= max_passes or steps == 0:
+                    break
+                passes_used += 1
+                iterator = iter(trainset)
+                try:
+                    state, policy_target, win_target, score_target = next(
+                        iterator
+                    )
+                except StopIteration:
+                    break
             state = state.to(target_device)
             policy_target = policy_target.to(target_device)
+            if augment:
+                state, policy_target = apply_batch_dihedral(
+                    state, policy_target, tables=aug_tables
+                )
             win_target = win_target.to(target_device)
             score_target = score_target.to(target_device)
             pred_policy, pred_win, pred_score = model(state)
@@ -573,6 +732,10 @@ def start_train(config: TrainConfig) -> None:
     """
     if torch is None or net is None:
         raise ImportError("PyTorch is required to run training.")
+    if config.seed is not None:
+        torch.manual_seed(config.seed)
+        if torch.cuda.is_available():
+            torch.cuda.manual_seed_all(config.seed)
     device = _get_device()
     trainset, valset = make_datasets(
         dataset_dir=config.data_dir,
@@ -580,6 +743,7 @@ def start_train(config: TrainConfig) -> None:
         train_split=config.train_split,
         sample_include_prob=config.sample_include_prob,
         seed=config.seed,
+        legacy_before_gen=config.legacy_before_gen,
     )
     model = net.Net(macros.BOARD_SIZE, config.channels, config.num_blocks)
     if config.checkpoint is not None:
@@ -616,6 +780,7 @@ def start_train(config: TrainConfig) -> None:
             epochs=config.epochs,
             samples_per_epoch=config.samples_per_epoch,
             device=device,
+            augment=config.augment,
         )
     finally:
         if logger is not None:
@@ -664,6 +829,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--num-blocks", type=int, default=DEFAULT_NUM_BLOCKS)
     parser.add_argument("--log-dir", default="runs/envgo")
     parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument(
+        "--augment",
+        action="store_true",
+        help="Apply random D4 dihedral symmetry transforms during training.",
+    )
+    parser.add_argument(
+        "--legacy-before-gen",
+        type=int,
+        default=0,
+        help="Deduplicate 8x gen_NNNN.npy shards before this generation.",
+    )
     return parser
 
 
@@ -686,6 +862,8 @@ def main(argv: list[str] | None = None) -> None:
         num_blocks=args.num_blocks,
         log_dir=args.log_dir,
         seed=args.seed,
+        augment=args.augment,
+        legacy_before_gen=args.legacy_before_gen,
     )
     start_train(config)
 

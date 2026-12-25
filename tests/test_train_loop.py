@@ -509,3 +509,93 @@ def test_handle_collapse_quarantines_checkpoints_and_rolls_back_envgo(
         "t_gen0015_b6c64.pt",
     ]
     assert state["collapse"]["quarantined_checkpoints"] == 4
+
+
+def test_legacy_8x_shard_state_migration_and_window_scaling(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    monkeypatch.setattr(train_loop, "CKPT_DIR", ckpt)
+    pt = ckpt / "t_gen0150.pt"
+    pth = ckpt / "t_gen0150.pth"
+    pt.write_bytes(b"pt")
+    pth.write_bytes(b"pth")
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    # Legacy state.json has no unaugmented_since_gen key.
+    (run_dir / "state.json").write_text(
+        json.dumps(
+            {
+                "completed_gen": 150,
+                "total_games": 50000,
+                "latest_pt": str(pt),
+                "latest_pth": str(pth),
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = train_loop.RunConfig(
+        run_dir=run_dir,
+        ckpt_prefix="t",
+        threads=104,
+        selfplay_procs=1,
+        games_scale=1.0,
+        cpu_workers=1,
+        max_window_bytes=2000,
+    )
+    resumed = train_loop.load_state(cfg, init_pth=None, init_gen=0)
+    assert resumed["unaugmented_since_gen"] == 151
+
+    # Explicit marker is preserved across later resumes.
+    resumed["unaugmented_since_gen"] = 140
+    train_loop.save_state(cfg, resumed)
+    resumed_again = train_loop.load_state(cfg, init_pth=None, init_gen=0)
+    assert resumed_again["unaugmented_since_gen"] == 140
+
+    # Legacy 8x shard (8000 bytes -> 1000 effective) + new 1x shard (1000 bytes)
+    # fit inside max_window_bytes=2000 with include_prob == 1.0.
+    cfg.shards_dir.mkdir(parents=True)
+    (cfg.shards_dir / "gen_0150.npy").write_bytes(b"x" * 8000)
+    (cfg.shards_dir / "gen_0151.npy").write_bytes(b"y" * 1000)
+    count, prob = train_loop.build_replay_window(
+        cfg, window_gens=4, unaugmented_since_gen=151
+    )
+    assert count == 2
+    assert prob == pytest.approx(1.0)
+    # Without legacy scaling, 9000 bytes exceeds 2000 and shrinks include_prob.
+    _, raw_prob = train_loop.build_replay_window(
+        cfg, window_gens=4, unaugmented_since_gen=0
+    )
+    assert raw_prob < 0.3
+
+    # _run_train_net forwards --legacy-before-gen when > 0.
+    seen_cmds: list[list[str]] = []
+
+    def _fake_stream(
+        cmd: list[str], env: dict[str, str], log_path: pathlib.Path
+    ) -> tuple[list[str], float]:
+        del env, log_path
+        seen_cmds.append(cmd)
+        prefix_idx = cmd.index("--save-name") + 1
+        prefix = pathlib.Path(cmd[prefix_idx])
+        pathlib.Path(f"{prefix}0.pt").write_bytes(b"pt")
+        pathlib.Path(f"{prefix}0.pth").write_bytes(b"pth")
+        return ["val epoch 0: total=1.0 policy=0.5 win=0.3 score=0.2\n"], 0.1
+
+    monkeypatch.setattr(train_loop, "_stream_command_to_log", _fake_stream)
+    train_loop._run_train_net(
+        cfg=cfg,
+        prefix=cfg.tmp_ckpt_dir / "g151_e",
+        prev_pth=str(pth),
+        epochs=1,
+        lr=1e-4,
+        samples_per_epoch=10,
+        include_prob=1.0,
+        seed=1151,
+        legacy_before_gen=151,
+    )
+    assert "--legacy-before-gen" in seen_cmds[0]
+    idx = seen_cmds[0].index("--legacy-before-gen")
+    assert seen_cmds[0][idx + 1] == "151"

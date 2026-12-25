@@ -545,6 +545,7 @@ def test_train_net_cli_and_source_contracts() -> None:
             "3",
             "--lambda-score",
             "0.75",
+            "--augment",
         ]
     )
     assert parsed.data_dir == "/tmp/data"
@@ -552,6 +553,7 @@ def test_train_net_cli_and_source_contracts() -> None:
     assert parsed.checkpoint is None
     assert parsed.epochs == 3
     assert parsed.lambda_score == pytest.approx(0.75)
+    assert parsed.augment is True
 
     train_source = pathlib.Path(train_net.__file__).read_text(encoding="utf-8")
     assert "net10.pth" not in train_source
@@ -733,29 +735,51 @@ def test_load_numpy_shards_subsampling_releases_dropped_rows(
     assert single_train.states.nbytes < 100 * state_row_bytes
 
 
-def test_load_numpy_shards_seeded_split_parity(
+def test_load_numpy_shards_stable_hash_split_and_filter(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Verifies exact seeded split and row parity across blocks and probs."""
+    """Verifies stable hash split across seeds and skips non-shard files."""
     shard_dir = tmp_path / "parity"
     shard_dir.mkdir()
     blocks_a = [4, 0, 7]
     blocks_b = [9, 5]
     mid_id = _write_tagged_shard(shard_dir / "a.npy", blocks_a, start_id=0)
     _write_tagged_shard(shard_dir / "b.npy", blocks_b, start_id=mid_id)
-    all_blocks = blocks_a + blocks_b
+    # Non-.npy files and quarantined shards must be ignored.
+    (shard_dir / "notes.txt").write_text("ignore me\n", encoding="utf-8")
+    q_dir = shard_dir / "quarantined"
+    q_dir.mkdir()
+    _write_tagged_shard(q_dir / "bad.npy", [6], start_id=999)
 
+    # Different seeds produce the exact same train/val game split at prob=1.0.
+    tr_s1, val_s1 = train_net.load_numpy_shards(
+        str(shard_dir), train_split=0.7, sample_include_prob=1.0, seed=123
+    )
+    tr_s2, val_s2 = train_net.load_numpy_shards(
+        str(shard_dir), train_split=0.7, sample_include_prob=1.0, seed=999
+    )
+    assert [item[2] for item in tr_s1] == [item[2] for item in tr_s2]
+    assert [item[2] for item in val_s1] == [item[2] for item in val_s2]
+
+    named_blocks = [
+        ("a.npy", blocks_a),
+        ("b.npy", blocks_b),
+    ]
     for prob in (1.0, 0.35):
         ref_rng = random.Random(123)
         ref_train_ids: list[float] = []
         ref_val_ids: list[float] = []
         next_id = 0
-        for size in all_blocks:
-            target = ref_train_ids if ref_rng.random() < 0.7 else ref_val_ids
-            for offset in range(size):
-                if ref_rng.random() < prob:
-                    target.append(float(next_id + offset))
-            next_id += size
+        for shard_name, blocks in named_blocks:
+            for rec_idx, size in enumerate(blocks):
+                is_train = train_net._assign_train_split(
+                    shard_name, rec_idx, 0.7
+                )
+                target = ref_train_ids if is_train else ref_val_ids
+                for offset in range(size):
+                    if ref_rng.random() < prob:
+                        target.append(float(next_id + offset))
+                next_id += size
 
         train_ex, val_ex = train_net.load_numpy_shards(
             str(shard_dir),
@@ -772,6 +796,87 @@ def test_load_numpy_shards_seeded_split_parity(
         for item in (*train_ex, *val_ex):
             assert isinstance(item[2], float)
             assert isinstance(item[3], float)
+
+
+def test_apply_batch_dihedral_matches_numpy_reference() -> None:
+    """Verifies batched PyTorch D4 transforms match generate_data exactly."""
+    torch_mod = pytest.importorskip("torch")
+    rng = np.random.default_rng(7)
+    base_state = rng.normal(
+        size=(macros.INPUT_CHANNELS, macros.BOARD_SIZE, macros.BOARD_SIZE)
+    ).astype(np.float32)
+    base_policy = rng.random(size=(macros.NUM_ACTIONS,)).astype(np.float32)
+    base_policy /= base_policy.sum()
+
+    states_batch = torch_mod.from_numpy(np.repeat(base_state[None], 8, axis=0))
+    pol_batch = torch_mod.from_numpy(np.repeat(base_policy[None], 8, axis=0))
+    sym_indices = torch_mod.arange(8, dtype=torch_mod.long)
+    aug_states, aug_policies = train_net.apply_batch_dihedral(
+        states_batch, pol_batch, sym_indices=sym_indices
+    )
+    for sym_idx in range(8):
+        ref_state, ref_policy = generate_data.apply_dihedral_symmetry(
+            base_state, base_policy, sym_idx
+        )
+        np.testing.assert_allclose(
+            aug_states[sym_idx].numpy(), ref_state, atol=1e-6
+        )
+        np.testing.assert_allclose(
+            aug_policies[sym_idx].numpy(), ref_policy, atol=1e-6
+        )
+        pass_idx = macros.PASS_ACTION_INDEX
+        coupon_idx = macros.COUPON_ACTION_INDEX
+        got_pass = aug_policies[sym_idx, pass_idx].item()
+        got_coupon = aug_policies[sym_idx, coupon_idx].item()
+        assert got_pass == pytest.approx(float(base_policy[pass_idx]))
+        assert got_coupon == pytest.approx(float(base_policy[coupon_idx]))
+
+
+def test_load_numpy_shards_deduplicates_legacy_8x_shards(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verifies legacy_before_gen keeps identity rows [::8] for old shards."""
+    shard_dir = tmp_path / "mixed"
+    shard_dir.mkdir()
+    # Legacy gen_0150.npy has 2 positions * 8 dihedral rows = 16 rows.
+    _write_tagged_shard(shard_dir / "gen_0150.npy", [16], start_id=0)
+    # New gen_0151.npy has 2 unaugmented rows.
+    _write_tagged_shard(shard_dir / "gen_0151.npy", [2], start_id=100)
+
+    train_ex, val_ex = train_net.load_numpy_shards(
+        str(shard_dir),
+        train_split=1.0,
+        sample_include_prob=1.0,
+        seed=7,
+        legacy_before_gen=151,
+    )
+    assert len(val_ex) == 0
+    assert [item[2] for item in train_ex] == [0.0, 8.0, 100.0, 101.0]
+    assert train_ex.states.base is None
+    assert train_ex.states.flags["C_CONTIGUOUS"]
+
+    # Single 8-row legacy game must still release the 8-row parent array.
+    single_dir = tmp_path / "single_legacy"
+    single_dir.mkdir()
+    _write_tagged_shard(single_dir / "gen_0005.npy", [8], start_id=10)
+    single_tr, _ = train_net.load_numpy_shards(
+        str(single_dir), train_split=1.0, legacy_before_gen=6
+    )
+    assert [item[2] for item in single_tr] == [10.0]
+    assert single_tr.states.base is None
+    assert single_tr.states.flags["C_CONTIGUOUS"]
+
+    parsed = train_net.build_arg_parser().parse_args(
+        [
+            "--data-dir",
+            "/tmp/d",
+            "--save-name",
+            "/tmp/m",
+            "--legacy-before-gen",
+            "151",
+        ]
+    )
+    assert parsed.legacy_before_gen == 151
 
 
 def _assert_empty_shard_examples(examples: train_net.ShardExamples) -> None:

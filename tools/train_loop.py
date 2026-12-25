@@ -361,6 +361,10 @@ def load_state(
             path = pathlib.Path(state[key])
             if not path.exists() and (CKPT_DIR / path.name).exists():
                 state[key] = str(CKPT_DIR / path.name)
+        if "unaugmented_since_gen" not in state:
+            state["unaugmented_since_gen"] = (
+                int(state.get("completed_gen", 0)) + 1
+            )
         return state
     if init_pth is None:
         default = CKPT_DIR / f"{cfg.ckpt_prefix}_gen{init_gen:04d}.pth"
@@ -386,6 +390,7 @@ def load_state(
                 "latest_pth": str(seed_pth),
                 "channels": cfg.channels,
                 "num_blocks": cfg.num_blocks,
+                "unaugmented_since_gen": 0,
                 "started_at": time.time(),
             }
         else:
@@ -415,6 +420,7 @@ def load_state(
         "latest_pth": str(seed_pth),
         "channels": cfg.channels,
         "num_blocks": cfg.num_blocks,
+        "unaugmented_since_gen": 0,
         "started_at": time.time(),
     }
 
@@ -713,7 +719,17 @@ def harvest_selfplay(
     return kept, time.monotonic() - t0
 
 
-def build_replay_window(cfg: RunConfig, window_gens: int) -> tuple[int, float]:
+def _shard_gen(path: pathlib.Path) -> int | None:
+    """Extracts integer generation from a ``gen_NNNN.npy`` shard filename."""
+    match = re.fullmatch(r"gen_(\d+)\.npy", path.name)
+    return int(match.group(1)) if match else None
+
+
+def build_replay_window(
+    cfg: RunConfig,
+    window_gens: int,
+    unaugmented_since_gen: int = 0,
+) -> tuple[int, float]:
     """Updates the symlink replay window, prunes shards, sets include prob."""
     cfg.shards_dir.mkdir(parents=True, exist_ok=True)
     if cfg.window_dir.exists():
@@ -729,7 +745,15 @@ def build_replay_window(cfg: RunConfig, window_gens: int) -> tuple[int, float]:
     selected = shards[-window_gens:]
     total_bytes = 0
     for shard in selected:
-        total_bytes += shard.stat().st_size
+        size = shard.stat().st_size
+        shard_gen = _shard_gen(shard)
+        if (
+            unaugmented_since_gen > 0
+            and shard_gen is not None
+            and shard_gen < unaugmented_since_gen
+        ):
+            size = (size + 7) // 8
+        total_bytes += size
         (cfg.window_dir / shard.name).symlink_to(shard.resolve())
     include_prob = (
         1.0
@@ -823,6 +847,7 @@ def _run_train_net(
     include_prob: float,
     seed: int,
     log_path: pathlib.Path | None = None,
+    legacy_before_gen: int = 0,
 ) -> tuple[pathlib.Path, pathlib.Path, dict[str, float], float]:
     """Runs train_net.py on ``cfg.window_dir`` and returns best-epoch paths."""
     cfg.tmp_ckpt_dir.mkdir(parents=True, exist_ok=True)
@@ -858,9 +883,12 @@ def _run_train_net(
         str(include_prob),
         "--seed",
         str(seed),
+        "--augment",
         "--log-dir",
         str(cfg.run_dir / "tb"),
     ]
+    if legacy_before_gen > 0:
+        cmd.extend(["--legacy-before-gen", str(legacy_before_gen)])
     if prev_pth is not None:
         cmd.extend(["--checkpoint", prev_pth])
 
@@ -898,6 +926,7 @@ def train_generation(
     prev_pth: str,
     sched: GenSchedule,
     include_prob: float,
+    legacy_before_gen: int = 0,
 ) -> tuple[pathlib.Path, pathlib.Path, dict[str, float], float]:
     """Runs train_net.py on the replay window and promotes the best epoch."""
     prefix = cfg.tmp_ckpt_dir / f"gen_{gen:04d}_e"
@@ -911,6 +940,7 @@ def train_generation(
         include_prob=include_prob,
         seed=1000 + gen,
         log_path=cfg.logs_dir / f"train_net_gen{gen:04d}.log",
+        legacy_before_gen=legacy_before_gen,
     )
     pfx = cfg.ckpt_prefix
     out_pt = CKPT_DIR / f"{pfx}_gen{gen:04d}.pt"
@@ -963,7 +993,10 @@ def warm_start_architecture(
         )
 
     gen = int(state["completed_gen"])
-    win_count, inc_prob = build_replay_window(cfg, MAX_KEPT_SHARDS)
+    legacy_before = int(state.get("unaugmented_since_gen", 0))
+    win_count, inc_prob = build_replay_window(
+        cfg, MAX_KEPT_SHARDS, unaugmented_since_gen=legacy_before
+    )
     if win_count == 0:
         raise RuntimeError(
             f"Cannot upgrade architecture from {old_arch[1]}x{old_arch[0]} to "
@@ -992,6 +1025,7 @@ def warm_start_architecture(
         include_prob=inc_prob,
         seed=5000 + gen,
         log_path=cfg.logs_dir / f"train_net_upgrade_gen{gen:04d}.log",
+        legacy_before_gen=legacy_before,
     )
     tag = f"b{cfg.num_blocks}c{cfg.channels}"
     out_pt = CKPT_DIR / f"{cfg.ckpt_prefix}_gen{gen:04d}_{tag}.pt"
@@ -1072,6 +1106,7 @@ def run_generation(cfg: RunConfig, state: dict[str, Any]) -> dict[str, Any]:
             str(sched.min_playouts),
             "--max-workers",
             str(cfg.cpu_workers),
+            "--no-augment",
             "--skip-after-pass",
         ],
         cwd=str(REPO_ROOT),
@@ -1091,7 +1126,10 @@ def run_generation(cfg: RunConfig, state: dict[str, Any]) -> dict[str, Any]:
     sh_secs = time.monotonic() - sh_t0
     shutil.rmtree(sgf_dir, ignore_errors=True)
 
-    win_count, inc_prob = build_replay_window(cfg, sched.window_gens)
+    legacy_before = int(state.get("unaugmented_since_gen", 0))
+    win_count, inc_prob = build_replay_window(
+        cfg, sched.window_gens, unaugmented_since_gen=legacy_before
+    )
     pos_s = (
         f"{health['b_win_pos_offb']:.0%}"
         if health["b_win_pos_offb"] is not None
@@ -1113,7 +1151,12 @@ def run_generation(cfg: RunConfig, state: dict[str, Any]) -> dict[str, Any]:
     )
 
     out_pt, out_pth, metrics, tr_secs = train_generation(
-        cfg, gen, state["latest_pth"], sched, inc_prob
+        cfg,
+        gen,
+        state["latest_pth"],
+        sched,
+        inc_prob,
+        legacy_before_gen=legacy_before,
     )
 
     state["completed_gen"] = gen

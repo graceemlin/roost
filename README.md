@@ -74,6 +74,8 @@ cmake -S cpp -B cpp/build-release -DCMAKE_BUILD_TYPE=Release \
 cmake --build cpp/build-release -j
 ```
 
+For a manual CMake build with the optional ONNX Runtime backend, pass `-DROOST_ENABLE_ONNXRUNTIME=ON -DROOST_ONNXRUNTIME_ROOT=<dir>` to `cmake`. To install ONNX Runtime and build with the setup script, run `scripts/rent_setup.sh --onnxruntime --build-only` (or set `ROOST_ONNXRUNTIME=1` with `--build-only`). `scripts/rent_setup.sh` exits with code 2 when `--onnxruntime` is set without `--build-only`, because `tools/train_loop.py` passes only `.pt` models. With an ONNX Runtime build, pass a `.onnx` file to `roost gtp` or `roost test_strength`.
+
 ### Python Test Suite (Including 1,000-Game C++↔Python Differential Fuzzer)
 
 After building `roost_oracle` (built automatically with `core_unit_tests`), run the full Python suite:
@@ -92,7 +94,8 @@ pytest -v tests/
    # Or with Playout Cap Randomization:
    ./cpp/build-release/roost generate_data_pcr model.pt 1000 104 100 600 sgf_dir
    # Optional flags: --no-randomize (fixed default komi/coupons),
-   # --min-pass-stones <N> (suppress early PASS during self-play; default 32, 0 disables).
+   # --min-pass-stones <N> (suppress early PASS during self-play; default 32, 0 disables),
+   # and --fp16 (FP16 GPU inference).
    ```
 
 2. **Convert SGF Logs to 4-Tuple Training Shards with 8-Fold Dihedral Augmentation:**
@@ -100,7 +103,7 @@ pytest -v tests/
    python3 generate_data.py read_from_sgf sgf_dir shards/train.npy \
      --min-playouts 600
    ```
-   All 9 spatial planes and policy indices `0..80` are transformed across the 8 dihedral symmetries while `PASS` (`81`) and `COUPON` (`82`) remain strictly invariant.
+   All 9 spatial planes and policy indices `0..80` are transformed across the 8 dihedral symmetries while `PASS` (`81`) and `COUPON` (`82`) remain strictly invariant. Pass `--with-ownership` to also write aligned companion `.own.npy` Tromp-Taylor ownership maps; the 4-tuple `.npy` shard format stays unchanged.
 
 3. **Train Dual-Head ResNet & Export 3-Tuple TorchScript `.pt`:**
    ```bash
@@ -111,7 +114,7 @@ pytest -v tests/
      --batch-size 256 \
      --lambda-score 0.5
    ```
-   Optionally pass `--checkpoint checkpoints/envgo_0.pth` to resume from an existing checkpoint.
+   Pass `--checkpoint checkpoints/envgo_0.pth` to resume from an existing checkpoint. Optional flags include `--arch v2` (KataGo-style `NetV2` with global pooling, D4-equivariant policy head, and training-only ownership head), `--amp`, `--weight-decay`, and `--export-onnx`. Convert any saved `.pth` checkpoint to `.onnx` with `python3 tools/export_onnx.py --pth checkpoints/envgo_0.pth`.
 
 ### Continuous Self-Play Training Loop (`tools/train_loop.py`)
 
@@ -129,12 +132,13 @@ python3 tools/train_loop.py --run-dir runs/gpu \
 
 Key flags: `--games-scale` (games per generation and samples per epoch),
 `--selfplay-procs` (parallel `generate_data_pcr` processes, to keep a GPU fed),
-`--threads` (per process, must be greater than the NN batch size of 96),
-`--channels` / `--num-blocks` (ResNet width/depth, default `48`/`4`; changing
-them on a resumed run automatically warm-starts the wider network from the
-existing replay shards before continuing self-play, keeping `lr >= 2.5e-4` for
-30 generations), `--max-gens` / `--max-hours` (0 = run forever), and
-`--no-promote-envgo`.
+`--threads` (per process; `BatchingEvaluator` flushes partial batches after a
+1 ms timeout, and values above 96 saturate full batches without timeout waits),
+`--arch` (`v1` default or `v2`), `--channels` / `--num-blocks` (ResNet
+width/depth, default `48`/`4`; changing them on a resumed run warm-starts the
+new network before continuing self-play, keeping `lr >= 2.5e-4` for 30
+generations), `--amp`, `--fp16`, `--weight-decay`, `--with-ownership`,
+`--max-gens` / `--max-hours` (0 = run forever), and `--no-promote-envgo`.
 
 **Collapse guard.** If the self-play Black win rate stays outside
 `[--collapse-min-bwin, 1 − --collapse-min-bwin]` (default 0.08) for
@@ -185,8 +189,8 @@ session on Kaggle's free GPUs (2× T4, about 30 GPU-hours per week, 12-hour
 session cap) via `tools/kaggle_session.py`:
 restore the newest `roost_state.tar.gz` under `/kaggle/input`, then train
 until a soft budget (`--hours`, default 10.5) with a hard stop (`--hard-hours`),
-then package state, metrics, recent shards, and `gpu_latest.pt/.pth` into
-`/kaggle/working`.
+then package state, metrics, recent shards (`--keep-shards`, default 24), and
+`gpu_latest.pt/.pth` into `/kaggle/working`.
 
 1. Kaggle → **Create → Import Notebook** → upload `kaggle/roost_train.ipynb`.
 2. Settings: **Accelerator `GPU T4 x2`**, **Internet On** (phone-verified account).
@@ -199,14 +203,16 @@ then package state, metrics, recent shards, and `gpu_latest.pt/.pth` into
 
 ## GTP Extensions & Temperature / Thermograph Probing
 
-The C++ GTP v2 interface (`./roost gtp <model.pt> <playouts> [--c-score <float>] [--score-only]`) supports:
+The C++ GTP v2 interface (`./roost gtp <model.pt> <playouts> [--c-score <float>] [--score-only] [--threads <1..64>] [--symmetry <none|random|average>]`) supports:
 
 * `komi <float>` — Set komi (replaying compatible history if present).
 * `set_coupons <top> <step> <count>` — Configure the descending coupon stack.
+* `set_playouts <N>` — Set the MCTS playout count (`N >= 1`).
 * `show_coupons` — Print `top <T> step <delta> remaining <N> diff <coupon_score_diff>`.
 * `showboard` — Render the 9×9 ASCII Goban (with last-move `(X)`/`(O)` marker) alongside a live Environmental Go coupon stack, coupon score diff, and engine evaluation panel.
 * `play <b|w> <coord|pass|coupon|resign>` — Play a board move, pass, coupon, or resignation.
 * `genmove <b|w>` — Search and play the best move (returning `= COUPON` when taking a coupon).
+* `undo` — Revert the last move and restore the previous board and coupon state.
 * `eval_state` — Non-mutating search reporting `= winrate <wr> score_mean <pts> best_move <MOVE>`.
 * `final_score` — Exact signed score (`= B+3.5`, `= W+1.5`, `= 0`, or `B+R`/`W+R` on resignation).
 * `protocol_version`, `name`, `version`, `clear_board`, `boardsize 9`, `list_commands`, `known_command`, `kgs-chat`, `quit`.
@@ -228,6 +234,8 @@ python3 play_envgo.py --web \
 # Omit --engine-cmd to play immediately with the built-in Python MCTS fallback:
 python3 play_envgo.py --playouts 60
 ```
+
+Pass `--threads <1..64>` to `play_envgo.py` or `probe_temp.py` to forward `--threads` to `roost gtp`.
 
 ### Probing Position Temperature & Thermograph Walls (`probe_temp.py`)
 
@@ -265,6 +273,8 @@ Every push and pull request runs [`.github/workflows/ci.yml`](.github/workflows/
 ```bash
 python3 tools/eval_endgame.py --check --require-oracle --markdown
 ```
+
+Pass `--checkpoint <model.pth>` to `tools/eval_endgame.py` to probe with a saved `.pth` network instead of the default heuristic. `roost test_strength` also accepts `--output-dir <dir>` and `--symmetry <none|random|average>`; `tools/eval_elo.py` passes `--output-dir` automatically to isolate temporary match SGFs.
 
 Each benchmark position is constructed legally from an empty 9×9 board, checked bit-for-bit against C++ `roost_oracle` (board, legal actions, exact score, and all 729 NN input floats), and probed through `probe_temp.sweep_thermograph` (step `0.5`) using both an exact memoized minimax solver on `game.Game` and deterministic score-only MCTS (`PythonMctsProbeClient`, 160 playouts, generic area + stack-baseline leaf heuristic with no position-specific priors):
 

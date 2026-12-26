@@ -195,3 +195,71 @@ def test_net_v2_onnx_dynamic_batch_parity(
         assert len(ort_out) == 3
         for eager_arr, ort_arr in zip(eager_out, ort_out, strict=True):
             np.testing.assert_allclose(ort_arr, eager_arr, rtol=1e-4, atol=1e-4)
+
+
+def test_alpha_loss_masked_ownership_and_all_masked_out() -> None:
+    torch_mod = pytest.importorskip("torch")
+    net_mod = pytest.importorskip("net")
+
+    loss_fn = net_mod.AlphaLoss(lambda_score=0.5, lambda_ownership=0.2)
+    y_pol = torch_mod.zeros((3, macros.NUM_ACTIONS), dtype=torch_mod.float32)
+    pol = torch_mod.full(
+        (3, macros.NUM_ACTIONS),
+        1.0 / macros.NUM_ACTIONS,
+        dtype=torch_mod.float32,
+    )
+    y_val = torch_mod.zeros((3, 1), dtype=torch_mod.float32)
+    val = torch_mod.zeros((3,), dtype=torch_mod.float32)
+    y_sc = torch_mod.zeros((3, 1), dtype=torch_mod.float32)
+    sc = torch_mod.zeros((3,), dtype=torch_mod.float32)
+
+    base_loss = loss_fn(y_pol, pol, y_val, val, y_sc, sc)
+
+    y_own = torch_mod.zeros((3, 9, 9), dtype=torch_mod.float32)
+    y_own.requires_grad_(True)
+    own = torch_mod.zeros((3, 9, 9), dtype=torch_mod.float32)
+    own[0].fill_(1.0)
+    own[1].fill_(-128.0)
+    own[2].fill_(-1.0)
+
+    # All-masked-out batch stays finite and matches base_loss with zero grad.
+    all_false = torch_mod.tensor([False, False, False])
+    masked_loss = loss_fn(
+        y_pol,
+        pol,
+        y_val,
+        val,
+        y_sc,
+        sc,
+        y_ownership=y_own,
+        ownership=own,
+        ownership_mask=all_false,
+    )
+    assert torch_mod.isfinite(masked_loss)
+    assert float(masked_loss.item()) == pytest.approx(
+        float(base_loss.item()), abs=1e-6
+    )
+    masked_loss.backward()
+    assert y_own.grad is not None
+    assert float(y_own.grad.abs().max().item()) == 0.0
+
+    # Partial mask averages only valid rows (row 0 and row 2, each MSE == 1.0).
+    y_own2 = torch_mod.zeros((3, 9, 9), dtype=torch_mod.float32)
+    partial_mask = torch_mod.tensor([True, False, True])
+    partial_loss = loss_fn(
+        y_pol,
+        pol,
+        y_val,
+        val,
+        y_sc,
+        sc,
+        y_ownership=y_own2,
+        ownership=own,
+        ownership_mask=partial_mask,
+    )
+    assert float(partial_loss.item()) == pytest.approx(
+        float(base_loss.item()) + 0.2 * 1.0, abs=1e-6
+    )
+
+    with pytest.raises(ValueError, match="y_ownership"):
+        loss_fn(y_pol, pol, y_val, val, y_sc, sc, y_ownership=y_own2)

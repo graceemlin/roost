@@ -435,14 +435,60 @@ def infer_arch_spec(state_dict: Mapping[str, Any]) -> tuple[str, int, int]:
 
 
 class AlphaLoss(nn.Module):
-    """Combined policy CE, win-value MSE, and SmoothL1 score-margin loss."""
+    """Combined policy CE, win MSE, score SmoothL1, and ownership MSE loss."""
 
-    def __init__(self, lambda_score: float = 0.5) -> None:
+    def __init__(
+        self,
+        lambda_score: float = 0.5,
+        lambda_ownership: float = 0.15,
+    ) -> None:
         super().__init__()
         self.lambda_score = lambda_score
+        self.lambda_ownership = lambda_ownership
         self.mse_loss = nn.MSELoss(reduction="mean")
         self.cross_entropy_loss = nn.CrossEntropyLoss(reduction="mean")
         self.score_loss = nn.SmoothL1Loss(reduction="mean")
+
+    def _ownership_loss(
+        self,
+        y_ownership: torch.Tensor,
+        ownership: torch.Tensor,
+        ownership_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Computes masked per-point MSE over rows with valid ownership."""
+        batch_size = y_ownership.shape[0]
+        if ownership.shape[0] != batch_size:
+            raise ValueError(
+                f"Mismatched ownership batch sizes: {batch_size} vs "
+                f"{ownership.shape[0]}."
+            )
+        pred_own = y_ownership.reshape(batch_size, -1)
+        target_own = ownership.reshape(batch_size, -1).to(
+            device=pred_own.device, dtype=pred_own.dtype
+        )
+        if pred_own.shape != target_own.shape:
+            raise ValueError(
+                f"Mismatched ownership shapes: {tuple(y_ownership.shape)} vs "
+                f"{tuple(ownership.shape)}."
+            )
+        if ownership_mask is None:
+            result: torch.Tensor = self.mse_loss(pred_own, target_own)
+            return result
+        mask = ownership_mask.reshape(-1).to(
+            device=pred_own.device, dtype=torch.bool
+        )
+        if mask.shape[0] != batch_size:
+            raise ValueError(
+                f"Mismatched ownership_mask size: {mask.shape[0]} vs "
+                f"{batch_size}."
+            )
+        mask_2d = mask.unsqueeze(1)
+        zeros = torch.zeros_like(pred_own)
+        safe_target = torch.where(mask_2d, target_own, zeros)
+        diff = torch.where(mask_2d, pred_own - safe_target, zeros)
+        per_row_mse = (diff * diff).mean(dim=1)
+        valid_count = mask.to(dtype=per_row_mse.dtype).sum()
+        return per_row_mse.sum() / valid_count.clamp_min(1.0)
 
     def forward(
         self,
@@ -452,8 +498,11 @@ class AlphaLoss(nn.Module):
         value: torch.Tensor,
         y_score: torch.Tensor | None = None,
         score: torch.Tensor | None = None,
+        y_ownership: torch.Tensor | None = None,
+        ownership: torch.Tensor | None = None,
+        ownership_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Computes combined policy, win-value, and score-margin loss.
+        """Computes combined policy, win, score, and optional ownership loss.
 
         Args:
             y_policy: Predicted policy logits ``[batch, 83]``.
@@ -463,17 +512,26 @@ class AlphaLoss(nn.Module):
             y_score: Optional predicted remaining score ``[batch, 1]``.
             score: Optional target remaining score ``[batch]`` or
                 ``[batch, 1]``.
+            y_ownership: Optional predicted ownership map ``[batch, H, W]``.
+            ownership: Optional target ownership map ``[batch, H, W]``.
+            ownership_mask: Optional boolean row mask ``[batch]`` selecting
+                rows with valid ownership targets.
 
         Returns:
             Scalar combined loss tensor.
 
         Raises:
-            ValueError: If only one of ``y_score``/``score`` is provided or if
-                prediction and target element counts mismatch.
+            ValueError: If paired optional arguments disagree or tensor sizes
+                mismatch.
         """
         if (y_score is None) != (score is None):
             raise ValueError(
                 "y_score and score must either both be provided or both None."
+            )
+        if (y_ownership is None) != (ownership is None):
+            raise ValueError(
+                "y_ownership and ownership must either both be provided or "
+                "both None."
             )
         pred_win = y_value.reshape(-1)
         target_win = value.reshape(-1)
@@ -496,4 +554,9 @@ class AlphaLoss(nn.Module):
             loss = loss + self.lambda_score * self.score_loss(
                 pred_score, target_score
             )
+        if y_ownership is not None and ownership is not None:
+            own_loss = self._ownership_loss(
+                y_ownership, ownership, ownership_mask
+            )
+            loss = loss + self.lambda_ownership * own_loss
         return loss

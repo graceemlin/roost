@@ -163,7 +163,7 @@ bool GenerateData(const int num_threads, const int games, const int playouts,
                            .precision = precision});
   auto win_counter = std::make_shared<std::atomic<int>>(0);
   auto game_counter = std::make_shared<std::atomic<int>>(0);
-  const auto start = std::chrono::system_clock::now();
+  const auto start = std::chrono::steady_clock::now();
   const MatchConfig match_cfg = BuildSelfPlayConfig(save_dir, randomize_env);
   fs::create_directories(save_dir);
 
@@ -188,7 +188,7 @@ bool GenerateData(const int num_threads, const int games, const int playouts,
       if (res > 0.0f) {
         win_counter->fetch_add(1);
       }
-      const auto end = std::chrono::system_clock::now();
+      const auto end = std::chrono::steady_clock::now();
       const std::chrono::duration<double> elapsed_seconds = end - start;
       std::cout << black->get_eval_time() + white->get_eval_time() << " Game "
                 << i << ": " << res << "; " << win_counter->load() << "/"
@@ -210,7 +210,7 @@ bool GenerateDataPcr(const int num_threads, const int games, const int small,
                            .precision = precision});
   auto win_counter = std::make_shared<std::atomic<int>>(0);
   auto game_counter = std::make_shared<std::atomic<int>>(0);
-  const auto start = std::chrono::system_clock::now();
+  const auto start = std::chrono::steady_clock::now();
   const MatchConfig match_cfg = BuildSelfPlayConfig(save_dir, randomize_env);
   fs::create_directories(save_dir);
 
@@ -235,7 +235,7 @@ bool GenerateDataPcr(const int num_threads, const int games, const int small,
       if (res > 0.0f) {
         win_counter->fetch_add(1);
       }
-      const auto end = std::chrono::system_clock::now();
+      const auto end = std::chrono::steady_clock::now();
       const std::chrono::duration<double> elapsed_seconds = end - start;
       std::cout << black->get_eval_time() + white->get_eval_time() << " "
                 << elapsed_seconds.count() << "\n"
@@ -329,7 +329,7 @@ std::optional<int> TestStrength(const std::string& model1_file,
       symmetry_mode, opening_seed ^ kSecondModelSeedMix);
   auto win_counter = std::make_shared<std::atomic<int>>(0);
   auto game_counter = std::make_shared<std::atomic<int>>(0);
-  const auto start = std::chrono::system_clock::now();
+  const auto start = std::chrono::steady_clock::now();
   fs::create_directories(save_dir);
 
   // Build deterministic, color-paired opening setups so each pair (2p, 2p+1)
@@ -363,7 +363,7 @@ std::optional<int> TestStrength(const std::string& model1_file,
       if ((i % 2 == 0 && res > 0.0f) || (i % 2 == 1 && res < 0.0f)) {
         win_counter->fetch_add(1);
       }
-      const auto end = std::chrono::system_clock::now();
+      const auto end = std::chrono::steady_clock::now();
       const std::chrono::duration<double> elapsed_seconds = end - start;
       std::cout << res << "; " << win_counter->load() << "/" << done_games
                 << "; " << (elapsed_seconds.count() / done_games) << std::endl;

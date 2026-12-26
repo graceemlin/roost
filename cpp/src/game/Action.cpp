@@ -78,11 +78,13 @@ std::string Action::to_string() const {
       return "COUPON";
     case ActionType::kResign:
       return "RESIGN";
-    case ActionType::kPlay:
+    case ActionType::kPlay: {
+      const int col_skip = get_y() >= 8 ? 1 : 0;
       return std::string("PLAY ") +
              (get_color() == Color::kBlack ? "B " : "W ") +
-             static_cast<char>('A' + get_x()) +
-             static_cast<char>('1' + get_y());
+             static_cast<char>('A' + get_y() + col_skip) +
+             static_cast<char>('0' + (kBoardSize - get_x()));
+    }
   }
   return {};
 }

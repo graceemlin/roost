@@ -3212,4 +3212,10 @@ TEST(GameTest, RandomPlayerThrowsOnFinishedGame) {
   EXPECT_THROW((void)player.get_move(finished), std::logic_error);
 }
 
+TEST(GameTest, ActionToStringUsesGoCoordinates) {
+  EXPECT_EQ(game::Action::from_action("play b d4").to_string(), "PLAY B D4");
+  EXPECT_EQ(game::Action::from_action("play w j9").to_string(), "PLAY W J9");
+  EXPECT_EQ(game::Action::from_action("play b a1").to_string(), "PLAY B A1");
+}
+
 }  // namespace

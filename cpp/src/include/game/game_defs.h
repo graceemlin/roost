@@ -23,6 +23,7 @@ inline constexpr float kCouponScale = 15.0f;
 inline constexpr float kScoreScale = 20.0f;
 inline constexpr float kScoreClipLimit = 3.0f;
 inline constexpr float kScoreWinEps = 1e-4f;
+inline constexpr float kMaxConfigMagnitude = 1e6f;
 
 // Cardinal neighbor offsets for grid traversal.
 inline constexpr int kNeighbors[4][2] = {{-1, 0}, {1, 0}, {0, 1}, {0, -1}};

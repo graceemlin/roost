@@ -3126,4 +3126,39 @@ TEST(GameTest, GtpUndoAndSetPlayoutsCommands) {
             std::string::npos);
 }
 
+TEST(GameTest, MatchConfigRejectsSnappedCouponGapAndResignOpening) {
+  auto p1 = std::make_shared<RandomPlayer>();
+  auto p2 = std::make_shared<RandomPlayer>();
+
+  MatchConfig snapped_bad;
+  snapped_bad.randomize_environment = true;
+  snapped_bad.empty_stack_prob = 0.0f;
+  snapped_bad.coupon_step = 0.33336f;
+  snapped_bad.min_top_coupon = 1.0f;
+  snapped_bad.max_top_coupon = 1.00009f;
+  EXPECT_THROW((void)Match(p1, p2, snapped_bad), std::invalid_argument);
+
+  MatchConfig resign_opening;
+  resign_opening.opening_moves = {
+      game::Action(game::Color::kBlack, game::ActionType::kResign),
+  };
+  EXPECT_THROW((void)Match(p1, p2, resign_opening), std::invalid_argument);
+}
+
+TEST(GameTest, GameStateAndMatchRejectOutOfRangeKomiAndCoupons) {
+  EXPECT_THROW((void)game::GameState(2e6f), std::invalid_argument);
+  EXPECT_THROW((void)game::GameState(-2e6f), std::invalid_argument);
+  EXPECT_THROW((void)game::GameState(0.0f, game::CouponConfig{2e6f, 0.5f, 1}),
+               std::invalid_argument);
+  EXPECT_THROW((void)game::GameState(0.0f, game::CouponConfig{1.0f, 2e6f, 1}),
+               std::invalid_argument);
+  EXPECT_NO_THROW((void)game::GameState(game::kMaxConfigMagnitude));
+
+  auto p1 = std::make_shared<RandomPlayer>();
+  auto p2 = std::make_shared<RandomPlayer>();
+  MatchConfig huge_komi;
+  huge_komi.komi = 2e6f;
+  EXPECT_THROW((void)Match(p1, p2, huge_komi), std::invalid_argument);
+}
+
 }  // namespace

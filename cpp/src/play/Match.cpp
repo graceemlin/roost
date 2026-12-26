@@ -69,33 +69,56 @@ std::string FormatSgfResult(const game::GameState& state, bool resigned) {
   return "RE[W+" + FormatSgfFloat(std::abs(score)) + "]";
 }
 
+bool IsBoundedFinite(const float value) {
+  return std::isfinite(value) && std::abs(value) <= game::kMaxConfigMagnitude;
+}
+
+std::pair<double, double> CouponCountBounds(const float min_top_coupon,
+                                            const float max_top_coupon,
+                                            const float snapped_step) {
+  const auto d_step = static_cast<double>(snapped_step);
+  const double lo_d = std::max(
+      1.0, std::ceil(static_cast<double>(min_top_coupon) / d_step - 1e-9));
+  const double hi_d =
+      std::min(static_cast<double>(game::kMaxCoupons),
+               std::floor(static_cast<double>(max_top_coupon) / d_step + 1e-9));
+  return {lo_d, hi_d};
+}
+
 void ValidateMatchConfig(const MatchConfig& cfg) {
-  if (!std::isfinite(cfg.komi)) {
-    throw std::invalid_argument("MatchConfig komi must be finite");
+  if (!IsBoundedFinite(cfg.komi)) {
+    throw std::invalid_argument(
+        "MatchConfig komi must be finite and within [-1e6, 1e6]");
   }
-  if (!std::isfinite(cfg.coupon_config.top_coupon) ||
+  if (!IsBoundedFinite(cfg.coupon_config.top_coupon) ||
       cfg.coupon_config.top_coupon < 0.0f ||
-      !std::isfinite(cfg.coupon_config.coupon_step) ||
+      !IsBoundedFinite(cfg.coupon_config.coupon_step) ||
       cfg.coupon_config.coupon_step < 0.0f ||
       cfg.coupon_config.num_coupons < 0 ||
       cfg.coupon_config.num_coupons > game::kMaxCoupons) {
     throw std::invalid_argument("MatchConfig has invalid CouponConfig");
+  }
+  for (const game::Action& opening_move : cfg.opening_moves) {
+    if (opening_move.get_type() == game::ActionType::kResign) {
+      throw std::invalid_argument(
+          "MatchConfig opening_moves cannot contain resign");
+    }
   }
   if (!std::isfinite(cfg.no_resign_pct) || cfg.no_resign_pct < 0.0f ||
       cfg.no_resign_pct > 1.0f) {
     throw std::invalid_argument("MatchConfig no_resign_pct must be in [0, 1]");
   }
   if (cfg.randomize_environment) {
-    if (!std::isfinite(cfg.min_komi) || !std::isfinite(cfg.max_komi) ||
+    if (!IsBoundedFinite(cfg.min_komi) || !IsBoundedFinite(cfg.max_komi) ||
         cfg.min_komi > cfg.max_komi) {
       throw std::invalid_argument("MatchConfig komi range is invalid");
     }
-    if (!std::isfinite(cfg.min_top_coupon) ||
-        !std::isfinite(cfg.max_top_coupon) || cfg.min_top_coupon < 0.0f ||
+    if (!IsBoundedFinite(cfg.min_top_coupon) ||
+        !IsBoundedFinite(cfg.max_top_coupon) || cfg.min_top_coupon < 0.0f ||
         cfg.min_top_coupon > cfg.max_top_coupon) {
       throw std::invalid_argument("MatchConfig top_coupon range is invalid");
     }
-    if (!std::isfinite(cfg.coupon_step) || cfg.coupon_step < 0.0f) {
+    if (!IsBoundedFinite(cfg.coupon_step) || cfg.coupon_step < 0.0f) {
       throw std::invalid_argument("MatchConfig coupon_step must be >= 0");
     }
     if (!std::isfinite(cfg.empty_stack_prob) || cfg.empty_stack_prob < 0.0f ||
@@ -103,15 +126,11 @@ void ValidateMatchConfig(const MatchConfig& cfg) {
       throw std::invalid_argument(
           "MatchConfig empty_stack_prob must be in [0, 1]");
     }
+    const float snapped_step = SnapForSgf(cfg.coupon_step);
     if (cfg.empty_stack_prob < 1.0f && cfg.max_top_coupon > 0.0f &&
-        cfg.coupon_step > 0.0f) {
-      const auto d_step = static_cast<double>(cfg.coupon_step);
-      const double lo_d = std::max(
-          1.0,
-          std::ceil(static_cast<double>(cfg.min_top_coupon) / d_step - 1e-9));
-      const double hi_d = std::min(
-          static_cast<double>(game::kMaxCoupons),
-          std::floor(static_cast<double>(cfg.max_top_coupon) / d_step + 1e-9));
+        snapped_step > 0.0f) {
+      const auto [lo_d, hi_d] = CouponCountBounds(
+          cfg.min_top_coupon, cfg.max_top_coupon, snapped_step);
       if (lo_d > hi_d) {
         throw std::invalid_argument(
             "MatchConfig has no valid coupon stack multiple in "
@@ -214,14 +233,8 @@ void Match::SampleEnvironment(float* komi, game::CouponConfig* coupon_config) {
   float top = 0.0f;
   int count = 0;
   if (step > 0.0f) {
-    const auto d_step = static_cast<double>(step);
-    const auto max_c = static_cast<double>(game::kMaxCoupons);
-    const double lo_d = std::max(
-        1.0,
-        std::ceil(static_cast<double>(config_.min_top_coupon) / d_step - 1e-9));
-    const double hi_d = std::min(
-        max_c, std::floor(static_cast<double>(config_.max_top_coupon) / d_step +
-                          1e-9));
+    const auto [lo_d, hi_d] =
+        CouponCountBounds(config_.min_top_coupon, config_.max_top_coupon, step);
     std::uniform_int_distribution<int> step_dist(static_cast<int>(lo_d),
                                                  static_cast<int>(hi_d));
     count = step_dist(gen_);

@@ -98,8 +98,12 @@ GameState::GameState(float komi, CouponConfig coupon_config,
                      const std::shared_ptr<Zobrist>& zobrist)
     : komi_(komi) {
   if (!std::isfinite(komi) || !std::isfinite(coupon_config.top_coupon) ||
-      !std::isfinite(coupon_config.coupon_step)) {
-    throw std::invalid_argument("komi and coupon values must be finite");
+      !std::isfinite(coupon_config.coupon_step) ||
+      std::abs(komi) > kMaxConfigMagnitude ||
+      coupon_config.top_coupon > kMaxConfigMagnitude ||
+      coupon_config.coupon_step > kMaxConfigMagnitude) {
+    throw std::invalid_argument(
+        "komi and coupon values must be finite and bounded");
   }
   if (coupon_config.num_coupons < 0 ||
       coupon_config.num_coupons > kMaxCoupons) {

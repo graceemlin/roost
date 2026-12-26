@@ -109,7 +109,7 @@ MCTSPlayer::MCTSPlayer(std::shared_ptr<Evaluator> evaluator, const int playouts,
                        const int pcr_small, const int pcr_big,
                        const float c_score, const bool score_only,
                        const int min_pass_stones, const float c_score_dynamic,
-                       const int num_search_threads)
+                       const int num_search_threads, const EarlyStop early_stop)
     : evaluator_(std::move(evaluator)),
       gen_(rd_()),
       playouts_(playouts),
@@ -121,7 +121,8 @@ MCTSPlayer::MCTSPlayer(std::shared_ptr<Evaluator> evaluator, const int playouts,
       score_only_(score_only),
       min_pass_stones_(min_pass_stones),
       c_score_dynamic_(c_score_dynamic),
-      num_search_threads_(num_search_threads) {
+      num_search_threads_(num_search_threads),
+      early_stop_(early_stop) {
   if (evaluator_ == nullptr) {
     throw std::invalid_argument("MCTSPlayer requires a non-null evaluator");
   }
@@ -191,8 +192,37 @@ std::span<const int> MCTSPlayer::GetSearchActions(
   return {scratch->data(), count};
 }
 
+bool MCTSPlayer::CanStopEarly(const MCTSNode& root,
+                              const std::span<const int> legal_actions,
+                              const int remaining_playouts) {
+  if (remaining_playouts <= 0) {
+    return true;
+  }
+  int best = 0;
+  int second_best = 0;
+  for (const int legal_idx : legal_actions) {
+    const int visits = root.visit_counts[legal_idx];
+    if (visits >= best) {
+      second_best = best;
+      best = visits;
+    } else if (visits > second_best) {
+      second_best = visits;
+    }
+  }
+  return static_cast<std::int64_t>(second_best) + remaining_playouts < best;
+}
+
 game::Action MCTSPlayer::get_move(game::GameState state,
                                   std::string* playout_log) {
+  const EarlyStop early_stop =
+      (eval_mode_ && early_stop_ == EarlyStop::kEnabled) ? EarlyStop::kEnabled
+                                                         : EarlyStop::kDisabled;
+  return GetMoveInternal(std::move(state), playout_log, early_stop);
+}
+
+game::Action MCTSPlayer::GetMoveInternal(game::GameState state,
+                                         std::string* const playout_log,
+                                         const EarlyStop early_stop) {
   if (state.done()) {
     throw std::logic_error("get_move called on finished game");
   }
@@ -233,18 +263,23 @@ game::Action MCTSPlayer::get_move(game::GameState state,
     }
     child_visit_budget = playouts_;
   }
+  std::array<int, game::kNumActions> action_scratch;
+  const std::span<const int> legal_actions =
+      GetSearchActions(state, &action_scratch);
+
   const int workers = std::min(num_search_threads_, child_visit_budget);
   if (workers <= 1) {
     for (int i = 0; i < child_visit_budget; ++i) {
       Visit(state);
+      if (early_stop == EarlyStop::kEnabled &&
+          CanStopEarly(root, legal_actions, child_visit_budget - i - 1)) {
+        break;
+      }
     }
   } else {
-    RunParallelPlayouts(state, child_visit_budget, workers);
+    RunParallelPlayouts(state, &root, legal_actions, child_visit_budget,
+                        workers, early_stop);
   }
-
-  std::array<int, game::kNumActions> action_scratch;
-  const std::span<const int> legal_actions =
-      GetSearchActions(state, &action_scratch);
 
   if (playout_log != nullptr) {
     if (log_playouts) {
@@ -319,11 +354,13 @@ AbstractPlayer::EvalResult MCTSPlayer::eval_state(game::GameState state,
                                                   std::string* playout_log) {
   MCTSPlayer scratch(evaluator_, playouts_, eval_mode_, use_pcr_, pcr_small_,
                      pcr_big_, c_score_, score_only_, min_pass_stones_,
-                     c_score_dynamic_, num_search_threads_);
+                     c_score_dynamic_, num_search_threads_,
+                     EarlyStop::kDisabled);
   // Copies map_ (O(tree size)) so eval_state matches genmove without mutating.
   scratch.map_ = map_;
   scratch.score_center_ = score_center_;
-  const game::Action best = scratch.get_move(state, playout_log);
+  const game::Action best =
+      scratch.GetMoveInternal(state, playout_log, EarlyStop::kDisabled);
   return {best, scratch.get_wr(state), scratch.get_score_mean(state)};
 }
 
@@ -556,11 +593,13 @@ MCTSPlayer::BackupResult MCTSPlayer::Visit(const game::GameState& state,
   return result;
 }
 
-void MCTSPlayer::RunParallelPlayouts(const game::GameState& root_state,
-                                     const int child_visit_budget,
-                                     const int workers) {
+void MCTSPlayer::RunParallelPlayouts(
+    const game::GameState& root_state, const MCTSNode* const root,
+    const std::span<const int> root_legal_actions, const int child_visit_budget,
+    const int workers, const EarlyStop early_stop) {
   std::vector<std::exception_ptr> errors(static_cast<std::size_t>(workers));
   std::atomic<int> next_playout{0};
+  int completed_playouts = 0;  // Guarded by tree_mutex_.
   std::atomic<bool> stop_requested{false};
   {
     std::vector<std::thread> threads;
@@ -569,11 +608,13 @@ void MCTSPlayer::RunParallelPlayouts(const game::GameState& root_state,
     try {
       for (int w = 0; w < workers; ++w) {
         threads.push_back(
-            std::thread([this, &root_state, child_visit_budget, &next_playout,
-                         &stop_requested, &errors, w]() {
+            std::thread([this, &root_state, root, root_legal_actions,
+                         child_visit_budget, early_stop, &next_playout,
+                         &completed_playouts, &stop_requested, &errors, w]() {
               try {
-                RunParallelWorker(root_state, child_visit_budget, &next_playout,
-                                  &stop_requested);
+                RunParallelWorker(root_state, root, root_legal_actions,
+                                  child_visit_budget, early_stop, &next_playout,
+                                  &completed_playouts, &stop_requested);
               } catch (...) {
                 errors[static_cast<std::size_t>(w)] = std::current_exception();
                 stop_requested.store(true, std::memory_order_relaxed);
@@ -592,10 +633,11 @@ void MCTSPlayer::RunParallelPlayouts(const game::GameState& root_state,
   }
 }
 
-void MCTSPlayer::RunParallelWorker(const game::GameState& root_state,
-                                   const int child_visit_budget,
-                                   std::atomic<int>* const next_playout,
-                                   std::atomic<bool>* const stop_requested) {
+void MCTSPlayer::RunParallelWorker(
+    const game::GameState& root_state, const MCTSNode* const root,
+    const std::span<const int> root_legal_actions, const int child_visit_budget,
+    const EarlyStop early_stop, std::atomic<int>* const next_playout,
+    int* const completed_playouts, std::atomic<bool>* const stop_requested) {
   class VirtualLossGuard {
    public:
     // Caller keeps mutex and path alive until this guard runs its destructor.
@@ -625,11 +667,19 @@ void MCTSPlayer::RunParallelWorker(const game::GameState& root_state,
 
   std::vector<PathStep> path;
   std::array<int, game::kNumActions> action_scratch;
-  auto finish_backup = [&path](const BackupResult& backup) {
+  auto finish_backup = [&path, root, root_legal_actions, child_visit_budget,
+                        early_stop, completed_playouts,
+                        stop_requested](const BackupResult& backup) {
     for (auto it = path.rbegin(); it != path.rend(); ++it) {
       --it->node->virtual_loss[it->action_idx];
       --it->node->node_virtual_loss;
       ApplyBackupStep(it->node, it->action_idx, backup);
+    }
+    ++(*completed_playouts);
+    if (early_stop == EarlyStop::kEnabled &&
+        CanStopEarly(*root, root_legal_actions,
+                     child_visit_budget - *completed_playouts)) {
+      stop_requested->store(true, std::memory_order_relaxed);
     }
   };
 

@@ -415,4 +415,80 @@ TEST(MctsVirtualLossTest, EvaluatorExceptionRollsBackVirtualLossAndRecovers) {
   EXPECT_EQ(player.total_virtual_loss(), 0);
 }
 
+TEST(MctsVirtualLossTest, EarlyStopStopsParallelWorkersCleanly) {
+  constexpr int kThreads = 4;
+  constexpr int kPlayouts = 60;
+  constexpr int kDominantMove = 4 * game::kBoardSize + 4;
+
+  class DominantParallelEvaluator : public Evaluator {
+   public:
+    Evaluation Evaluate(const game::GameState& state) override {
+      calls_.fetch_add(1);
+      if (state.get_num_turns() == 0) {
+        std::vector<float> policy(static_cast<std::size_t>(game::kNumActions),
+                                  0.0f);
+        policy[static_cast<std::size_t>(kDominantMove)] = 0.99f;
+        const float tail =
+            0.01f / static_cast<float>(game::kNumBoardPoints - 1);
+        for (int i = 0; i < game::kNumBoardPoints; ++i) {
+          if (i != kDominantMove) {
+            policy[static_cast<std::size_t>(i)] = tail;
+          }
+        }
+        return {std::move(policy), 0.2f, 0.0f};
+      }
+      const game::Color* const board = state.get_board(0);
+      const float win =
+          (board[kDominantMove] == game::Color::kBlack) ? 0.9f : -0.9f;
+      return {MakeUniformBoardPolicy(), win, 0.0f};
+    }
+
+    [[nodiscard]] int calls() const { return calls_.load(); }
+
+   private:
+    std::atomic<int> calls_{0};
+  };
+
+  const game::GameState root(7.5f);
+
+  // EarlyStop::kEnabled stops parallel workers early even when logging visits.
+  auto early_eval = std::make_shared<DominantParallelEvaluator>();
+  MCTSPlayer early_player(early_eval, kPlayouts, /*eval_mode=*/true,
+                          /*use_pcr=*/false, 0, 0, kDefaultScoreUtilityWeight,
+                          /*score_only=*/false, /*min_pass_stones=*/0,
+                          kDefaultDynamicScoreUtilityWeight, kThreads,
+                          MCTSPlayer::EarlyStop::kEnabled);
+  std::string early_log;
+  const game::Action early_move = early_player.get_move(root, &early_log);
+  EXPECT_EQ(early_move.get_index(), kDominantMove);
+  EXPECT_LT(early_eval->calls(), 48);
+  EXPECT_LT(SumLoggedVisits(early_log), kPlayouts);
+  EXPECT_EQ(early_player.total_virtual_loss(), 0);
+
+  // Default (EarlyStop::kDisabled) runs the full budget.
+  auto full_eval = std::make_shared<DominantParallelEvaluator>();
+  MCTSPlayer full_player(full_eval, kPlayouts, /*eval_mode=*/true,
+                         /*use_pcr=*/false, 0, 0, kDefaultScoreUtilityWeight,
+                         /*score_only=*/false, /*min_pass_stones=*/0,
+                         kDefaultDynamicScoreUtilityWeight, kThreads);
+  std::string full_log;
+  const game::Action full_move = full_player.get_move(root, &full_log);
+  EXPECT_EQ(full_move.get_index(), kDominantMove);
+  EXPECT_EQ(SumLoggedVisits(full_log), kPlayouts);
+  EXPECT_EQ(full_player.total_virtual_loss(), 0);
+
+  // eval_state runs the full budget even when EarlyStop::kEnabled is set.
+  auto eval_state_eval = std::make_shared<DominantParallelEvaluator>();
+  MCTSPlayer eval_state_player(
+      eval_state_eval, kPlayouts, /*eval_mode=*/true, /*use_pcr=*/false, 0, 0,
+      kDefaultScoreUtilityWeight, /*score_only=*/false, /*min_pass_stones=*/0,
+      kDefaultDynamicScoreUtilityWeight, kThreads,
+      MCTSPlayer::EarlyStop::kEnabled);
+  const AbstractPlayer::EvalResult eval_res =
+      eval_state_player.eval_state(root, nullptr);
+  EXPECT_EQ(eval_res.best_move.get_index(), kDominantMove);
+  EXPECT_GE(eval_state_eval->calls(), kPlayouts + 1);
+  EXPECT_EQ(eval_state_player.total_virtual_loss(), 0);
+}
+
 }  // namespace

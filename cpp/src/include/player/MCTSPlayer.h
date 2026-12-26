@@ -93,6 +93,8 @@ class MCTSPlayer : public AbstractPlayer {
       const game::GameState&& state,
       std::array<int, game::kNumActions>* scratch) const = delete;
 
+  enum class EarlyStop { kDisabled, kEnabled };
+
   // Requires an Evaluator safe for concurrent Evaluate() calls when
   // num_search_threads > 1.
   explicit MCTSPlayer(std::shared_ptr<Evaluator> evaluator, int playouts = 250,
@@ -100,7 +102,8 @@ class MCTSPlayer : public AbstractPlayer {
                       int pcr_small = 0, int pcr_big = 0,
                       float c_score = kDefaultScoreUtilityWeight,
                       bool score_only = false, int min_pass_stones = 0,
-                      float c_score_dynamic = 0.0f, int num_search_threads = 1);
+                      float c_score_dynamic = 0.0f, int num_search_threads = 1,
+                      EarlyStop early_stop = EarlyStop::kDisabled);
 
   MCTSPlayer(const MCTSPlayer&) = delete;
   MCTSPlayer& operator=(const MCTSPlayer&) = delete;
@@ -130,6 +133,9 @@ class MCTSPlayer : public AbstractPlayer {
     int action_idx = -1;
   };
 
+  static bool CanStopEarly(const MCTSNode& root,
+                           std::span<const int> legal_actions,
+                           int remaining_playouts);
   static float ComputeUtility(float win_value, float total_score_points,
                               float c_score, bool score_only = false);
   static MCTSNode BuildExpandedNode(const game::GameState& state,
@@ -144,11 +150,20 @@ class MCTSPlayer : public AbstractPlayer {
                                  const MCTSNode& node,
                                  std::span<const int> legal_actions,
                                  int depth) const;
+  game::Action GetMoveInternal(game::GameState state, std::string* playout_log,
+                               EarlyStop early_stop);
   BackupResult Visit(const game::GameState& state, int depth = 0);
   void RunParallelPlayouts(const game::GameState& root_state,
-                           int child_visit_budget, int workers);
+                           const MCTSNode* root,
+                           std::span<const int> root_legal_actions,
+                           int child_visit_budget, int workers,
+                           EarlyStop early_stop);
   void RunParallelWorker(const game::GameState& root_state,
-                         int child_visit_budget, std::atomic<int>* next_playout,
+                         const MCTSNode* root,
+                         std::span<const int> root_legal_actions,
+                         int child_visit_budget, EarlyStop early_stop,
+                         std::atomic<int>* next_playout,
+                         int* completed_playouts,
                          std::atomic<bool>* stop_requested);
   void ApplyDirichletNoise(const game::GameState& state);
 
@@ -167,6 +182,7 @@ class MCTSPlayer : public AbstractPlayer {
   int min_pass_stones_;
   float c_score_dynamic_;
   int num_search_threads_;
+  EarlyStop early_stop_ = EarlyStop::kDisabled;
   // Root expected score (points, Black view) frozen at the start of each
   // get_move search; the center of the dynamic score utility.
   float score_center_ = 0.0f;

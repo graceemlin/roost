@@ -345,12 +345,14 @@ std::optional<int> TestStrength(const std::string& model1_file,
         model1_eval, playouts, /*eval_mode=*/true, /*use_pcr=*/false,
         /*pcr_small=*/0, /*pcr_big=*/0, kDefaultScoreUtilityWeight,
         /*score_only=*/false, /*min_pass_stones=*/0,
-        kDefaultDynamicScoreUtilityWeight);
+        kDefaultDynamicScoreUtilityWeight, /*num_search_threads=*/1,
+        MCTSPlayer::EarlyStop::kEnabled);
     std::shared_ptr<AbstractPlayer> player2 = std::make_shared<MCTSPlayer>(
         model2_eval, playouts, /*eval_mode=*/true, /*use_pcr=*/false,
         /*pcr_small=*/0, /*pcr_big=*/0, kDefaultScoreUtilityWeight,
         /*score_only=*/false, /*min_pass_stones=*/0,
-        kDefaultDynamicScoreUtilityWeight);
+        kDefaultDynamicScoreUtilityWeight, /*num_search_threads=*/1,
+        MCTSPlayer::EarlyStop::kEnabled);
     for (int i = tid;
          i < games && !stop_requested.load(std::memory_order_relaxed);
          i += num_threads) {
@@ -387,7 +389,8 @@ void RunGtp(const std::string& model_file, const int playouts,
   std::shared_ptr<AbstractPlayer> engine = std::make_shared<MCTSPlayer>(
       eval, playouts, /*eval_mode=*/true, /*use_pcr=*/false, /*pcr_small=*/0,
       /*pcr_big=*/0, c_score, score_only, /*min_pass_stones=*/0,
-      kDefaultDynamicScoreUtilityWeight, num_threads);
+      kDefaultDynamicScoreUtilityWeight, num_threads,
+      MCTSPlayer::EarlyStop::kEnabled);
   GTP gtp_runner(engine);
   gtp_runner.run();
 }

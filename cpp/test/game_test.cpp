@@ -3019,4 +3019,111 @@ TEST(GameTest, MctsEarlyStopTriggersWhenEnabledAndRespectsGuards) {
   EXPECT_EQ(state_eval->calls(), kPlayouts + 1);
 }
 
+TEST(GameTest, GtpUndoAndSetPlayoutsCommands) {
+  auto eval = std::make_shared<UniformEvaluator>();
+  auto engine = std::make_shared<MCTSPlayer>(eval, /*playouts=*/8,
+                                             /*eval_mode=*/true);
+  EXPECT_THROW(engine->set_playouts(0), std::invalid_argument);
+  EXPECT_THROW(engine->set_playouts(-3), std::invalid_argument);
+
+  GTP gtp(engine);
+  std::istringstream in(
+      "known_command undo\n"
+      "known_command set_playouts\n"
+      "list_commands\n"
+      "undo\n"
+      "undo extra\n"
+      "set_coupons 6.0 0.5 4\n"
+      "play b e5\n"
+      "play w coupon\n"
+      "show_coupons\n"
+      "undo\n"
+      "show_coupons\n"
+      "showboard\n"
+      "play w resign\n"
+      "undo\n"
+      "undo\n"
+      "undo\n"
+      "set_playouts\n"
+      "set_playouts 0\n"
+      "set_playouts -4\n"
+      "set_playouts abc\n"
+      "set_playouts 15\n"
+      "genmove b\n"
+      "quit\n");
+  std::ostringstream out;
+  std::ostringstream err;
+  gtp.run(in, out, err);
+
+  const std::string output = out.str();
+  std::vector<std::string> responses;
+  std::size_t start = 0;
+  while (start < output.size()) {
+    const std::size_t pos = output.find("\n\n", start);
+    if (pos == std::string::npos) {
+      break;
+    }
+    responses.push_back(output.substr(start, pos - start));
+    start = pos + 2;
+  }
+  ASSERT_EQ(responses.size(), 23U);
+  EXPECT_EQ(responses[0], "= true");
+  EXPECT_EQ(responses[1], "= true");
+  EXPECT_NE(responses[2].find("\nundo\n"), std::string::npos);
+  EXPECT_NE(responses[2].find("\nset_playouts\n"), std::string::npos);
+  EXPECT_EQ(responses[3], "? cannot undo");
+  EXPECT_EQ(responses[4], "? undo takes no arguments");
+  EXPECT_EQ(responses[5], "=");
+  EXPECT_EQ(responses[6], "=");
+  EXPECT_EQ(responses[7], "=");
+  EXPECT_EQ(responses[8], "= top 5.5 step 0.5 remaining 3 diff -6");
+  // Undo coupon restores stack and diff.
+  EXPECT_EQ(responses[9], "=");
+  EXPECT_EQ(responses[10], "= top 6 step 0.5 remaining 4 diff 0");
+  EXPECT_NE(responses[11].find("Turn:      White (O)"), std::string::npos);
+  EXPECT_NE(responses[11].find("Last move: B E5"), std::string::npos);
+  // Undo after resign restores live game, then undo back to empty history.
+  EXPECT_EQ(responses[12], "=");
+  EXPECT_EQ(responses[13], "=");
+  EXPECT_EQ(responses[14], "=");
+  EXPECT_EQ(responses[15], "? cannot undo");
+  // Invalid and valid set_playouts commands.
+  EXPECT_EQ(responses[16], "? invalid playouts");
+  EXPECT_EQ(responses[17], "? invalid playouts");
+  EXPECT_EQ(responses[18], "? invalid playouts");
+  EXPECT_EQ(responses[19], "? invalid playouts");
+  EXPECT_EQ(responses[20], "=");
+  EXPECT_EQ(responses[21].rfind("= ", 0), 0U);
+  EXPECT_EQ(responses[22], "=");
+
+  // Confirm genmove ran 15 playouts after set_playouts 15.
+  const std::string err_text = err.str();
+  const std::size_t open = err_text.find("C[");
+  const std::size_t close = err_text.find(']', open);
+  ASSERT_NE(open, std::string::npos);
+  ASSERT_NE(close, std::string::npos);
+  int logged_visits = 0;
+  std::istringstream ss(err_text.substr(open + 2, close - open - 2));
+  std::string token;
+  while (std::getline(ss, token, ',')) {
+    int idx = -1;
+    int count = 0;
+    std::istringstream pair_ss(token);
+    if (pair_ss >> idx >> count) {
+      logged_visits += count;
+    }
+  }
+  EXPECT_EQ(logged_visits, 15);
+
+  // Engines that do not override set_playouts return a GTP error.
+  auto random_engine = std::make_shared<RandomPlayer>();
+  GTP random_gtp(random_engine);
+  std::istringstream rand_in("set_playouts 10\nquit\n");
+  std::ostringstream rand_out;
+  std::ostringstream rand_err;
+  random_gtp.run(rand_in, rand_out, rand_err);
+  EXPECT_NE(rand_out.str().find("? set_playouts is not supported\n\n"),
+            std::string::npos);
+}
+
 }  // namespace

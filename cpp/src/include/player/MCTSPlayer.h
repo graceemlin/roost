@@ -118,6 +118,7 @@ class MCTSPlayer : public AbstractPlayer {
   float get_wr(game::GameState state) override;
   float get_score_mean(game::GameState state) override;
   void reset() override;
+  void set_playouts(int playouts) override;
   double get_eval_time() override;
   // Returns the sum of absolute virtual-loss counters across cached nodes.
   [[nodiscard]] int total_virtual_loss() const;

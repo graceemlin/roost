@@ -382,6 +382,13 @@ float MCTSPlayer::get_score_mean(game::GameState state) {
 
 void MCTSPlayer::reset() { map_.clear(); }
 
+void MCTSPlayer::set_playouts(int playouts) {
+  if (playouts < 1) {
+    throw std::invalid_argument("playouts must be >= 1");
+  }
+  playouts_ = playouts;
+}
+
 double MCTSPlayer::get_eval_time() { return eval_time_; }
 
 int MCTSPlayer::total_virtual_loss() const {

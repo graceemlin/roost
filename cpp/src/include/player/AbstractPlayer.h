@@ -1,6 +1,7 @@
 #ifndef ROOST_PLAYER_ABSTRACTPLAYER_H_
 #define ROOST_PLAYER_ABSTRACTPLAYER_H_
 
+#include <stdexcept>
 #include <string>
 #include <utility>
 
@@ -32,6 +33,9 @@ class AbstractPlayer {
     return {best, get_wr(state), get_score_mean(state)};
   }
   virtual void reset() {}
+  virtual void set_playouts(int /*playouts*/) {
+    throw std::logic_error("set_playouts is not supported");
+  }
 };
 
 #endif  // ROOST_PLAYER_ABSTRACTPLAYER_H_

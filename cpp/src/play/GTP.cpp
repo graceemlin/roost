@@ -31,8 +31,8 @@ const std::vector<std::string>& SupportedCommands() {
       "boardsize",     "clear_board", "eval_state",    "final_score",
       "genmove",       "kgs-chat",    "known_command", "komi",
       "list_commands", "name",        "play",          "protocol_version",
-      "quit",          "set_coupons", "show_coupons",  "showboard",
-      "version",
+      "quit",          "set_coupons", "set_playouts",  "show_coupons",
+      "showboard",     "undo",        "version",
   };
   return kCommands;
 }
@@ -479,6 +479,38 @@ void GTP::run(std::istream& in, std::ostream& out, std::ostream& err) {
           continue;
         }
         configured_coupons = next_cfg;
+        state = std::move(rebuilt);
+        engine_->reset();
+        last_wr = 0.5f;
+        last_score_mean = 0.0f;
+        has_eval = false;
+        WriteOk(out, cmd_id);
+      } else if (cmd == "set_playouts") {
+        int new_playouts = 0;
+        if (nargs != 1 || !ParseStrictInt(tokens[idx + 1], &new_playouts) ||
+            new_playouts < 1) {
+          WriteErr(out, cmd_id, "invalid playouts");
+          continue;
+        }
+        engine_->set_playouts(new_playouts);
+        WriteOk(out, cmd_id);
+      } else if (cmd == "undo") {
+        if (nargs != 0) {
+          WriteErr(out, cmd_id, "undo takes no arguments");
+          continue;
+        }
+        if (history.empty()) {
+          WriteErr(out, cmd_id, "cannot undo");
+          continue;
+        }
+        std::vector<game::Action> trimmed(history.begin(), history.end() - 1);
+        game::GameState rebuilt;
+        if (!RebuildState(configured_komi, configured_coupons, trimmed,
+                          &rebuilt)) {
+          WriteErr(out, cmd_id, "cannot undo");
+          continue;
+        }
+        history = std::move(trimmed);
         state = std::move(rebuilt);
         engine_->reset();
         last_wr = 0.5f;

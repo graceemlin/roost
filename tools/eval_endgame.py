@@ -431,13 +431,34 @@ def solve_exact_thermograph(
     return result, len(memo)
 
 
+def load_checkpoint_model(checkpoint_path: pathlib.Path) -> Any:
+    """Loads a ``.pth`` checkpoint with ``weights_only=True`` and arch info."""
+    if not checkpoint_path.exists():
+        raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
+    import torch  # noqa: PLC0415
+
+    import net  # noqa: PLC0415
+
+    state_dict = torch.load(
+        checkpoint_path, map_location="cpu", weights_only=True
+    )
+    if not isinstance(state_dict, dict):
+        raise ValueError(f"Expected a state-dict mapping in {checkpoint_path}.")
+    arch, channels, num_blocks = net.infer_arch_spec(state_dict)
+    model = net.build_net(arch, macros.BOARD_SIZE, channels, num_blocks)
+    model.load_state_dict(state_dict)
+    model.eval()
+    return model
+
+
 def probe_mcts_thermograph(
     pos: EndgamePosition,
     moves: list[tuple[str, str]],
     playouts: int = DEFAULT_MCTS_PLAYOUTS,
     step: float = DEFAULT_STEP,
+    model: Any | None = None,
 ) -> probe_temp.ThermographResult:
-    """Sweeps ``pos`` with deterministic score-only MCTS and generic eval."""
+    """Sweeps ``pos`` with score-only MCTS using generic or checkpoint eval."""
     eye_set = frozenset(pos.eyes)
 
     def _generic_area_eval(state: game.Game) -> tuple[Any, float, float]:
@@ -457,8 +478,21 @@ def probe_mcts_thermograph(
         area = state.score() - (state.coupon_score_diff - state.komi)
         return priors, 0.0, (area + rem_stack) / macros.SCORE_SCALE
 
+    def _model_eval(state: game.Game) -> tuple[Any, float, float]:
+        priors, win_val, score_val = nn_player.evaluate(state, model)
+        if state.done:
+            return priors, win_val, score_val
+        masked = np.array(priors, dtype=np.float32, copy=True)
+        for eye_r, eye_c in eye_set:
+            masked[eye_r * macros.BOARD_SIZE + eye_c] = 0.0
+        total = float(masked.sum())
+        if total > 0.0:
+            masked /= np.float32(total)
+        return masked, win_val, score_val
+
+    leaf_eval = _model_eval if model is not None else _generic_area_eval
     client = probe_temp.PythonMctsProbeClient(
-        _generic_area_eval, playouts=playouts, c_score=0.15, score_only=True
+        leaf_eval, playouts=playouts, c_score=0.15, score_only=True
     )
     return probe_temp.sweep_thermograph(
         client.evaluate,
@@ -476,6 +510,7 @@ def evaluate_suite(
     run_mcts: bool = True,
     mcts_playouts: int = DEFAULT_MCTS_PLAYOUTS,
     require_oracle: bool = False,
+    checkpoint: pathlib.Path | None = None,
 ) -> list[PositionReport]:
     """Runs exact solver, optional MCTS probe, and C++ oracle check."""
     oracle_bin = find_oracle_binary()
@@ -483,6 +518,16 @@ def evaluate_suite(
         raise FileNotFoundError(
             "roost_oracle binary not found; build target core_unit_tests first."
         )
+    if checkpoint is not None and not run_mcts:
+        print(
+            "warning: --checkpoint is ignored when --skip-mcts is set.",
+            file=sys.stderr,
+        )
+    model = (
+        load_checkpoint_model(checkpoint)
+        if checkpoint is not None and run_mcts
+        else None
+    )
     reports: list[PositionReport] = []
     for pos in positions:
         py_state, moves = build_setup_moves(pos.grid, pos.komi)
@@ -503,7 +548,7 @@ def evaluate_suite(
         if run_mcts:
             tm0 = time.monotonic()
             m_res = probe_mcts_thermograph(
-                pos, moves, playouts=mcts_playouts, step=step
+                pos, moves, playouts=mcts_playouts, step=step, model=model
             )
             mcts_sec = time.monotonic() - tm0
             mcts_t_est = m_res.estimated_temperature
@@ -648,8 +693,8 @@ def format_markdown(
     return "\n".join(lines)
 
 
-def main(argv: list[str] | None = None) -> None:
-    """CLI entry point for the exact 9x9 Environmental Go endgame benchmark."""
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Builds the CLI argument parser for ``tools/eval_endgame.py``."""
     parser = argparse.ArgumentParser(
         description="Run exact 9x9 Environmental Go thermograph benchmarks."
     )
@@ -664,6 +709,11 @@ def main(argv: list[str] | None = None) -> None:
         type=int,
         default=DEFAULT_MCTS_PLAYOUTS,
         help="Score-only MCTS playouts per probe point (default 160).",
+    )
+    parser.add_argument(
+        "--checkpoint",
+        default=None,
+        help="Optional .pth checkpoint for NN-backed MCTS probing.",
     )
     parser.add_argument(
         "--skip-mcts",
@@ -691,13 +741,23 @@ def main(argv: list[str] | None = None) -> None:
         dest="as_json",
         help="Print machine-readable JSON output.",
     )
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    """CLI entry point for the exact 9x9 Environmental Go endgame benchmark."""
+    args = build_arg_parser().parse_args(argv)
 
     reports = evaluate_suite(
         step=args.step,
         run_mcts=not args.skip_mcts,
         mcts_playouts=args.playouts,
         require_oracle=args.require_oracle,
+        checkpoint=(
+            pathlib.Path(args.checkpoint)
+            if args.checkpoint is not None
+            else None
+        ),
     )
     if args.check:
         check_reports(

@@ -52,10 +52,16 @@ DEFAULT_SAMPLES_PER_EPOCH: int = 500
 DEFAULT_LR: float = 1e-4
 DEFAULT_WEIGHT_DECAY: float = 1e-4
 DEFAULT_LAMBDA_SCORE: float = 0.5
+DEFAULT_LAMBDA_OWNERSHIP: float = 0.15
+DEFAULT_ARCH: str = "v1"
 DEFAULT_CHANNELS: int = 64
 DEFAULT_NUM_BLOCKS: int = 5
 DEFAULT_MAX_GRAD_NORM: float = 1.0
 DEFAULT_ONNX_OPSET: int = 17
+# Keep fallback VALID_ARCHES in sync with net.py and tools/train_loop.py.
+VALID_ARCHES: tuple[str, ...] = (
+    net.VALID_ARCHES if net is not None else ("v1", "v2")
+)
 _NUM_DIHEDRAL_SYMMETRIES: int = 8
 _MAX_GPU_RESIDENT_BYTES: int = 2 * 1024 * 1024 * 1024
 _SHARD_GEN_RE = re.compile(r"gen_(\d+)\.npy")
@@ -137,6 +143,24 @@ def apply_batch_dihedral(
     return aug_states, aug_policies
 
 
+def apply_batch_ownership_dihedral(
+    ownership: Any,
+    sym_indices: Any,
+    board_perms: Any,
+) -> Any:
+    """Applies per-sample D4 symmetries to batched ``[B, H, W]`` ownership."""
+    if torch is None:
+        raise ImportError("PyTorch is required for dihedral augmentation.")
+    batch_size, height, width = ownership.shape
+    board_area = height * width
+    syms = sym_indices.to(device=ownership.device, dtype=torch.long)
+    return (
+        ownership.reshape(batch_size, board_area)
+        .gather(1, board_perms[syms])
+        .reshape(batch_size, height, width)
+    )
+
+
 @dataclasses.dataclass
 class TrainConfig:
     """Hyperparameters and paths for dual-head Environmental Go training."""
@@ -152,6 +176,8 @@ class TrainConfig:
     lr: float = DEFAULT_LR
     weight_decay: float = DEFAULT_WEIGHT_DECAY
     lambda_score: float = DEFAULT_LAMBDA_SCORE
+    lambda_ownership: float = DEFAULT_LAMBDA_OWNERSHIP
+    arch: str = DEFAULT_ARCH
     channels: int = DEFAULT_CHANNELS
     num_blocks: int = DEFAULT_NUM_BLOCKS
     log_dir: str | None = "runs/envgo"
@@ -701,6 +727,67 @@ def _accumulate_tensor(acc: Any | None, tensor: Any) -> Any:
     return detached if acc is None else acc + detached
 
 
+def _prepare_train_batch(
+    batch: tuple[Any, ...],
+    target_device: Any,
+    use_aux: bool,
+    augment: bool,
+    aug_tables: tuple[Any, Any] | None,
+) -> tuple[Any, Any, Any, Any, Any | None]:
+    """Moves one training batch to device and applies optional D4 symmetry."""
+    raw_state, raw_policy, raw_win, raw_score = batch[:4]
+    raw_own = batch[4] if len(batch) > 4 else None
+    state = raw_state.to(target_device)
+    policy_target = raw_policy.to(target_device)
+    own_target = (
+        raw_own.to(target_device) if use_aux and raw_own is not None else None
+    )
+    if augment:
+        syms = torch.randint(
+            0,
+            _NUM_DIHEDRAL_SYMMETRIES,
+            (state.shape[0],),
+            device=target_device,
+        )
+        state, policy_target = apply_batch_dihedral(
+            state, policy_target, sym_indices=syms, tables=aug_tables
+        )
+        if own_target is not None:
+            perms = (
+                aug_tables[0]
+                if aug_tables is not None
+                else _dihedral_tables(target_device)[0]
+            )
+            own_target = apply_batch_ownership_dihedral(own_target, syms, perms)
+    return (
+        state,
+        policy_target,
+        raw_win.to(target_device),
+        raw_score.to(target_device),
+        own_target,
+    )
+
+
+def _optimizer_step(
+    loss: Any, model: Any, optimizer: Any, scaler: Any | None
+) -> None:
+    """Runs backward, gradient clipping, and one optimizer step."""
+    if scaler is not None:
+        scaler.scale(loss).backward()
+        scaler.unscale_(optimizer)
+        torch.nn.utils.clip_grad_norm_(
+            model.parameters(), DEFAULT_MAX_GRAD_NORM
+        )
+        scaler.step(optimizer)
+        scaler.update()
+    else:
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(
+            model.parameters(), DEFAULT_MAX_GRAD_NORM
+        )
+        optimizer.step()
+
+
 def _run_train_epoch(
     trainset: Any,
     model: Any,
@@ -720,45 +807,48 @@ def _run_train_epoch(
     bad_loss = torch.zeros((), dtype=torch.bool, device=target_device)
     steps = 0
     max_passes = _NUM_DIHEDRAL_SYMMETRIES if augment else 1
+    use_aux = hasattr(model, "forward_with_aux")
     batches = _iter_train_batches(trainset, max_passes, samples_per_epoch)
     for batch in _progress(batches):
-        raw_state, raw_policy, raw_win, raw_score = batch[:4]
-        state = raw_state.to(target_device)
-        policy_target = raw_policy.to(target_device)
-        if augment:
-            state, policy_target = apply_batch_dihedral(
-                state, policy_target, tables=aug_tables
+        state, policy_target, win_target, score_target, own_target = (
+            _prepare_train_batch(
+                batch, target_device, use_aux, augment, aug_tables
             )
-        win_target = raw_win.to(target_device)
-        score_target = raw_score.to(target_device)
+        )
         optimizer.zero_grad()
         with _autocast_context(amp_dtype):
-            pred_policy, pred_win, pred_score = model(state)
-            loss = loss_fn(
-                pred_policy,
-                policy_target,
-                pred_win,
-                win_target,
-                pred_score,
-                score_target,
-            )
+            if own_target is not None:
+                pred_policy, pred_win, pred_score, pred_own = (
+                    model.forward_with_aux(state)
+                )
+                own_mask = (
+                    own_target[:, 0, 0] != generate_data.OWNERSHIP_UNKNOWN
+                )
+                loss = loss_fn(
+                    pred_policy,
+                    policy_target,
+                    pred_win,
+                    win_target,
+                    pred_score,
+                    score_target,
+                    y_ownership=pred_own,
+                    ownership=own_target.to(torch.float32),
+                    ownership_mask=own_mask,
+                )
+            else:
+                pred_policy, pred_win, pred_score = model(state)
+                loss = loss_fn(
+                    pred_policy,
+                    policy_target,
+                    pred_win,
+                    win_target,
+                    pred_score,
+                    score_target,
+                )
         bad_loss = bad_loss | (~torch.isfinite(loss.detach()).all())
         loss_sum = _accumulate_tensor(loss_sum, loss)
         steps += 1
-        if scaler is not None:
-            scaler.scale(loss).backward()
-            scaler.unscale_(optimizer)
-            torch.nn.utils.clip_grad_norm_(
-                model.parameters(), DEFAULT_MAX_GRAD_NORM
-            )
-            scaler.step(optimizer)
-            scaler.update()
-        else:
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(
-                model.parameters(), DEFAULT_MAX_GRAD_NORM
-            )
-            optimizer.step()
+        _optimizer_step(loss, model, optimizer, scaler)
     if bool(bad_loss):
         raise ValueError(f"Non-finite training loss at epoch {epoch}.")
     if steps < samples_per_epoch:
@@ -934,6 +1024,33 @@ def _log_scalar(logger: Any, tag: str, value: float, step: int) -> None:
         logger.add_scalar(tag, value, step)
 
 
+def _eval_val_batch(
+    batch: tuple[Any, ...],
+    model: Any,
+    loss_fn: Any,
+    target_device: Any,
+    amp_dtype: Any | None,
+    lambda_score: float,
+) -> tuple[Any, Any, Any, Any]:
+    """Evaluates one validation mini-batch and returns component losses."""
+    state, policy_target, win_target, score_target = batch[:4]
+    state = state.to(target_device)
+    policy_target = policy_target.to(target_device)
+    win_target = win_target.to(target_device)
+    score_target = score_target.to(target_device)
+    with _autocast_context(amp_dtype):
+        pred_policy, pred_win, pred_score = model(state)
+        policy_loss = loss_fn.cross_entropy_loss(pred_policy, policy_target)
+        win_loss = loss_fn.mse_loss(
+            pred_win.reshape(-1), win_target.reshape(-1)
+        )
+        score_loss = loss_fn.score_loss(
+            pred_score.reshape(-1), score_target.reshape(-1)
+        )
+        loss = policy_loss + win_loss + score_loss * lambda_score
+    return loss, policy_loss, win_loss, score_loss
+
+
 def val(
     valset: Any,
     model: Any,
@@ -981,23 +1098,9 @@ def val(
                 batch = next(iterator)
             except StopIteration:
                 break
-            state, policy_target, win_target, score_target = batch[:4]
-            state = state.to(target_device)
-            policy_target = policy_target.to(target_device)
-            win_target = win_target.to(target_device)
-            score_target = score_target.to(target_device)
-            with _autocast_context(amp_dtype):
-                pred_policy, pred_win, pred_score = model(state)
-                policy_loss = loss_fn.cross_entropy_loss(
-                    pred_policy, policy_target
-                )
-                win_loss = loss_fn.mse_loss(
-                    pred_win.reshape(-1), win_target.reshape(-1)
-                )
-                score_loss = loss_fn.score_loss(
-                    pred_score.reshape(-1), score_target.reshape(-1)
-                )
-                loss = policy_loss + win_loss + score_loss * lambda_score
+            loss, policy_loss, win_loss, score_loss = _eval_val_batch(
+                batch, model, loss_fn, target_device, amp_dtype, lambda_score
+            )
             loss_sum = _accumulate_tensor(loss_sum, loss)
             policy_sum = _accumulate_tensor(policy_sum, policy_loss)
             win_sum = _accumulate_tensor(win_sum, win_loss)
@@ -1163,6 +1266,16 @@ def build_optimizer(
     return torch.optim.SGD(param_groups, lr=lr, momentum=momentum)
 
 
+def _validate_lambda_ownership(lambda_ownership: float) -> float:
+    """Checks that ``lambda_ownership`` is finite and non-negative."""
+    if not math.isfinite(lambda_ownership) or lambda_ownership < 0.0:
+        raise ValueError(
+            "lambda_ownership must be finite and >= 0.0, "
+            f"got {lambda_ownership}."
+        )
+    return lambda_ownership
+
+
 def start_train(config: TrainConfig) -> None:
     """Loads datasets, initializes ``net.Net``, and runs training.
 
@@ -1173,8 +1286,10 @@ def start_train(config: TrainConfig) -> None:
         ImportError: If PyTorch is missing, or ``onnx`` is missing with
             ``config.export_onnx``.
         FileNotFoundError: If ``config.checkpoint`` is specified but missing.
-        ValueError: If training or requested validation examples are empty.
+        ValueError: If training or requested validation examples are empty, or
+            if ``config.lambda_ownership`` is negative or non-finite.
     """
+    _validate_lambda_ownership(config.lambda_ownership)
     if torch is None or net is None:
         raise ImportError("PyTorch is required to run training.")
     if config.export_onnx and importlib.util.find_spec("onnx") is None:
@@ -1215,7 +1330,9 @@ def start_train(config: TrainConfig) -> None:
         shuffle=False,
         device=device,
     )
-    model = net.Net(macros.BOARD_SIZE, config.channels, config.num_blocks)
+    model = net.build_net(
+        config.arch, macros.BOARD_SIZE, config.channels, config.num_blocks
+    )
     if config.checkpoint is not None:
         if not os.path.exists(config.checkpoint):
             raise FileNotFoundError(
@@ -1226,7 +1343,10 @@ def start_train(config: TrainConfig) -> None:
         )
         model.load_state_dict(state_dict)
     model = model.to(device)
-    loss_fn = net.AlphaLoss(lambda_score=config.lambda_score)
+    loss_fn = net.AlphaLoss(
+        lambda_score=config.lambda_score,
+        lambda_ownership=config.lambda_ownership,
+    )
     optimizer = build_optimizer(
         model,
         lr=config.lr,
@@ -1296,6 +1416,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--lambda-score", type=float, default=DEFAULT_LAMBDA_SCORE
     )
+    parser.add_argument(
+        "--lambda-ownership",
+        type=float,
+        default=DEFAULT_LAMBDA_OWNERSHIP,
+        help="Weight on auxiliary ownership MSE loss when targets exist.",
+    )
+    parser.add_argument(
+        "--arch",
+        choices=VALID_ARCHES,
+        default=DEFAULT_ARCH,
+        help="Model architecture version (v1 or v2).",
+    )
     parser.add_argument("--channels", type=int, default=DEFAULT_CHANNELS)
     parser.add_argument("--num-blocks", type=int, default=DEFAULT_NUM_BLOCKS)
     parser.add_argument("--log-dir", default="runs/envgo")
@@ -1327,6 +1459,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     """Parses CLI flags and launches dual-head training."""
     args = build_arg_parser().parse_args(argv)
+    try:
+        _validate_lambda_ownership(args.lambda_ownership)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     config = TrainConfig(
         data_dir=args.data_dir,
         save_name=args.save_name,
@@ -1339,6 +1475,8 @@ def main(argv: list[str] | None = None) -> None:
         lr=args.lr,
         weight_decay=args.weight_decay,
         lambda_score=args.lambda_score,
+        lambda_ownership=args.lambda_ownership,
+        arch=args.arch,
         channels=args.channels,
         num_blocks=args.num_blocks,
         log_dir=args.log_dir,

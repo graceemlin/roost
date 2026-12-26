@@ -6,6 +6,7 @@ from typing import Any
 import numpy as np
 import pytest
 
+import generate_data
 import macros
 import train_net
 
@@ -263,3 +264,113 @@ def test_alpha_loss_masked_ownership_and_all_masked_out() -> None:
 
     with pytest.raises(ValueError, match="y_ownership"):
         loss_fn(y_pol, pol, y_val, val, y_sc, sc, y_ownership=y_own2)
+
+
+def test_apply_batch_ownership_dihedral_matches_numpy_reference() -> None:
+    torch_mod = pytest.importorskip("torch")
+    base_own = np.zeros((9, 9), dtype=np.int8)
+    base_own[0, 1] = 1
+    base_own[2, 5] = -1
+    base_own[7, 3] = 1
+
+    batch_own = torch_mod.from_numpy(np.repeat(base_own[None], 8, axis=0))
+    syms = torch_mod.arange(8, dtype=torch_mod.long)
+    board_perms, _ = train_net._dihedral_tables(torch_mod.device("cpu"))
+    aug_own = train_net.apply_batch_ownership_dihedral(
+        batch_own, syms, board_perms
+    )
+
+    for sym_idx in range(8):
+        ref = generate_data.apply_dihedral_ownership(base_own, sym_idx)
+        np.testing.assert_array_equal(aug_own[sym_idx].numpy(), ref)
+
+
+def test_lambda_ownership_validation_rejects_negative_and_non_finite(
+    tmp_path: pathlib.Path,
+) -> None:
+    for bad in (-0.1, float("nan"), float("inf")):
+        cfg = train_net.TrainConfig(
+            data_dir=str(tmp_path),
+            save_name=str(tmp_path / "m_"),
+            lambda_ownership=bad,
+        )
+        with pytest.raises(ValueError, match="lambda_ownership"):
+            train_net.start_train(cfg)
+        with pytest.raises(SystemExit):
+            train_net.main(
+                [
+                    "--data-dir",
+                    str(tmp_path),
+                    "--save-name",
+                    str(tmp_path / "m_"),
+                    f"--lambda-ownership={bad}",
+                ]
+            )
+
+
+def test_start_train_net_v2_mixed_ownership_shards(
+    tmp_path: pathlib.Path,
+) -> None:
+    torch_mod = pytest.importorskip("torch")
+    net_mod = pytest.importorskip("net")
+
+    shard_dir = tmp_path / "shards"
+    shard_dir.mkdir()
+    # Shard 1: legacy shard without .own.npy.
+    with (shard_dir / "gen_0001.npy").open("wb") as fout:
+        for _ in range(6):
+            np.save(fout, np.zeros((2, 9, 9, 9), dtype=np.float32))
+            np.save(fout, np.full((2, 83), 1.0 / 83.0, dtype=np.float32))
+            np.save(fout, np.ones((2,), dtype=np.float32))
+            np.save(fout, np.zeros((2,), dtype=np.float32))
+
+    # Shard 2: new shard with companion .own.npy.
+    with (shard_dir / "gen_0002.npy").open("wb") as fout:
+        for _ in range(6):
+            np.save(fout, np.zeros((2, 9, 9, 9), dtype=np.float32))
+            np.save(fout, np.full((2, 83), 1.0 / 83.0, dtype=np.float32))
+            np.save(fout, np.full((2,), -1.0, dtype=np.float32))
+            np.save(fout, np.zeros((2,), dtype=np.float32))
+    with (shard_dir / "gen_0002.own.npy").open("wb") as own_fout:
+        for _ in range(6):
+            np.save(own_fout, np.ones((2, 9, 9), dtype=np.int8))
+
+    save_prefix = str(tmp_path / "out" / "v2_")
+    cfg = train_net.TrainConfig(
+        data_dir=str(shard_dir),
+        save_name=save_prefix,
+        epochs=1,
+        batch_size=4,
+        train_split=0.5,
+        samples_per_epoch=4,
+        lr=1e-3,
+        arch="v2",
+        channels=8,
+        num_blocks=2,
+        log_dir=None,
+        seed=13,
+        augment=True,
+    )
+    train_net.start_train(cfg)
+
+    pth_path = pathlib.Path(f"{save_prefix}0.pth")
+    pt_path = pathlib.Path(f"{save_prefix}0.pt")
+    assert pth_path.exists()
+    assert pt_path.exists()
+    state_dict = torch_mod.load(pth_path, map_location="cpu", weights_only=True)
+    assert net_mod.infer_arch_spec(state_dict) == ("v2", 8, 2)
+
+    parsed = train_net.build_arg_parser().parse_args(
+        [
+            "--data-dir",
+            str(shard_dir),
+            "--save-name",
+            save_prefix,
+            "--arch",
+            "v2",
+            "--lambda-ownership",
+            "0.25",
+        ]
+    )
+    assert parsed.arch == "v2"
+    assert parsed.lambda_ownership == pytest.approx(0.25)

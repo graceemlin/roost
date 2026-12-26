@@ -27,6 +27,7 @@
 #include "player/MCTSPlayer.h"
 #include "player/MCTS_defs.h"
 #include "player/NNEvaluator.h"
+#include "player/SymmetryEvaluator.h"
 
 namespace {
 
@@ -274,19 +275,58 @@ bool ParseSelfPlayFlags(const int argc, char* argv[], const int start_idx,
   return true;
 }
 
+bool ParseSymmetryFlag(const int argc, char* argv[], int* const index,
+                       SymmetryEvaluator::Mode* const symmetry_mode) {
+  if (*index + 1 >= argc) {
+    std::cerr << "--symmetry requires a mode (none, random, average)\n";
+    return false;
+  }
+  const std::string_view raw = argv[++(*index)];
+  const std::optional<SymmetryEvaluator::Mode> parsed = ParseSymmetryMode(raw);
+  if (!parsed.has_value()) {
+    std::cerr << "Invalid --symmetry value: " << raw << '\n';
+    return false;
+  }
+  *symmetry_mode = *parsed;
+  return true;
+}
+
+std::shared_ptr<Evaluator> MaybeWrapSymmetry(
+    std::shared_ptr<Evaluator> eval, const SymmetryEvaluator::Mode mode,
+    const std::optional<std::uint32_t> seed = std::nullopt) {
+  if (mode == SymmetryEvaluator::Mode::kNone) {
+    return eval;
+  }
+  return std::make_shared<SymmetryEvaluator>(std::move(eval), mode, seed);
+}
+
+int ResolveEvalBatchSize(const int num_threads,
+                         const SymmetryEvaluator::Mode symmetry_mode) {
+  const int min_batch = (symmetry_mode == SymmetryEvaluator::Mode::kAverage)
+                            ? kNumDihedralSymmetries
+                            : 1;
+  return std::clamp(std::max(num_threads, min_batch), 1, 16);
+}
+
 std::optional<int> TestStrength(const std::string& model1_file,
                                 const std::string& model2_file,
                                 const int num_threads, const int games,
                                 const int playouts, const std::string& save_dir,
                                 const NNEvaluator::Precision precision,
-                                const std::uint32_t opening_seed) {
-  const int eval_batch_size = std::clamp(num_threads, 1, 16);
-  std::shared_ptr<Evaluator> model1_eval = std::make_shared<NNEvaluator>(
-      model1_file, NNEvaluator::Options{.max_batch_size = eval_batch_size,
-                                        .precision = precision});
-  std::shared_ptr<Evaluator> model2_eval = std::make_shared<NNEvaluator>(
-      model2_file, NNEvaluator::Options{.max_batch_size = eval_batch_size,
-                                        .precision = precision});
+                                const std::uint32_t opening_seed,
+                                const SymmetryEvaluator::Mode symmetry_mode) {
+  const int eval_batch_size = ResolveEvalBatchSize(num_threads, symmetry_mode);
+  constexpr std::uint32_t kSecondModelSeedMix = 0x9e3779b9U;
+  std::shared_ptr<Evaluator> model1_eval = MaybeWrapSymmetry(
+      std::make_shared<NNEvaluator>(
+          model1_file, NNEvaluator::Options{.max_batch_size = eval_batch_size,
+                                            .precision = precision}),
+      symmetry_mode, opening_seed);
+  std::shared_ptr<Evaluator> model2_eval = MaybeWrapSymmetry(
+      std::make_shared<NNEvaluator>(
+          model2_file, NNEvaluator::Options{.max_batch_size = eval_batch_size,
+                                            .precision = precision}),
+      symmetry_mode, opening_seed ^ kSecondModelSeedMix);
   auto win_counter = std::make_shared<std::atomic<int>>(0);
   auto game_counter = std::make_shared<std::atomic<int>>(0);
   const auto start = std::chrono::system_clock::now();
@@ -336,11 +376,14 @@ std::optional<int> TestStrength(const std::string& model1_file,
 
 void RunGtp(const std::string& model_file, const int playouts,
             const float c_score, const bool score_only,
-            const NNEvaluator::Precision precision, const int num_threads) {
-  std::shared_ptr<Evaluator> eval = std::make_shared<NNEvaluator>(
-      model_file,
-      NNEvaluator::Options{.max_batch_size = std::clamp(num_threads, 1, 16),
-                           .precision = precision});
+            const NNEvaluator::Precision precision, const int num_threads,
+            const SymmetryEvaluator::Mode symmetry_mode) {
+  const int eval_batch_size = ResolveEvalBatchSize(num_threads, symmetry_mode);
+  std::shared_ptr<Evaluator> eval = MaybeWrapSymmetry(
+      std::make_shared<NNEvaluator>(
+          model_file, NNEvaluator::Options{.max_batch_size = eval_batch_size,
+                                           .precision = precision}),
+      symmetry_mode);
   std::shared_ptr<AbstractPlayer> engine = std::make_shared<MCTSPlayer>(
       eval, playouts, /*eval_mode=*/true, /*use_pcr=*/false, /*pcr_small=*/0,
       /*pcr_big=*/0, c_score, score_only, /*min_pass_stones=*/0,
@@ -421,7 +464,8 @@ int RunMain(const int argc, char* argv[]) {
     if (argc < 7) {
       std::cerr << "test_strength usage: ./roost test_strength "
                    "<model_1_file> <model_2_file> <num_games> <num_threads> "
-                   "<num_playouts> [--fp16] [--opening-seed <uint32>]\n";
+                   "<num_playouts> [--fp16] [--opening-seed <uint32>] "
+                   "[--symmetry <none|random|average>]\n";
       return 1;
     }
     const std::optional<int> num_games =
@@ -436,6 +480,7 @@ int RunMain(const int argc, char* argv[]) {
     }
     NNEvaluator::Precision precision = NNEvaluator::Precision::kFloat32;
     std::uint32_t opening_seed = kDefaultOpeningSeed;
+    SymmetryEvaluator::Mode symmetry_mode = SymmetryEvaluator::Mode::kNone;
     for (int i = 7; i < argc; ++i) {
       const std::string_view arg = argv[i];
       if (arg == "--fp16") {
@@ -451,6 +496,10 @@ int RunMain(const int argc, char* argv[]) {
           return 1;
         }
         opening_seed = *parsed;
+      } else if (arg == "--symmetry") {
+        if (!ParseSymmetryFlag(argc, argv, &i, &symmetry_mode)) {
+          return 1;
+        }
       } else {
         std::cerr << "Unknown flag: " << arg << '\n';
         return 1;
@@ -458,7 +507,7 @@ int RunMain(const int argc, char* argv[]) {
     }
     const std::optional<int> wins =
         TestStrength(argv[2], argv[3], *num_threads, *num_games, *num_playouts,
-                     "test_strength", precision, opening_seed);
+                     "test_strength", precision, opening_seed, symmetry_mode);
     if (!wins.has_value()) {
       return 1;
     }
@@ -470,7 +519,8 @@ int RunMain(const int argc, char* argv[]) {
       std::cerr << "gtp usage: ./roost gtp <model_file> <playouts> "
                    "[--c-score <float>] [--score-only] [--fp16] "
                    "[--threads <1.."
-                << kMaxSearchThreads << ">]\n";
+                << kMaxSearchThreads
+                << ">] [--symmetry <none|random|average>]\n";
       return 1;
     }
     const std::optional<int> playouts =
@@ -482,6 +532,7 @@ int RunMain(const int argc, char* argv[]) {
     bool score_only = false;
     NNEvaluator::Precision precision = NNEvaluator::Precision::kFloat32;
     int num_threads = 1;
+    SymmetryEvaluator::Mode symmetry_mode = SymmetryEvaluator::Mode::kNone;
     for (int i = 4; i < argc; ++i) {
       const std::string_view arg = argv[i];
       if (arg == "--score-only") {
@@ -499,6 +550,10 @@ int RunMain(const int argc, char* argv[]) {
           return 1;
         }
         num_threads = *parsed;
+      } else if (arg == "--symmetry") {
+        if (!ParseSymmetryFlag(argc, argv, &i, &symmetry_mode)) {
+          return 1;
+        }
       } else if (arg == "--c-score") {
         if (i + 1 >= argc) {
           std::cerr << "--c-score requires a float argument\n";
@@ -522,7 +577,8 @@ int RunMain(const int argc, char* argv[]) {
         return 1;
       }
     }
-    RunGtp(argv[2], *playouts, c_score, score_only, precision, num_threads);
+    RunGtp(argv[2], *playouts, c_score, score_only, precision, num_threads,
+           symmetry_mode);
     return 0;
   }
   std::cerr << "Unknown command: " << command << '\n';

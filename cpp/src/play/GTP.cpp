@@ -1,6 +1,7 @@
 #include "play/GTP.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstddef>
@@ -10,9 +11,11 @@
 #include <iostream>
 #include <locale>
 #include <memory>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -35,6 +38,21 @@ const std::vector<std::string>& SupportedCommands() {
       "showboard",     "undo",        "version",
   };
   return kCommands;
+}
+
+bool TakesNoArguments(const std::string_view cmd) {
+  static constexpr std::array<std::string_view, 11> kNoArgCommands = {
+      "clear_board",      "eval_state", "final_score",  "list_commands", "name",
+      "protocol_version", "quit",       "show_coupons", "showboard",     "undo",
+      "version",
+  };
+  return std::find(kNoArgCommands.begin(), kNoArgCommands.end(), cmd) !=
+         kNoArgCommands.end();
+}
+
+bool IsResigned(const std::span<const game::Action> history) {
+  return !history.empty() &&
+         history.back().get_type() == game::ActionType::kResign;
 }
 
 std::string FormatGtpFloat(float value) {
@@ -121,7 +139,7 @@ std::string FormatCouponStackPreview(const game::GameState& state) {
 }
 
 std::string FormatBoardAndPanel(const game::GameState& state,
-                                const std::vector<game::Action>& history,
+                                const std::span<const game::Action> history,
                                 float last_wr, float last_score_mean,
                                 bool has_eval) {
   int last_row = -1;
@@ -289,7 +307,7 @@ void WriteErr(std::ostream& out, const std::string& cmd_id,
 }
 
 bool RebuildState(float komi, const game::CouponConfig& coupons,
-                  const std::vector<game::Action>& history,
+                  const std::span<const game::Action> history,
                   game::GameState* rebuilt) {
   game::GameState candidate(komi, coupons);
   for (const game::Action& act : history) {
@@ -325,6 +343,18 @@ void GTP::run(std::istream& in, std::ostream& out, std::ostream& err) {
   std::string raw_line;
   std::string playout_log;
   bool done = false;
+
+  const auto reset_engine_and_eval = [&]() {
+    engine_->reset();
+    last_wr = 0.5f;
+    last_score_mean = 0.0f;
+    has_eval = false;
+  };
+  const auto reset_board = [&]() {
+    history.clear();
+    state = game::GameState(configured_komi, configured_coupons);
+    reset_engine_and_eval();
+  };
 
   while (!done && std::getline(in, raw_line)) {
     // Strip GTP comments ('#') and carriage returns.
@@ -367,23 +397,15 @@ void GTP::run(std::istream& in, std::ostream& out, std::ostream& err) {
     err << "received: " << normalized << '\n';
 
     try {
+      if (nargs != 0 && TakesNoArguments(cmd)) {
+        WriteErr(out, cmd_id, cmd + " takes no arguments");
+        continue;
+      }
       if (cmd == "protocol_version") {
-        if (nargs != 0) {
-          WriteErr(out, cmd_id, "protocol_version takes no arguments");
-          continue;
-        }
         WriteOk(out, cmd_id, "2");
       } else if (cmd == "name") {
-        if (nargs != 0) {
-          WriteErr(out, cmd_id, "name takes no arguments");
-          continue;
-        }
         WriteOk(out, cmd_id, "Roost-EnvGo");
       } else if (cmd == "version") {
-        if (nargs != 0) {
-          WriteErr(out, cmd_id, "version takes no arguments");
-          continue;
-        }
         WriteOk(out, cmd_id, "1.0");
       } else if (cmd == "known_command") {
         if (nargs != 1) {
@@ -395,10 +417,6 @@ void GTP::run(std::istream& in, std::ostream& out, std::ostream& err) {
             std::find(cmds.begin(), cmds.end(), tokens[idx + 1]) != cmds.end();
         WriteOk(out, cmd_id, known ? "true" : "false");
       } else if (cmd == "list_commands") {
-        if (nargs != 0) {
-          WriteErr(out, cmd_id, "list_commands takes no arguments");
-          continue;
-        }
         std::string list_str;
         const auto& cmds = SupportedCommands();
         for (std::size_t i = 0; i < cmds.size(); ++i) {
@@ -418,24 +436,10 @@ void GTP::run(std::istream& in, std::ostream& out, std::ostream& err) {
           WriteErr(out, cmd_id, "unacceptable size");
           continue;
         }
-        history.clear();
-        state = game::GameState(configured_komi, configured_coupons);
-        engine_->reset();
-        last_wr = 0.5f;
-        last_score_mean = 0.0f;
-        has_eval = false;
+        reset_board();
         WriteOk(out, cmd_id);
       } else if (cmd == "clear_board") {
-        if (nargs != 0) {
-          WriteErr(out, cmd_id, "clear_board takes no arguments");
-          continue;
-        }
-        history.clear();
-        state = game::GameState(configured_komi, configured_coupons);
-        engine_->reset();
-        last_wr = 0.5f;
-        last_score_mean = 0.0f;
-        has_eval = false;
+        reset_board();
         WriteOk(out, cmd_id);
       } else if (cmd == "komi") {
         float new_komi = 0.0f;
@@ -450,10 +454,7 @@ void GTP::run(std::istream& in, std::ostream& out, std::ostream& err) {
         }
         configured_komi = new_komi;
         state = std::move(rebuilt);
-        engine_->reset();
-        last_wr = 0.5f;
-        last_score_mean = 0.0f;
-        has_eval = false;
+        reset_engine_and_eval();
         WriteOk(out, cmd_id);
       } else if (cmd == "set_coupons") {
         float top = 0.0f;
@@ -480,10 +481,7 @@ void GTP::run(std::istream& in, std::ostream& out, std::ostream& err) {
         }
         configured_coupons = next_cfg;
         state = std::move(rebuilt);
-        engine_->reset();
-        last_wr = 0.5f;
-        last_score_mean = 0.0f;
-        has_eval = false;
+        reset_engine_and_eval();
         WriteOk(out, cmd_id);
       } else if (cmd == "set_playouts") {
         int new_playouts = 0;
@@ -495,10 +493,6 @@ void GTP::run(std::istream& in, std::ostream& out, std::ostream& err) {
         engine_->set_playouts(new_playouts);
         WriteOk(out, cmd_id);
       } else if (cmd == "undo") {
-        if (nargs != 0) {
-          WriteErr(out, cmd_id, "undo takes no arguments");
-          continue;
-        }
         if (history.empty()) {
           WriteErr(out, cmd_id, "cannot undo");
           continue;
@@ -512,16 +506,9 @@ void GTP::run(std::istream& in, std::ostream& out, std::ostream& err) {
         }
         history = std::move(trimmed);
         state = std::move(rebuilt);
-        engine_->reset();
-        last_wr = 0.5f;
-        last_score_mean = 0.0f;
-        has_eval = false;
+        reset_engine_and_eval();
         WriteOk(out, cmd_id);
       } else if (cmd == "show_coupons") {
-        if (nargs != 0) {
-          WriteErr(out, cmd_id, "show_coupons takes no arguments");
-          continue;
-        }
         const std::string payload =
             "top " + FormatGtpFloat(state.get_top_coupon()) + " step " +
             FormatGtpFloat(state.get_coupon_step()) + " remaining " +
@@ -529,10 +516,6 @@ void GTP::run(std::istream& in, std::ostream& out, std::ostream& err) {
             FormatGtpFloat(state.get_coupon_score_diff());
         WriteOk(out, cmd_id, payload);
       } else if (cmd == "showboard") {
-        if (nargs != 0) {
-          WriteErr(out, cmd_id, "showboard takes no arguments");
-          continue;
-        }
         WriteOk(out, cmd_id,
                 "\n" + FormatBoardAndPanel(state, history, last_wr,
                                            last_score_mean, has_eval));
@@ -584,10 +567,6 @@ void GTP::run(std::istream& in, std::ostream& out, std::ostream& err) {
         history.push_back(action);
         WriteOk(out, cmd_id, FormatMoveToken(action));
       } else if (cmd == "eval_state") {
-        if (nargs != 0) {
-          WriteErr(out, cmd_id, "eval_state takes no arguments");
-          continue;
-        }
         if (state.done()) {
           float term_wr = 0.5f;
           if (state.winner() == game::Color::kBlack) {
@@ -595,11 +574,8 @@ void GTP::run(std::istream& in, std::ostream& out, std::ostream& err) {
           } else if (state.winner() == game::Color::kWhite) {
             term_wr = 0.0f;
           }
-          const bool resigned =
-              !history.empty() &&
-              history.back().get_type() == game::ActionType::kResign;
           float term_score = state.score();
-          if (resigned) {
+          if (IsResigned(history)) {
             term_score = (state.winner() == game::Color::kBlack) ? 1.0f : -1.0f;
           }
           last_wr = term_wr;
@@ -622,13 +598,7 @@ void GTP::run(std::istream& in, std::ostream& out, std::ostream& err) {
                       FormatMoveToken(eval.best_move));
         }
       } else if (cmd == "final_score") {
-        if (nargs != 0) {
-          WriteErr(out, cmd_id, "final_score takes no arguments");
-          continue;
-        }
-        const bool resigned = !history.empty() && history.back().get_type() ==
-                                                      game::ActionType::kResign;
-        WriteOk(out, cmd_id, FormatGtpScore(state, resigned));
+        WriteOk(out, cmd_id, FormatGtpScore(state, IsResigned(history)));
       } else if (cmd == "kgs-chat") {
         if (nargs >= 3 &&
             (tokens[idx + 3] == "wr" || tokens[idx + 3] == "score")) {
@@ -639,10 +609,6 @@ void GTP::run(std::istream& in, std::ostream& out, std::ostream& err) {
           WriteOk(out, cmd_id, "Roost EnvGo GTP engine active.");
         }
       } else if (cmd == "quit") {
-        if (nargs != 0) {
-          WriteErr(out, cmd_id, "quit takes no arguments");
-          continue;
-        }
         done = true;
         WriteOk(out, cmd_id);
       } else {

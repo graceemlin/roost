@@ -14,10 +14,9 @@
 # Recommended image: a PyTorch *devel* image with the CUDA toolkit (nvcc),
 # e.g. pytorch/pytorch:<ver>-cuda<ver>-cudnn9-devel or RunPod's PyTorch
 # template. Building the C++ engine against CUDA LibTorch needs nvcc.
-# Pass --onnxruntime --build-only (or ROOST_ONNXRUNTIME=1 with --build-only)
-# to build an ONNX Runtime-only engine with pinned ONNX Runtime 1.32.0 (no
-# nvcc needed; CUDA builds require CUDA 12.x; requires --build-only because
-# tools/train_loop.py uses .pt models).
+# ONNX Runtime builds need no nvcc, require CUDA 12.x on GPU, and require
+# --build-only because tools/train_loop.py uses .pt models (see
+# scripts/install_onnxruntime.sh for the pinned version).
 #
 # Environment overrides:
 #   SEED_GEN   Optional seed generation number (default: 0 = fresh random net).
@@ -87,23 +86,36 @@ if ! "${PY}" -c "import torch" >/dev/null 2>&1; then
     "${PY}" -m pip install -q "torch<2.16" --index-url https://download.pytorch.org/whl/cpu
   fi
 fi
+PIP_PKGS=(numpy tensorboard)
 if [[ "${ROOST_ONNXRUNTIME}" -eq 1 ]]; then
-  "${PY}" -m pip install -q numpy tensorboard onnx
-else
-  "${PY}" -m pip install -q numpy tensorboard
-  if ! "${PY}" -c 'import torch; assert hasattr(torch.jit, "script")' \
-    >/dev/null 2>&1; then
-    echo "ERROR: installed PyTorch lacks torch.jit.script (need torch<2.16)." >&2
-    exit 1
-  fi
+  PIP_PKGS+=(onnx)
+fi
+"${PY}" -m pip install -q "${PIP_PKGS[@]}"
+if [[ "${ROOST_ONNXRUNTIME}" -eq 0 ]] && ! "${PY}" -c \
+  'import torch; assert hasattr(torch.jit, "script")' >/dev/null 2>&1; then
+  echo "ERROR: installed PyTorch lacks torch.jit.script (need torch<2.16)." >&2
+  exit 1
 fi
 
-USE_CUDA="$("${PY}" -c 'import torch; print(int(torch.cuda.is_available()))')"
+TORCH_PROBE_OUT="$("${PY}" - "${ROOST_ONNXRUNTIME}" <<'EOF'
+import sys
+import torch
+
+print(int(torch.cuda.is_available()))
+print(torch.__version__)
+print(torch.version.cuda or "")
+print("" if sys.argv[1] == "1" else torch.utils.cmake_prefix_path)
+EOF
+)"
+mapfile -t TORCH_PROBE <<< "${TORCH_PROBE_OUT}"
+USE_CUDA="${TORCH_PROBE[0]}"
+TORCH_VER="${TORCH_PROBE[1]}"
+TORCH_CUDA_VER="${TORCH_PROBE[2]:-}"
+TORCH_CMAKE="${TORCH_PROBE[3]:-}"
 if [[ "${FORCE_CPU}" -eq 1 ]]; then
   USE_CUDA=0
 fi
-TORCH_INFO="$("${PY}" -c 'import torch; print(torch.__version__, torch.version.cuda)')"
-log "PyTorch: ${TORCH_INFO} | CUDA available to engine: ${USE_CUDA}"
+log "PyTorch: ${TORCH_VER} ${TORCH_CUDA_VER:-None} | CUDA available to engine: ${USE_CUDA}"
 
 if [[ "${USE_CUDA}" -eq 1 && "${ROOST_ONNXRUNTIME}" -eq 0 ]] && ! command -v nvcc >/dev/null 2>&1; then
   if [[ -x /usr/local/cuda/bin/nvcc ]]; then
@@ -126,7 +138,6 @@ if [[ "${ROOST_ONNXRUNTIME}" -eq 1 ]]; then
   ORT_VER="$("${REPO_DIR}/scripts/install_onnxruntime.sh" --print-version)"
   ORT_DIR="cpp/.deps/onnxruntime-${ORT_VER}"
   if [[ "${USE_CUDA}" -eq 1 ]]; then
-    TORCH_CUDA_VER="$("${PY}" -c 'import torch; print(torch.version.cuda or "")')"
     if [[ "${TORCH_CUDA_VER}" != 12.* ]]; then
       echo "ERROR: ONNX Runtime GPU archive requires CUDA 12.x (found '${TORCH_CUDA_VER}')." >&2
       echo "Use a CUDA 12.x image or pass --cpu-only." >&2
@@ -143,7 +154,6 @@ if [[ "${ROOST_ONNXRUNTIME}" -eq 1 ]]; then
   )
   STAMP_VAL="cuda=${USE_CUDA},ort=1,ort_ver=${ORT_VER},ort_root=${REPO_DIR}/${ORT_DIR}"
 else
-  TORCH_CMAKE="$("${PY}" -c 'import torch; print(torch.utils.cmake_prefix_path)')"
   CMAKE_BACKEND_ARGS=(-DCMAKE_PREFIX_PATH="${TORCH_CMAKE}")
   STAMP_VAL="cuda=${USE_CUDA},ort=0"
 fi

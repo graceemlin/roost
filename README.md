@@ -132,8 +132,8 @@ python3 tools/train_loop.py --run-dir runs/gpu \
 
 Key flags: `--games-scale` (games per generation and samples per epoch),
 `--selfplay-procs` (parallel `generate_data_pcr` processes, to keep a GPU fed),
-`--threads` (per process; `BatchingEvaluator` flushes partial batches after a
-1 ms timeout, and values above 96 saturate full batches without timeout waits),
+`--threads` (per process; must exceed `96` to fill batches of 96 without the
+1 ms flush wait; rejected when `<= 96`),
 `--arch` (`v1` default or `v2`), `--channels` / `--num-blocks` (ResNet
 width/depth, default `48`/`4`; changing them on a resumed run warm-starts the
 new network before continuing self-play, keeping `lr >= 2.5e-4` for 30
@@ -184,26 +184,23 @@ Copy `checkpoints/gpu_latest.pth` back to continue training elsewhere.
 
 ### Free Training on Kaggle (Chained 12-Hour Sessions)
 
-[`kaggle/roost_train.ipynb`](kaggle/roost_train.ipynb) runs one time-boxed
-session on Kaggle's free GPUs (2× T4, about 30 GPU-hours per week, 12-hour
-session cap) via `tools/kaggle_session.py`:
-restore the newest `roost_state.tar.gz` under `/kaggle/input`, then train
-until a soft budget (`--hours`, default 10.5) with a hard stop (`--hard-hours`),
-then package state, metrics, recent shards (`--keep-shards`, default 24), and
-`gpu_latest.pt/.pth` into `/kaggle/working`.
-
-1. Kaggle → **Create → Import Notebook** → upload `kaggle/roost_train.ipynb`.
-2. Settings: **Accelerator `GPU T4 x2`**, **Internet On** (phone-verified account).
-3. **Save Version → Save & Run All (Commit)**; it runs in the background.
-4. Before the next session: **Add Input → Your Work → this notebook**, then
-   commit again. Each session resumes from the latest finished version's output.
-   To start over from the seed, remove all inputs before committing.
+[`kaggle/roost_train.ipynb`](kaggle/roost_train.ipynb) contains the full
+Kaggle import, settings, and commit steps. It runs `tools/kaggle_session.py`,
+which restores the newest `roost_state.tar.gz` under `/kaggle/input`. With no
+input attached, a run starts again from random Gen 0 weights (no `seeds/`
+files exist). Training uses a soft limit (`--hours`, default `10.5`) and a hard
+stop (`--hard-hours`, default `11.3`). The notebook sets `HARD_HOURS = 11.2`
+because clone and build run before the `kaggle_session.py` clock starts. During
+a run, `kaggle_session.py` mirrors `gpu_latest.pt/.pth` after each completed
+generation. It packages state, metrics, recent shards (`--keep-shards`, default
+`24`), and latest weights into `/kaggle/working` periodically
+(`--package-interval-mins`, default `45`), on `SIGTERM`, and on exit.
 
 ---
 
 ## GTP Extensions & Temperature / Thermograph Probing
 
-The C++ GTP v2 interface (`./roost gtp <model.pt> <playouts> [--c-score <float>] [--score-only] [--threads <1..64>] [--symmetry <none|random|average>]`) supports:
+The C++ GTP v2 interface (`./roost gtp <model.pt|.onnx> <playouts> [--c-score <float>] [--score-only] [--fp16] [--threads <1..64>] [--symmetry <none|random|average>]`) supports:
 
 * `komi <float>` — Set komi (replaying compatible history if present).
 * `set_coupons <top> <step> <count>` — Configure the descending coupon stack.

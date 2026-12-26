@@ -3,7 +3,6 @@
 import argparse
 import pathlib
 import sys
-from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -11,14 +10,6 @@ if str(REPO_ROOT) not in sys.path:
 
 import macros  # noqa: E402
 import train_net  # noqa: E402
-
-
-def infer_arch_from_state_dict(state_dict: dict[str, Any]) -> tuple[int, int]:
-    """Infers ``(channels, num_blocks)`` using ``net.infer_arch_spec``."""
-    import net  # noqa: PLC0415
-
-    _, channels, num_blocks = net.infer_arch_spec(state_dict)
-    return channels, num_blocks
 
 
 def export_checkpoint(

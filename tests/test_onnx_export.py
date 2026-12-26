@@ -205,7 +205,7 @@ def test_export_onnx_cli_infers_arch_and_matches_ort(
     ort = pytest.importorskip("onnxruntime")
 
     with pytest.raises(ValueError, match=r"conv_block\.conv1\.weight"):
-        export_onnx.infer_arch_from_state_dict({})
+        net_mod.infer_arch_spec({})
     with pytest.raises(FileNotFoundError):
         export_onnx.export_checkpoint(tmp_path / "missing.pth")
 
@@ -213,7 +213,7 @@ def test_export_onnx_cli_infers_arch_and_matches_ort(
         torch_mod, net_mod, num_filters=12, num_blocks=3
     )
     model.eval()
-    assert export_onnx.infer_arch_from_state_dict(model.state_dict()) == (12, 3)
+    assert net_mod.infer_arch_spec(model.state_dict()) == ("v1", 12, 3)
     pth_path = tmp_path / "ckpt_b3c12.pth"
     torch_mod.save(model.state_dict(), pth_path)
 

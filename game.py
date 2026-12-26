@@ -602,11 +602,6 @@ class Game:
             self.ko_point = (-1, -1)
 
 
-def board_ownership(state: Game) -> Any:
-    """Returns Tromp-Taylor ownership ``int8`` array for ``state``."""
-    return state.ownership()
-
-
 def main() -> None:
     """Plays a random visual game on a 7x7 board."""
     demo_game = Game(board_size=7, gui=True)

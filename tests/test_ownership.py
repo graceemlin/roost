@@ -24,7 +24,7 @@ def test_ownership_matches_score_on_canonical_boards() -> None:
 
     single = game.Game(board_size=9, komi=5.5, gui=False)
     single.move(game.Action(macros.BLACK, macros.PLAY, 4, 4))
-    single_own = game.board_ownership(single)
+    single_own = single.ownership()
     assert single_own.dtype == np.int8
     assert np.all(single_own == 1)
     assert int(single_own.sum()) == 81

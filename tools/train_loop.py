@@ -311,12 +311,6 @@ def checkpoint_arch_spec(pth_path: pathlib.Path) -> tuple[str, int, int] | None:
         return None
 
 
-def checkpoint_arch(pth_path: pathlib.Path) -> tuple[int, int] | None:
-    """Infers ``(channels, num_blocks)`` from a PyTorch ``.pth`` state dict."""
-    spec = checkpoint_arch_spec(pth_path)
-    return (spec[1], spec[2]) if spec is not None else None
-
-
 def export_seed_checkpoint(
     init_pth: pathlib.Path,
     out_pth: pathlib.Path,
@@ -1827,27 +1821,6 @@ def _resolve_target_arch_spec(
     channels = req_channels if req_channels is not None else base_c
     num_blocks = req_num_blocks if req_num_blocks is not None else base_b
     return arch, channels, num_blocks
-
-
-def _resolve_target_arch(
-    run_dir: pathlib.Path,
-    ckpt_prefix: str,
-    init_pth: pathlib.Path | None,
-    init_gen: int,
-    req_channels: int | None,
-    req_num_blocks: int | None,
-) -> tuple[int, int]:
-    """Resolves target ``(channels, num_blocks)``, inheriting on resume."""
-    _, channels, num_blocks = _resolve_target_arch_spec(
-        run_dir=run_dir,
-        ckpt_prefix=ckpt_prefix,
-        init_pth=init_pth,
-        init_gen=init_gen,
-        req_arch=None,
-        req_channels=req_channels,
-        req_num_blocks=req_num_blocks,
-    )
-    return channels, num_blocks
 
 
 def _handle_sigterm(signum: int, _frame: types.FrameType | None) -> None:

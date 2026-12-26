@@ -143,10 +143,9 @@ def test_load_state_initializes_fresh_gen0(
     assert state["num_blocks"] == 4
     assert pathlib.Path(state["latest_pt"]).exists()
     assert pathlib.Path(state["latest_pth"]).exists()
-    assert train_loop.checkpoint_arch(pathlib.Path(state["latest_pth"])) == (
-        48,
-        4,
-    )
+    assert train_loop.checkpoint_arch_spec(
+        pathlib.Path(state["latest_pth"])
+    ) == ("v1", 48, 4)
 
 
 def test_schedule_for_gen_bumps_lr_after_arch_upgrade() -> None:
@@ -178,7 +177,7 @@ def test_warm_start_architecture_and_arch_aware_rollback(
     old_pth = ckpt / "t_gen0135.pth"
     old_pt = ckpt / "t_gen0135.pt"
     train_loop.init_fresh_checkpoint(old_pth, old_pt, channels=48, num_blocks=4)
-    assert train_loop.checkpoint_arch(old_pth) == (48, 4)
+    assert train_loop.checkpoint_arch_spec(old_pth) == ("v1", 48, 4)
 
     cfg_wide = train_loop.RunConfig(
         run_dir=tmp_path / "run",
@@ -206,8 +205,8 @@ def test_warm_start_architecture_and_arch_aware_rollback(
     )
     new_pth = pathlib.Path(upgraded["latest_pth"])
     assert new_pth.name == "t_gen0135_b6c64.pth"
-    assert train_loop.checkpoint_arch(new_pth) == (64, 6)
-    assert train_loop.checkpoint_arch(old_pth) == (48, 4)
+    assert train_loop.checkpoint_arch_spec(new_pth) == ("v1", 64, 6)
+    assert train_loop.checkpoint_arch_spec(old_pth) == ("v1", 48, 4)
     assert upgraded["arch_start_gen"] == 135
     assert upgraded["channels"] == 64
     assert upgraded["num_blocks"] == 6
@@ -416,9 +415,9 @@ def test_resolve_target_arch_inherits_on_resume_and_rejects_downgrade(
     run_dir = tmp_path / "run"
 
     # Fresh run without flags uses the default 4x48 shape.
-    assert train_loop._resolve_target_arch(
-        run_dir, "t", None, 0, None, None
-    ) == (48, 4)
+    assert train_loop._resolve_target_arch_spec(
+        run_dir, "t", None, 0, None, None, None
+    ) == ("v1", 48, 4)
 
     # Resuming a 6x64 state without flags inherits 6x64.
     run_dir.mkdir(parents=True)
@@ -433,13 +432,12 @@ def test_resolve_target_arch_inherits_on_resume_and_rejects_downgrade(
         ),
         encoding="utf-8",
     )
-    assert train_loop._resolve_target_arch(
-        run_dir, "t", None, 0, None, None
-    ) == (64, 6)
-    assert train_loop._resolve_target_arch(run_dir, "t", None, 0, 96, None) == (
-        96,
-        6,
-    )
+    assert train_loop._resolve_target_arch_spec(
+        run_dir, "t", None, 0, None, None, None
+    ) == ("v1", 64, 6)
+    assert train_loop._resolve_target_arch_spec(
+        run_dir, "t", None, 0, None, 96, None
+    ) == ("v1", 96, 6)
 
     # Shrinking channels or blocks fails without allow_arch_downgrade.
     cfg_small = _cfg(run_dir)

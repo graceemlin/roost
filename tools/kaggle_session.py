@@ -40,8 +40,8 @@ import time
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 CKPT_DIR = REPO_ROOT / "checkpoints"
 STATE_TARBALL = "roost_state.tar.gz"
-# Replay shards kept in the tarball (largest curriculum window is 16 gens).
-KEEP_SHARDS = 16
+# Replay shards kept in the tarball (matches MAX_KEPT_SHARDS).
+KEEP_SHARDS = 24
 DEFAULT_PACKAGE_INTERVAL_MINS = 45.0
 TERM_GRACE_SECS = 5.0
 _MIN_BUDGET_HOURS = 1e-6
@@ -388,6 +388,7 @@ def _maybe_checkpoint_line(
     last_packaged_sig: StateSig | None,
     last_package_time: float,
     package_interval_mins: float,
+    keep_shards: int = KEEP_SHARDS,
 ) -> tuple[StateSig | None, float]:
     """Mirrors latest weights and periodically packages on trainer markers."""
     now = time.monotonic()
@@ -411,7 +412,7 @@ def _maybe_checkpoint_line(
 
     try:
         if should_package:
-            sig = package(run_dir, prefix, out_dir)
+            sig = package(run_dir, prefix, out_dir, keep_shards=keep_shards)
             if sig is not None:
                 return sig, time.monotonic()
         elif should_mirror:
@@ -432,6 +433,7 @@ def train(
     package_interval_mins: float = DEFAULT_PACKAGE_INTERVAL_MINS,
     stop: _SessionStop | None = None,
     term_grace_secs: float = TERM_GRACE_SECS,
+    keep_shards: int = KEEP_SHARDS,
 ) -> tuple[int, bool]:
     """Runs train_loop.py under soft and hard time budgets.
 
@@ -502,6 +504,7 @@ def train(
                             last_packaged_sig=last_packaged_sig,
                             last_package_time=last_package_time,
                             package_interval_mins=package_interval_mins,
+                            keep_shards=keep_shards,
                         )
                     )
                     if stop is not None and last_packaged_sig is not None:
@@ -539,9 +542,14 @@ def mirror_latest(
 
 
 def package(
-    run_dir: pathlib.Path, prefix: str, out_dir: pathlib.Path
+    run_dir: pathlib.Path,
+    prefix: str,
+    out_dir: pathlib.Path,
+    keep_shards: int = KEEP_SHARDS,
 ) -> StateSig | None:
     """Writes the resumable state tarball and latest checkpoints atomically."""
+    if keep_shards < 1:
+        raise ValueError(f"keep_shards must be >= 1, got {keep_shards}.")
     state_path = run_dir / "state.json"
     if not state_path.exists():
         log("No state.json; nothing to package.")
@@ -552,7 +560,7 @@ def package(
     for name in ("metrics.jsonl", "train.log"):
         if (run_dir / name).exists():
             members.append(run_dir / name)
-    shards = sorted((run_dir / "shards").glob("gen_*.npy"))[-KEEP_SHARDS:]
+    shards = sorted((run_dir / "shards").glob("gen_*.npy"))[-keep_shards:]
     members += shards
     for key in ("latest_pt", "latest_pth"):
         raw = state.get(key)
@@ -628,8 +636,17 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--package-only", action="store_true", help="Skip restore/train."
     )
+    parser.add_argument(
+        "--keep-shards",
+        type=int,
+        default=KEEP_SHARDS,
+        help=f"Replay shards kept in tarball (default {KEEP_SHARDS}, >= 1).",
+    )
     parser.add_argument("extra", nargs="*", help="Args for train_loop.py.")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.keep_shards < 1:
+        parser.error("--keep-shards must be >= 1.")
+    return args
 
 
 def _run_session(
@@ -667,6 +684,7 @@ def _run_session(
         out_dir=out_dir,
         package_interval_mins=args.package_interval_mins,
         stop=stop,
+        keep_shards=args.keep_shards,
     )
     if stop.signal_num:
         log(f"Stopped trainer on signal {stop.signal_num} (rc={rc}).")
@@ -713,7 +731,7 @@ def main(argv: list[str] | None = None) -> None:
                 f"at {out_dir / STATE_TARBALL}; skipping re-tar."
             )
         else:
-            package(run_dir, args.prefix, out_dir)
+            package(run_dir, args.prefix, out_dir, keep_shards=args.keep_shards)
         signal.signal(signal.SIGTERM, prev_sigterm)
     if not hard_stopped and not stop.signal_num and rc != 0:
         sys.exit(rc if rc > 0 else 1)

@@ -189,9 +189,12 @@ def test_main_exit_codes_and_always_packages(
     )
 
     def _fake_package(
-        run_dir: pathlib.Path, prefix: str, out_dir: pathlib.Path
+        run_dir: pathlib.Path,
+        prefix: str,
+        out_dir: pathlib.Path,
+        keep_shards: int = kaggle_session.KEEP_SHARDS,
     ) -> None:
-        del run_dir, prefix
+        del run_dir, prefix, keep_shards
         packaged.append(out_dir)
 
     monkeypatch.setattr(kaggle_session, "package", _fake_package)
@@ -517,3 +520,143 @@ def test_sigterm_stops_trainer_and_packages_completed_state(
     child_pid = int(child_pid_file.read_text(encoding="utf-8"))
     with pytest.raises(ProcessLookupError):
         os.kill(child_pid, 0)
+
+
+def test_keep_shards_default_24_and_cli_override(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert kaggle_session.KEEP_SHARDS == 24
+    repo = tmp_path / "repo"
+    run_dir = repo / "runs" / "gpu"
+    shards_dir = run_dir / "shards"
+    ckpt_dir = repo / "checkpoints"
+    shards_dir.mkdir(parents=True)
+    ckpt_dir.mkdir(parents=True)
+    monkeypatch.setattr(kaggle_session, "REPO_ROOT", repo)
+    monkeypatch.setattr(kaggle_session, "CKPT_DIR", ckpt_dir)
+
+    pt = ckpt_dir / "gpu_gen0026.pt"
+    pth = ckpt_dir / "gpu_gen0026.pth"
+    pt.write_bytes(b"pt")
+    pth.write_bytes(b"pth")
+    state = {
+        "completed_gen": 26,
+        "total_games": 1000,
+        "latest_pt": str(pt),
+        "latest_pth": str(pth),
+    }
+    (run_dir / "state.json").write_text(json.dumps(state), encoding="utf-8")
+    for gen in range(1, 27):
+        (shards_dir / f"gen_{gen:04d}.npy").write_bytes(b"shard")
+
+    out_default = tmp_path / "out_default"
+    kaggle_session.package(run_dir, "gpu", out_default)
+    with tarfile.open(out_default / kaggle_session.STATE_TARBALL, "r:gz") as tf:
+        default_shards = sorted(
+            name for name in tf.getnames() if name.endswith(".npy")
+        )
+    assert len(default_shards) == 24
+    assert default_shards[0].endswith("gen_0003.npy")
+    assert default_shards[-1].endswith("gen_0026.npy")
+
+    out_cli = tmp_path / "out_cli"
+    kaggle_session.main(
+        [
+            "--package-only",
+            "--run-dir",
+            str(run_dir),
+            "--output-dir",
+            str(out_cli),
+            "--keep-shards",
+            "5",
+        ]
+    )
+    with tarfile.open(out_cli / kaggle_session.STATE_TARBALL, "r:gz") as tf:
+        cli_shards = sorted(
+            name for name in tf.getnames() if name.endswith(".npy")
+        )
+    assert len(cli_shards) == 5
+    assert cli_shards[0].endswith("gen_0022.npy")
+
+    with pytest.raises(ValueError, match="keep_shards"):
+        kaggle_session.package(run_dir, "gpu", out_cli, keep_shards=0)
+    with pytest.raises(SystemExit) as exc_info:
+        kaggle_session.main(["--package-only", "--keep-shards", "0"])
+    assert exc_info.value.code == 2
+
+
+def test_periodic_checkpoint_and_session_honor_keep_shards(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    run_dir = repo / "runs" / "gpu"
+    out_dir = tmp_path / "out"
+    monkeypatch.setattr(kaggle_session, "REPO_ROOT", repo)
+    monkeypatch.setattr(kaggle_session, "CKPT_DIR", repo / "checkpoints")
+
+    for gen in range(1, 6):
+        _write_live_state(repo, run_dir, "gpu", gen=gen)
+
+    now = [5000.0]
+    monkeypatch.setattr(kaggle_session.time, "monotonic", lambda: now[0])
+    sig, _ = kaggle_session._maybe_checkpoint_line(
+        line="[2026-12-25] Gen 0005 COMPLETE | total_games=500",
+        run_dir=run_dir,
+        prefix="gpu",
+        out_dir=out_dir,
+        initial_sig=None,
+        last_packaged_sig=None,
+        last_package_time=0.0,
+        package_interval_mins=45.0,
+        keep_shards=2,
+    )
+    assert sig is not None and sig[0] == 5
+    with tarfile.open(out_dir / kaggle_session.STATE_TARBALL, "r:gz") as tf:
+        periodic_shards = sorted(
+            name for name in tf.getnames() if name.endswith(".npy")
+        )
+    assert [pathlib.Path(n).name for n in periodic_shards] == [
+        "gen_0004.npy",
+        "gen_0005.npy",
+    ]
+
+    seen_keep_shards: list[int] = []
+    monkeypatch.setattr(kaggle_session, "restore", lambda *_a, **_kw: True)
+
+    def _spy_train(
+        _run: pathlib.Path,
+        _prefix: str,
+        _hours: float,
+        _hard: float,
+        _extra: list[str],
+        **kwargs: object,
+    ) -> tuple[int, bool]:
+        keep_val = kwargs["keep_shards"]
+        assert isinstance(keep_val, int)
+        seen_keep_shards.append(keep_val)
+        return 0, False
+
+    monkeypatch.setattr(kaggle_session, "train", _spy_train)
+    out_sess = tmp_path / "out_sess"
+    kaggle_session.main(
+        [
+            "--input-root",
+            str(tmp_path / "in"),
+            "--output-dir",
+            str(out_sess),
+            "--run-dir",
+            str(run_dir),
+            "--keep-shards",
+            "3",
+        ]
+    )
+    assert seen_keep_shards == [3]
+    with tarfile.open(out_sess / kaggle_session.STATE_TARBALL, "r:gz") as tf:
+        final_shards = sorted(
+            name for name in tf.getnames() if name.endswith(".npy")
+        )
+    assert [pathlib.Path(n).name for n in final_shards] == [
+        "gen_0003.npy",
+        "gen_0004.npy",
+        "gen_0005.npy",
+    ]

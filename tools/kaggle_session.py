@@ -137,14 +137,8 @@ def _reexport_pt_from_pth(
     import net  # noqa: PLC0415
 
     state_dict = torch.load(pth_path, map_location="cpu", weights_only=True)
-    stem = state_dict["conv_block.conv1.weight"]
-    channels = int(stem.shape[0])
-    num_blocks = sum(
-        1
-        for key in state_dict
-        if re.fullmatch(r"res_blocks\.\d+\.conv1\.weight", str(key))
-    )
-    model = net.Net(macros.BOARD_SIZE, channels, num_blocks)
+    arch, channels, num_blocks = net.infer_arch_spec(state_dict)
+    model = net.build_net(arch, macros.BOARD_SIZE, channels, num_blocks)
     model.load_state_dict(state_dict)
     model.eval()
     tmp_pt = pt_path.with_name(pt_path.name + ".tmp")

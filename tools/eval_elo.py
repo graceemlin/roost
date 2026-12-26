@@ -32,7 +32,7 @@ if str(REPO_ROOT) not in sys.path:
 import generate_data  # noqa: E402
 
 ROOST_BIN = REPO_ROOT / "cpp" / "build-release" / "roost"
-_GEN_RE = re.compile(r"gen(\d+)(?:_b\d+c\d+)?\.pt$")
+_GEN_RE = re.compile(r"gen(\d+)(?:_(?:v\d+_)?b\d+c\d+)?\.pt$")
 _WILSON_Z = 1.959963984540054
 _MAX_OPENING_SEED = (1 << 32) - 1
 

@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 import generate_data
+import train_net
 
 _SPEC = importlib.util.spec_from_file_location(
     "train_loop",
@@ -990,3 +991,151 @@ def test_own_path_naming_in_sync() -> None:
         expected = generate_data.ownership_path_for(sample)
         assert train_loop._own_path_for(sample) == expected
         assert ks_mod._own_path_for(sample) == expected
+
+
+def test_arch_cli_default_and_v1_ownership_warning(
+    tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run_dir = tmp_path / "run"
+    fresh_cfg, _ = train_loop._build_run_config(
+        train_loop._parse_args(["--run-dir", str(run_dir)])
+    )
+    assert fresh_cfg.arch == "v1"
+
+    # Combining --with-ownership with v1 logs a clear warning; v2 does not.
+    capsys.readouterr()
+    train_loop._build_run_config(
+        train_loop._parse_args(["--run-dir", str(run_dir), "--with-ownership"])
+    )
+    warn_v1 = capsys.readouterr().out
+    assert "v1 ignores ownership targets" in warn_v1
+
+    train_loop._build_run_config(
+        train_loop._parse_args(
+            ["--run-dir", str(run_dir), "--arch", "v2", "--with-ownership"]
+        )
+    )
+    assert "ignores ownership targets" not in capsys.readouterr().out
+
+
+def test_arch_cli_resume_v1_to_v2_warm_start_and_downgrade_guard(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    monkeypatch.setattr(train_loop, "CKPT_DIR", ckpt)
+    run_dir = tmp_path / "run"
+
+    # Legacy state.json without "arch" defaults to "v1" on load and resume.
+    run_dir.mkdir(parents=True)
+    old_pt = ckpt / "t_gen0135_b6c64.pt"
+    old_pth = ckpt / "t_gen0135_b6c64.pth"
+    old_pt.write_bytes(b"v1-pt")
+    old_pth.write_bytes(b"v1-pth")
+    (run_dir / "state.json").write_text(
+        json.dumps(
+            {
+                "completed_gen": 135,
+                "total_games": 5000,
+                "latest_pt": str(old_pt),
+                "latest_pth": str(old_pth),
+                "channels": 64,
+                "num_blocks": 6,
+            }
+        ),
+        encoding="utf-8",
+    )
+    resumed_cfg, _ = train_loop._build_run_config(
+        train_loop._parse_args(
+            ["--run-dir", str(run_dir), "--ckpt-prefix", "t"]
+        )
+    )
+    assert (resumed_cfg.arch, resumed_cfg.channels, resumed_cfg.num_blocks) == (
+        "v1",
+        64,
+        6,
+    )
+    resumed_state = train_loop.load_state(resumed_cfg, None, 0)
+    assert resumed_state["arch"] == "v1"
+
+    # Switching v1 6x64 -> v2 6x64 skips Net2Net and runs shard warm-start.
+    (run_dir / "shards").mkdir(parents=True)
+    (run_dir / "shards" / "gen_0135.npy").write_bytes(b"shard")
+    v2_cfg, _ = train_loop._build_run_config(
+        train_loop._parse_args(
+            ["--run-dir", str(run_dir), "--ckpt-prefix", "t", "--arch", "v2"]
+        )
+    )
+    assert (v2_cfg.arch, v2_cfg.channels, v2_cfg.num_blocks) == ("v2", 64, 6)
+
+    def _forbid_net2net(*unused_args: Any, **unused_kw: Any) -> Any:
+        del unused_args, unused_kw
+        raise AssertionError("Net2Net must be skipped when arch changes")
+
+    monkeypatch.setattr(train_loop, "_try_net2net_upgrade", _forbid_net2net)
+    seen_cmds: list[list[str]] = []
+
+    def _fake_stream(
+        cmd: list[str], env: dict[str, str], log_path: pathlib.Path
+    ) -> tuple[list[str], float]:
+        del env, log_path
+        seen_cmds.append(cmd)
+        prefix = pathlib.Path(cmd[cmd.index("--save-name") + 1])
+        pathlib.Path(f"{prefix}0.pt").write_bytes(b"v2-pt")
+        pathlib.Path(f"{prefix}0.pth").write_bytes(b"v2-pth")
+        return ["val epoch 0: total=1.0 policy=0.5 win=0.3 score=0.2\n"], 0.1
+
+    monkeypatch.setattr(train_loop, "_stream_command_to_log", _fake_stream)
+    upgraded = train_loop.warm_start_architecture(
+        v2_cfg, resumed_state, epochs=1, lr=1e-3, samples_per_epoch=1
+    )
+    assert "--arch" in seen_cmds[0]
+    assert seen_cmds[0][seen_cmds[0].index("--arch") + 1] == "v2"
+    assert upgraded["arch"] == "v2"
+    assert pathlib.Path(upgraded["latest_pth"]).name == "t_gen0135_v2_b6c64.pth"
+    assert old_pth.read_bytes() == b"v1-pth"
+
+    # Resuming v2 state without --arch inherits "v2"; v2 -> v1 is a downgrade.
+    train_loop.save_state(v2_cfg, upgraded)
+    inherited_v2, _ = train_loop._build_run_config(
+        train_loop._parse_args(["--run-dir", str(run_dir)])
+    )
+    assert inherited_v2.arch == "v2"
+    with pytest.raises(RuntimeError, match="downgrade"):
+        train_loop.warm_start_architecture(resumed_cfg, dict(upgraded))
+
+    # Collapse quarantine moves v2 upgrade anchors too.
+    moved = train_loop.quarantine_collapsed_checkpoints(v2_cfg, 136)
+    assert moved >= 2
+    assert (ckpt / "quarantined" / "t_gen0135_v2_b6c64.pth").exists()
+
+
+def test_load_state_rejects_seed_arch_mismatch(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    monkeypatch.setattr(train_loop, "CKPT_DIR", ckpt)
+    seed_pth = ckpt / "t_gen0000.pth"
+    seed_pth.write_bytes(b"v1-seed")
+    monkeypatch.setattr(
+        train_loop, "checkpoint_arch_spec", lambda _p: ("v1", 48, 4)
+    )
+
+    run_dir = tmp_path / "fresh_v2"
+    v2_cfg, _ = train_loop._build_run_config(
+        train_loop._parse_args(
+            ["--run-dir", str(run_dir), "--ckpt-prefix", "t", "--arch", "v2"]
+        )
+    )
+    with pytest.raises(
+        ValueError,
+        match=r"architecture 'v1'.*--arch 'v2'.*Move the seed.*--arch v1",
+    ):
+        train_loop.load_state(v2_cfg, init_pth=None, init_gen=0)
+
+
+def test_valid_arches_in_sync() -> None:
+    assert train_loop.VALID_ARCHES == train_net.VALID_ARCHES
+    net_mod = pytest.importorskip("net")
+    assert train_loop.VALID_ARCHES == net_mod.VALID_ARCHES

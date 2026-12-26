@@ -43,6 +43,9 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 CKPT_DIR = REPO_ROOT / "checkpoints"
 ROOST_BIN = REPO_ROOT / "cpp" / "build-release" / "roost"
 
+ARCH = "v1"
+# Keep VALID_ARCHES in sync with net.py and train_net.py.
+VALID_ARCHES: tuple[str, ...] = ("v1", "v2")
 CHANNELS = 48
 NUM_BLOCKS = 4
 BATCH_SIZE = 256
@@ -87,6 +90,7 @@ class RunConfig:
     max_window_bytes: int
     promote_envgo: bool = True
     gpus: int = 0
+    arch: str = ARCH
     channels: int = CHANNELS
     num_blocks: int = NUM_BLOCKS
     amp: bool = False
@@ -260,6 +264,18 @@ def _audit_shard(shard_path: pathlib.Path) -> dict[str, Any]:
     }
 
 
+def _arch_rank(arch: str) -> int:
+    """Returns ordinal upgrade rank for a model architecture identifier."""
+    return 2 if arch == "v2" else 1
+
+
+def _arch_tag(arch: str, num_blocks: int, channels: int) -> str:
+    """Builds the checkpoint filename suffix tag for an upgraded arch."""
+    if arch == ARCH:
+        return f"b{num_blocks}c{channels}"
+    return f"{arch}_b{num_blocks}c{channels}"
+
+
 # Keep companion .own.npy naming in sync with
 # generate_data.ownership_path_for and tools/kaggle_session.py.
 def _own_path_for(shard_path: pathlib.Path) -> pathlib.Path:
@@ -272,28 +288,29 @@ def _own_path_for(shard_path: pathlib.Path) -> pathlib.Path:
     return shard_path.with_name(f"{shard_path.name}.own.npy")
 
 
-def checkpoint_arch(pth_path: pathlib.Path) -> tuple[int, int] | None:
-    """Infers ``(channels, num_blocks)`` from a PyTorch ``.pth`` state dict."""
+def checkpoint_arch_spec(pth_path: pathlib.Path) -> tuple[str, int, int] | None:
+    """Infers ``(arch, channels, num_blocks)`` from a ``.pth`` state dict."""
     if not pth_path.exists():
         return None
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
     try:
         import torch  # noqa: PLC0415
 
+        import net  # noqa: PLC0415
+
         state_dict = torch.load(pth_path, map_location="cpu", weights_only=True)
+        if not isinstance(state_dict, dict):
+            return None
+        return net.infer_arch_spec(state_dict)
     except Exception:  # noqa: BLE001
         return None
-    if not isinstance(state_dict, dict):
-        return None
-    stem = state_dict.get("conv_block.conv1.weight")
-    if stem is None or not hasattr(stem, "shape") or len(stem.shape) < 1:
-        return None
-    channels = int(stem.shape[0])
-    num_blocks = sum(
-        1
-        for key in state_dict
-        if re.fullmatch(r"res_blocks\.\d+\.conv1\.weight", str(key))
-    )
-    return (channels, num_blocks) if num_blocks > 0 else None
+
+
+def checkpoint_arch(pth_path: pathlib.Path) -> tuple[int, int] | None:
+    """Infers ``(channels, num_blocks)`` from a PyTorch ``.pth`` state dict."""
+    spec = checkpoint_arch_spec(pth_path)
+    return (spec[1], spec[2]) if spec is not None else None
 
 
 def export_seed_checkpoint(
@@ -302,6 +319,7 @@ def export_seed_checkpoint(
     out_pt: pathlib.Path,
     channels: int = CHANNELS,
     num_blocks: int = NUM_BLOCKS,
+    arch: str = ARCH,
 ) -> None:
     """Copies a seed ``.pth`` and re-exports TorchScript with local PyTorch.
 
@@ -314,15 +332,24 @@ def export_seed_checkpoint(
         out_pt: Destination TorchScript path.
         channels: ResNet filter width.
         num_blocks: Number of residual blocks.
+        arch: Model architecture version (``"v1"`` or ``"v2"``).
     """
-    sys.path.insert(0, str(REPO_ROOT))
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
     import torch  # noqa: PLC0415
 
     import macros  # noqa: PLC0415
     import net  # noqa: PLC0415
 
-    model = net.Net(macros.BOARD_SIZE, channels, num_blocks)
     state_dict = torch.load(init_pth, map_location="cpu", weights_only=True)
+    inferred_arch, _, _ = net.infer_arch_spec(state_dict)
+    if inferred_arch != arch:
+        raise ValueError(
+            f"Seed checkpoint {init_pth} has architecture {inferred_arch!r}, "
+            f"not requested --arch {arch!r}. Move the seed checkpoint or "
+            f"pass --arch {inferred_arch}."
+        )
+    model = net.build_net(arch, macros.BOARD_SIZE, channels, num_blocks)
     model.load_state_dict(state_dict)
     model.eval()
     out_pth.parent.mkdir(parents=True, exist_ok=True)
@@ -338,6 +365,7 @@ def init_fresh_checkpoint(
     seed: int = 42,
     channels: int = CHANNELS,
     num_blocks: int = NUM_BLOCKS,
+    arch: str = ARCH,
 ) -> None:
     """Initializes a fresh random ResNet and exports ``.pth`` and ``.pt``.
 
@@ -347,15 +375,17 @@ def init_fresh_checkpoint(
         seed: PyTorch RNG seed for reproducible fresh initialization.
         channels: ResNet filter width.
         num_blocks: Number of residual blocks.
+        arch: Model architecture version (``"v1"`` or ``"v2"``).
     """
-    sys.path.insert(0, str(REPO_ROOT))
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
     import torch  # noqa: PLC0415
 
     import macros  # noqa: PLC0415
     import net  # noqa: PLC0415
 
     torch.manual_seed(seed)
-    model = net.Net(macros.BOARD_SIZE, channels, num_blocks)
+    model = net.build_net(arch, macros.BOARD_SIZE, channels, num_blocks)
     model.eval()
     out_pth.parent.mkdir(parents=True, exist_ok=True)
     tmp_pth = out_pth.with_name(out_pth.name + ".tmp")
@@ -383,6 +413,8 @@ def load_state(
             state["unaugmented_since_gen"] = (
                 int(state.get("completed_gen", 0)) + 1
             )
+        if "arch" not in state:
+            state["arch"] = ARCH
         return state
     if init_pth is None:
         default = CKPT_DIR / f"{cfg.ckpt_prefix}_gen{init_gen:04d}.pth"
@@ -396,16 +428,18 @@ def load_state(
                 seed_pt,
                 channels=cfg.channels,
                 num_blocks=cfg.num_blocks,
+                arch=cfg.arch,
             )
             log(
-                f"Initialized fresh random {cfg.num_blocks}x{cfg.channels} "
-                f"Gen 0 model -> {seed_pt}"
+                f"Initialized fresh random {cfg.arch} "
+                f"{cfg.num_blocks}x{cfg.channels} Gen 0 model -> {seed_pt}"
             )
             return {
                 "completed_gen": 0,
                 "total_games": 0,
                 "latest_pt": str(seed_pt),
                 "latest_pth": str(seed_pth),
+                "arch": cfg.arch,
                 "channels": cfg.channels,
                 "num_blocks": cfg.num_blocks,
                 "unaugmented_since_gen": 0,
@@ -415,6 +449,13 @@ def load_state(
             raise FileNotFoundError(
                 f"No {cfg.state_path} and no --init-pth; expected {default}."
             )
+    seed_spec = checkpoint_arch_spec(init_pth)
+    if seed_spec is not None and seed_spec[0] != cfg.arch:
+        raise ValueError(
+            f"Seed checkpoint {init_pth} has architecture {seed_spec[0]!r}, "
+            f"not requested --arch {cfg.arch!r}. Move the seed checkpoint or "
+            f"pass --arch {seed_spec[0]}."
+        )
     seed_pth = CKPT_DIR / f"{cfg.ckpt_prefix}_gen{init_gen:04d}.pth"
     seed_pt = CKPT_DIR / f"{cfg.ckpt_prefix}_gen{init_gen:04d}.pt"
     tmp_pth = seed_pth.with_name(seed_pth.name + ".seed")
@@ -425,10 +466,11 @@ def load_state(
         seed_pt,
         channels=cfg.channels,
         num_blocks=cfg.num_blocks,
+        arch=cfg.arch,
     )
     tmp_pth.unlink(missing_ok=True)
     log(
-        f"Seeded gen {init_gen} ({cfg.num_blocks}x{cfg.channels}) "
+        f"Seeded gen {init_gen} ({cfg.arch} {cfg.num_blocks}x{cfg.channels}) "
         f"from {init_pth} -> {seed_pt}"
     )
     return {
@@ -436,6 +478,7 @@ def load_state(
         "total_games": 0,
         "latest_pt": str(seed_pt),
         "latest_pth": str(seed_pth),
+        "arch": cfg.arch,
         "channels": cfg.channels,
         "num_blocks": cfg.num_blocks,
         "unaugmented_since_gen": 0,
@@ -460,7 +503,7 @@ def _find_rollback_checkpoint(
     ``first_bad - 1`` produced the first bad shard. Rollback starts at
     ``first_bad - 2``.
     """
-    target_arch = (cfg.channels, cfg.num_blocks)
+    target_spec = (cfg.arch, cfg.channels, cfg.num_blocks)
     arch_start = int(state.get("arch_start_gen", 0))
     for gen in range(first_bad - 2, -1, -1):
         candidates = [
@@ -470,7 +513,7 @@ def _find_rollback_checkpoint(
             )
         ]
         if arch_start > 0 and gen == arch_start:
-            tag = f"b{cfg.num_blocks}c{cfg.channels}"
+            tag = _arch_tag(cfg.arch, cfg.num_blocks, cfg.channels)
             candidates.insert(
                 0,
                 (
@@ -481,8 +524,8 @@ def _find_rollback_checkpoint(
         for pt, pth in candidates:
             if not (pt.exists() and pth.exists()):
                 continue
-            arch = checkpoint_arch(pth)
-            if arch is not None and arch != target_arch:
+            spec = checkpoint_arch_spec(pth)
+            if spec is not None and spec != target_spec:
                 continue
             return {"gen": gen, "pt": str(pt), "pth": str(pth)}
     return None
@@ -565,7 +608,8 @@ def quarantine_collapsed_checkpoints(cfg: RunConfig, first_bad_gen: int) -> int:
     min_bad_ckpt = max(1, first_bad_gen - 1)
     quarantine_dir = CKPT_DIR / "quarantined"
     pattern = re.compile(
-        rf"{re.escape(cfg.ckpt_prefix)}_gen(\d+)(?:_b\d+c\d+)?\.(?:pt|pth)$"
+        rf"{re.escape(cfg.ckpt_prefix)}_gen(\d+)"
+        r"(?:_(?:v\d+_)?b\d+c\d+)?\.(?:pt|pth)$"
     )
     moved = 0
     for ckpt in sorted(CKPT_DIR.iterdir()):
@@ -893,6 +937,8 @@ def _run_train_net(
         str(cfg.window_dir),
         "--save-name",
         str(prefix),
+        "--arch",
+        cfg.arch,
         "--channels",
         str(cfg.channels),
         "--num-blocks",
@@ -1176,6 +1222,7 @@ def _try_net2net_upgrade(
     state: dict[str, Any],
     old_arch: tuple[int, int],
     latest_pth: pathlib.Path,
+    old_arch_name: str = ARCH,
 ) -> dict[str, Any] | None:
     """Runs function-preserving Net2Net expansion; returns None on fallback."""
     if (
@@ -1216,6 +1263,7 @@ def _try_net2net_upgrade(
     tmp_pth.unlink(missing_ok=True)
     tmp_pt.unlink(missing_ok=True)
 
+    state["arch"] = cfg.arch
     state["channels"] = cfg.channels
     state["num_blocks"] = cfg.num_blocks
     state["arch_start_gen"] = gen
@@ -1227,6 +1275,9 @@ def _try_net2net_upgrade(
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "at_gen": gen,
             "method": "net2net",
+            # Net2Net expansion runs only for v1 -> v1 upgrades.
+            "from_arch_name": old_arch_name,
+            "to_arch_name": cfg.arch,
             "from_arch": [old_arch[0], old_arch[1]],
             "to_arch": [cfg.channels, cfg.num_blocks],
             "train_sec": round(elapsed, 2),
@@ -1241,6 +1292,22 @@ def _try_net2net_upgrade(
     return state
 
 
+def _resolve_old_arch_spec(
+    state: dict[str, Any], latest_pth: pathlib.Path
+) -> tuple[str, int, int] | None:
+    """Returns ``(arch, channels, num_blocks)`` for the prior checkpoint."""
+    spec = checkpoint_arch_spec(latest_pth)
+    if spec is not None:
+        return spec
+    if "channels" in state and "num_blocks" in state:
+        return (
+            str(state.get("arch", ARCH)),
+            int(state["channels"]),
+            int(state["num_blocks"]),
+        )
+    return None
+
+
 def warm_start_architecture(
     cfg: RunConfig,
     state: dict[str, Any],
@@ -1251,33 +1318,43 @@ def warm_start_architecture(
 ) -> dict[str, Any]:
     """Expands or warm-starts a resized network when architecture changes.
 
-    When channels and blocks only grow, applies function-preserving Net2Net
-    weight expansion from the latest ``.pth`` checkpoint. Falls back to
-    supervised warm-start on kept replay shards when shrinking or when weight
-    expansion cannot run.
+    When channels and blocks only grow within ``v1``, applies
+    function-preserving Net2Net weight expansion from the latest ``.pth``
+    checkpoint. Falls back to supervised warm-start on kept replay shards when
+    switching model architecture, shrinking, or when weight expansion fails.
     """
-    target_arch = (cfg.channels, cfg.num_blocks)
+    target_spec = (cfg.arch, cfg.channels, cfg.num_blocks)
     latest_pth = pathlib.Path(state["latest_pth"])
-    old_arch = checkpoint_arch(latest_pth)
-    if old_arch is None and "channels" in state and "num_blocks" in state:
-        old_arch = (int(state["channels"]), int(state["num_blocks"]))
-    if old_arch is None or old_arch == target_arch:
+    old_spec = _resolve_old_arch_spec(state, latest_pth)
+    if old_spec is None or old_spec == target_spec:
+        state["arch"] = cfg.arch
         state["channels"] = cfg.channels
         state["num_blocks"] = cfg.num_blocks
         return state
-    if (
-        cfg.channels < old_arch[0] or cfg.num_blocks < old_arch[1]
-    ) and not allow_arch_downgrade:
+    old_arch_name, old_channels, old_blocks = old_spec
+    is_downgrade = (
+        cfg.channels < old_channels
+        or cfg.num_blocks < old_blocks
+        or _arch_rank(cfg.arch) < _arch_rank(old_arch_name)
+    )
+    if is_downgrade and not allow_arch_downgrade:
         raise RuntimeError(
-            f"Refusing architecture downgrade from "
-            f"{old_arch[1]}x{old_arch[0]} to "
+            f"Refusing architecture downgrade from {old_arch_name} "
+            f"{old_blocks}x{old_channels} to {cfg.arch} "
             f"{cfg.num_blocks}x{cfg.channels}; pass --allow-arch-downgrade "
-            "to allow shrinking."
+            "to allow shrinking or reverting architecture."
         )
 
-    expanded = _try_net2net_upgrade(cfg, state, old_arch, latest_pth)
-    if expanded is not None:
-        return expanded
+    if old_arch_name == cfg.arch == ARCH:
+        expanded = _try_net2net_upgrade(
+            cfg,
+            state,
+            (old_channels, old_blocks),
+            latest_pth,
+            old_arch_name=old_arch_name,
+        )
+        if expanded is not None:
+            return expanded
 
     gen = int(state["completed_gen"])
     legacy_before = int(state.get("unaugmented_since_gen", 0))
@@ -1286,7 +1363,8 @@ def warm_start_architecture(
     )
     if win_count == 0:
         raise RuntimeError(
-            f"Cannot upgrade architecture from {old_arch[1]}x{old_arch[0]} to "
+            f"Cannot upgrade architecture from {old_arch_name} "
+            f"{old_blocks}x{old_channels} to {cfg.arch} "
             f"{cfg.num_blocks}x{cfg.channels}: no shards in {cfg.shards_dir}. "
             "Attach prior shards or start a fresh --run-dir."
         )
@@ -1296,7 +1374,8 @@ def warm_start_architecture(
         else max(1, round(600 * cfg.games_scale))
     )
     log(
-        f"Architecture change detected ({old_arch[1]}x{old_arch[0]} -> "
+        f"Architecture change detected ({old_arch_name} "
+        f"{old_blocks}x{old_channels} -> {cfg.arch} "
         f"{cfg.num_blocks}x{cfg.channels} at gen {gen:04d}): warm-starting on "
         f"{win_count} replay shard(s) ({epochs} epochs, lr={lr:g}, "
         f"samples/ep={spe}, include_prob={inc_prob})..."
@@ -1314,7 +1393,7 @@ def warm_start_architecture(
         log_path=cfg.logs_dir / f"train_net_upgrade_gen{gen:04d}.log",
         legacy_before_gen=legacy_before,
     )
-    tag = f"b{cfg.num_blocks}c{cfg.channels}"
+    tag = _arch_tag(cfg.arch, cfg.num_blocks, cfg.channels)
     out_pt = CKPT_DIR / f"{cfg.ckpt_prefix}_gen{gen:04d}_{tag}.pt"
     out_pth = CKPT_DIR / f"{cfg.ckpt_prefix}_gen{gen:04d}_{tag}.pth"
     _promote_checkpoint(cfg, best_pt, best_pth, out_pt, out_pth)
@@ -1322,6 +1401,7 @@ def warm_start_architecture(
         pathlib.Path(f"{prefix}{ep}.pt").unlink(missing_ok=True)
         pathlib.Path(f"{prefix}{ep}.pth").unlink(missing_ok=True)
 
+    state["arch"] = cfg.arch
     state["channels"] = cfg.channels
     state["num_blocks"] = cfg.num_blocks
     state["arch_start_gen"] = gen
@@ -1333,7 +1413,9 @@ def warm_start_architecture(
             "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "at_gen": gen,
             "method": "shard_warm_start",
-            "from_arch": [old_arch[0], old_arch[1]],
+            "from_arch_name": old_arch_name,
+            "to_arch_name": cfg.arch,
+            "from_arch": [old_channels, old_blocks],
             "to_arch": [cfg.channels, cfg.num_blocks],
             "shards": win_count,
             "epochs": epochs,
@@ -1344,7 +1426,7 @@ def warm_start_architecture(
     )
     state["arch_upgrades"] = upgrades
     log(
-        f"Warm-start {cfg.num_blocks}x{cfg.channels} COMPLETE in "
+        f"Warm-start {cfg.arch} {cfg.num_blocks}x{cfg.channels} COMPLETE in "
         f"{elapsed:.1f}s -> {out_pt} | "
         f"val_total={best_metrics.get('val_total', -1):.4f} "
         f"(pol={best_metrics.get('val_policy', -1):.4f}, "
@@ -1472,6 +1554,7 @@ def run_generation(cfg: RunConfig, state: dict[str, Any]) -> dict[str, Any]:
     state["total_games"] = int(state["total_games"]) + n_games
     state["latest_pt"] = str(out_pt)
     state["latest_pth"] = str(out_pth)
+    state["arch"] = cfg.arch
     state["channels"] = cfg.channels
     state["num_blocks"] = cfg.num_blocks
     save_state(cfg, state)
@@ -1479,6 +1562,7 @@ def run_generation(cfg: RunConfig, state: dict[str, Any]) -> dict[str, Any]:
     record = {
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "gen": gen,
+        "arch": cfg.arch,
         "channels": cfg.channels,
         "num_blocks": cfg.num_blocks,
         "games_added": n_games,
@@ -1528,6 +1612,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=0,
         help="Generation number of the seed checkpoint.",
+    )
+    parser.add_argument(
+        "--arch",
+        choices=VALID_ARCHES,
+        default=None,
+        help="Model architecture (inherits on resume, else v1).",
     )
     parser.add_argument(
         "--channels",
@@ -1700,6 +1790,37 @@ def _handle_collapse(
     sys.exit(3)
 
 
+def _resolve_target_arch_spec(
+    run_dir: pathlib.Path,
+    ckpt_prefix: str,
+    init_pth: pathlib.Path | None,
+    init_gen: int,
+    req_arch: str | None,
+    req_channels: int | None,
+    req_num_blocks: int | None,
+) -> tuple[str, int, int]:
+    """Resolves target arch spec, inheriting prior state on resume."""
+    inherited: tuple[str, int, int] | None = None
+    state_path = run_dir / "state.json"
+    if state_path.exists():
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        latest_pth = pathlib.Path(state["latest_pth"])
+        if not latest_pth.exists() and (CKPT_DIR / latest_pth.name).exists():
+            latest_pth = CKPT_DIR / latest_pth.name
+        inherited = _resolve_old_arch_spec(state, latest_pth)
+    else:
+        seed = init_pth or (CKPT_DIR / f"{ckpt_prefix}_gen{init_gen:04d}.pth")
+        if seed.exists():
+            inherited = checkpoint_arch_spec(seed)
+    base_a, base_c, base_b = (
+        inherited if inherited is not None else (ARCH, CHANNELS, NUM_BLOCKS)
+    )
+    arch = req_arch if req_arch is not None else base_a
+    channels = req_channels if req_channels is not None else base_c
+    num_blocks = req_num_blocks if req_num_blocks is not None else base_b
+    return arch, channels, num_blocks
+
+
 def _resolve_target_arch(
     run_dir: pathlib.Path,
     ckpt_prefix: str,
@@ -1709,25 +1830,15 @@ def _resolve_target_arch(
     req_num_blocks: int | None,
 ) -> tuple[int, int]:
     """Resolves target ``(channels, num_blocks)``, inheriting on resume."""
-    inherited: tuple[int, int] | None = None
-    state_path = run_dir / "state.json"
-    if state_path.exists():
-        state = json.loads(state_path.read_text(encoding="utf-8"))
-        latest_pth = pathlib.Path(state["latest_pth"])
-        if not latest_pth.exists() and (CKPT_DIR / latest_pth.name).exists():
-            latest_pth = CKPT_DIR / latest_pth.name
-        inherited = checkpoint_arch(latest_pth)
-        if inherited is None and "channels" in state and "num_blocks" in state:
-            inherited = (int(state["channels"]), int(state["num_blocks"]))
-    else:
-        seed = init_pth or (CKPT_DIR / f"{ckpt_prefix}_gen{init_gen:04d}.pth")
-        if seed.exists():
-            inherited = checkpoint_arch(seed)
-    base_c, base_b = (
-        inherited if inherited is not None else (CHANNELS, NUM_BLOCKS)
+    _, channels, num_blocks = _resolve_target_arch_spec(
+        run_dir=run_dir,
+        ckpt_prefix=ckpt_prefix,
+        init_pth=init_pth,
+        init_gen=init_gen,
+        req_arch=None,
+        req_channels=req_channels,
+        req_num_blocks=req_num_blocks,
     )
-    channels = req_channels if req_channels is not None else base_c
-    num_blocks = req_num_blocks if req_num_blocks is not None else base_b
     return channels, num_blocks
 
 
@@ -1758,11 +1869,12 @@ def _build_run_config(
     if not run_dir.is_absolute():
         run_dir = REPO_ROOT / run_dir
     init_pth = pathlib.Path(args.init_pth) if args.init_pth else None
-    channels, num_blocks = _resolve_target_arch(
+    arch, channels, num_blocks = _resolve_target_arch_spec(
         run_dir=run_dir,
         ckpt_prefix=args.ckpt_prefix,
         init_pth=init_pth,
         init_gen=args.init_gen,
+        req_arch=args.arch,
         req_channels=args.channels,
         req_num_blocks=args.num_blocks,
     )
@@ -1776,6 +1888,7 @@ def _build_run_config(
         max_window_bytes=int(args.max_window_gb * 1e9),
         promote_envgo=not args.no_promote_envgo,
         gpus=max(0, args.gpus),
+        arch=arch,
         channels=channels,
         num_blocks=num_blocks,
         amp=args.amp,
@@ -1783,6 +1896,12 @@ def _build_run_config(
         weight_decay=args.weight_decay,
         with_ownership=args.with_ownership,
     )
+    if cfg.with_ownership and cfg.arch == ARCH:
+        log(
+            "Warning: --with-ownership writes .own.npy files, but "
+            "architecture v1 ignores ownership targets; pass --arch v2 to "
+            "train the ownership head."
+        )
     return cfg, init_pth
 
 

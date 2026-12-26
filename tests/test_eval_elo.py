@@ -66,6 +66,7 @@ def test_infer_gen_arch_suffix_even_games_threads_and_stderr(
 ) -> None:
     assert eval_elo.infer_gen(pathlib.Path("gpu_gen0005.pt")) == 5
     assert eval_elo.infer_gen(pathlib.Path("gpu_gen0140_b6c64.pt")) == 140
+    assert eval_elo.infer_gen(pathlib.Path("gpu_gen0140_v2_b6c64.pt")) == 140
     assert eval_elo.infer_gen(pathlib.Path("gpu_latest.pt")) is None
 
     cand = tmp_path / "c.pt"

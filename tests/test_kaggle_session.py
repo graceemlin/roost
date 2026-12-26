@@ -714,3 +714,67 @@ def test_package_and_restore_include_companion_own_shards(
     assert (
         repo2 / "runs" / "gpu" / "shards" / "gen_0004.own.npy"
     ).read_bytes() == b"own"
+
+
+@pytest.mark.parametrize("arch", ["v1", "v2"])
+def test_reexport_pt_from_pth_supports_v1_and_v2(
+    tmp_path: pathlib.Path, arch: str
+) -> None:
+    torch_mod = pytest.importorskip("torch")
+    net_mod = pytest.importorskip("net")
+
+    torch_mod.manual_seed(19)
+    model = net_mod.build_net(arch, 9, num_filters=8, num_blocks=2)
+    model.eval()
+    pth_path = tmp_path / f"ckpt_{arch}.pth"
+    pt_path = tmp_path / f"ckpt_{arch}.pt"
+    torch_mod.save(model.state_dict(), pth_path)
+
+    kaggle_session._reexport_pt_from_pth(pth_path, pt_path)
+    assert pt_path.exists()
+    scripted = torch_mod.jit.load(str(pt_path), map_location="cpu")
+    scripted.eval()
+    x = torch_mod.randn((2, 9, 9, 9), dtype=torch_mod.float32)
+    with torch_mod.no_grad():
+        eager_out = model(x)
+        jit_out = scripted(x)
+    assert len(jit_out) == 3
+    for eager_t, jit_t in zip(eager_out, jit_out, strict=True):
+        assert torch_mod.allclose(eager_t, jit_t, atol=1e-5)
+
+
+def test_v1_to_v2_warm_start_triggers_immediate_package(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    run_dir = repo / "runs" / "gpu"
+    out_dir = tmp_path / "out"
+    monkeypatch.setattr(kaggle_session, "REPO_ROOT", repo)
+    monkeypatch.setattr(kaggle_session, "CKPT_DIR", repo / "checkpoints")
+
+    _write_live_state(repo, run_dir, "gpu", gen=135, suffix="_b6c64")
+    initial_sig = kaggle_session._state_signature(run_dir)
+    assert initial_sig is not None
+
+    _write_live_state(repo, run_dir, "gpu", gen=135, suffix="_v2_b6c64")
+    sig, _ = kaggle_session._maybe_checkpoint_line(
+        line=(
+            "[2026-12-26] Starting trainer at gen 135 (6x64, total_games=13500)"
+        ),
+        run_dir=run_dir,
+        prefix="gpu",
+        out_dir=out_dir,
+        initial_sig=initial_sig,
+        last_packaged_sig=None,
+        last_package_time=0.0,
+        package_interval_mins=45.0,
+    )
+    assert sig is not None
+    assert sig[1].endswith("gpu_gen0135_v2_b6c64.pth")
+    tarball = out_dir / kaggle_session.STATE_TARBALL
+    assert tarball.exists()
+    assert (out_dir / "gpu_latest.pth").read_bytes() == b"pth-135_v2_b6c64"
+    with tarfile.open(tarball, "r:gz") as tf:
+        names = set(tf.getnames())
+    assert "checkpoints/gpu_gen0135_v2_b6c64.pth" in names
+    assert "checkpoints/gpu_gen0135_v2_b6c64.pt" in names

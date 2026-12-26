@@ -3203,4 +3203,13 @@ TEST(GameTest, ZobristRejectsInvalidSizesAndUsesSixtyFourBitEntropy) {
   }
 }
 
+TEST(GameTest, RandomPlayerThrowsOnFinishedGame) {
+  RandomPlayer player;
+  game::GameState finished(7.5f);
+  finished.move(game::Action(game::Color::kBlack, game::ActionType::kPass));
+  finished.move(game::Action(game::Color::kWhite, game::ActionType::kPass));
+  ASSERT_TRUE(finished.done());
+  EXPECT_THROW((void)player.get_move(finished), std::logic_error);
+}
+
 }  // namespace

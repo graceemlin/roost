@@ -1,6 +1,7 @@
 #include "play/Match.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -15,6 +16,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -83,6 +85,16 @@ std::pair<double, double> CouponCountBounds(const float min_top_coupon,
       std::min(static_cast<double>(game::kMaxCoupons),
                std::floor(static_cast<double>(max_top_coupon) / d_step + 1e-9));
   return {lo_d, hi_d};
+}
+
+std::uint64_t NextTempSuffix() {
+  static const std::uint64_t kProcessNonce = []() {
+    std::random_device rd;
+    return (static_cast<std::uint64_t>(rd()) << 32U) ^
+           static_cast<std::uint64_t>(rd());
+  }();
+  static std::atomic<std::uint64_t> counter{0};
+  return kProcessNonce ^ counter.fetch_add(1, std::memory_order_relaxed);
 }
 
 void ValidateMatchConfig(const MatchConfig& cfg) {
@@ -334,17 +346,37 @@ float Match::run(int game_id) {
   std::filesystem::create_directories(out_dir);
   const std::filesystem::path out_path =
       out_dir / (std::to_string(game_id) + ".sgf");
-  std::ofstream outfile(out_path);
-  if (!outfile) {
-    throw std::runtime_error("Failed to open SGF output file: " +
-                             out_path.string());
+  const std::filesystem::path tmp_path =
+      out_dir / (std::to_string(game_id) + ".sgf." +
+                 std::to_string(NextTempSuffix()) + ".tmp");
+  auto cleanup_tmp = [&tmp_path]() noexcept {
+    std::error_code ec;
+    std::filesystem::remove(tmp_path, ec);
+  };
+  {
+    std::ofstream outfile(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!outfile) {
+      throw std::runtime_error("Failed to open SGF output file: " +
+                               tmp_path.string());
+    }
+    outfile << sgf_string;
+    outfile.flush();
+    const bool write_ok = outfile.good();
+    outfile.close();
+    if (!write_ok || !outfile) {
+      cleanup_tmp();
+      throw std::runtime_error("Failed to write SGF output file: " +
+                               tmp_path.string());
+    }
   }
-  outfile << sgf_string;
-  if (!outfile) {
-    throw std::runtime_error("Failed to write SGF output file: " +
-                             out_path.string());
+  std::error_code rename_ec;
+  std::filesystem::rename(tmp_path, out_path, rename_ec);
+  if (rename_ec) {
+    cleanup_tmp();
+    throw std::runtime_error(
+        "Failed to rename SGF output file: " + out_path.string() + " (" +
+        rename_ec.message() + ")");
   }
-  outfile.close();
 
   if (resigned) {
     return state.winner() == game::Color::kBlack ? 1.0f : -1.0f;

@@ -3161,4 +3161,28 @@ TEST(GameTest, GameStateAndMatchRejectOutOfRangeKomiAndCoupons) {
   EXPECT_THROW((void)Match(p1, p2, huge_komi), std::invalid_argument);
 }
 
+TEST(GameTest, AtomicSgfWriteProducesTargetAndLeavesNoTempFile) {
+  auto p1 = std::make_shared<RandomPlayer>();
+  auto p2 = std::make_shared<RandomPlayer>();
+  const auto stamp =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path() /
+      ("roost_atomic_sgf_" + std::to_string(stamp));
+  MatchConfig atomic_cfg;
+  atomic_cfg.output_dir = tmp_dir.string();
+  Match atomic_match(p1, p2, atomic_cfg);
+  (void)atomic_match.run(7);
+
+  EXPECT_TRUE(std::filesystem::exists(tmp_dir / "7.sgf"));
+  int entry_count = 0;
+  for (const std::filesystem::directory_entry& entry :
+       std::filesystem::directory_iterator(tmp_dir)) {
+    EXPECT_EQ(entry.path().filename(), "7.sgf");
+    ++entry_count;
+  }
+  EXPECT_EQ(entry_count, 1);
+  std::filesystem::remove_all(tmp_dir);
+}
+
 }  // namespace

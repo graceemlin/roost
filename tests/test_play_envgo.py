@@ -656,3 +656,34 @@ def test_engine_label_basename_and_terminal_and_probe_error_handling(
     err_session.moves.clear()
     with pytest.raises(RuntimeError, match="primary probe error"):
         err_session.probe_current_temperature()
+
+
+def test_play_envgo_threads_forwarding_and_bounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    parsed_default = play_envgo.build_arg_parser().parse_args([])
+    assert parsed_default.threads is None
+    parsed_set = play_envgo.build_arg_parser().parse_args(["--threads", "4"])
+    assert parsed_set.threads == 4
+
+    seen_cmds: list[Any] = []
+
+    def _capture_gtp(command: Any = None, **unused_kw: Any) -> _FakeGtpClient:
+        del unused_kw
+        seen_cmds.append(command)
+        return _FakeGtpClient([])
+
+    monkeypatch.setattr(probe_temp, "GtpProbeClient", _capture_gtp)
+    play_envgo.LiveEnvGoSession(engine_cmd="./roost gtp m.pt 200", threads=None)
+    assert seen_cmds[-1] == "./roost gtp m.pt 200"
+
+    play_envgo.LiveEnvGoSession(engine_cmd="./roost gtp m.pt 200", threads=8)
+    assert seen_cmds[-1] == ["./roost", "gtp", "m.pt", "200", "--threads", "8"]
+
+    for bad in (0, -2, 65):
+        with pytest.raises(ValueError, match="threads"):
+            play_envgo.LiveEnvGoSession(
+                engine_cmd="./roost gtp m.pt 200", threads=bad
+            )
+        with pytest.raises(SystemExit):
+            play_envgo.main(["--threads", str(bad)])

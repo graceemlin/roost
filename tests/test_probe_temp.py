@@ -755,3 +755,31 @@ def test_single_sente_parity_bracket_noisy_mast_and_max_coupons_guard() -> None:
             _counting_eval, [], t_min=0.0, t_max=32.0, step=0.5
         )
     assert calls == 0
+
+
+def test_probe_temp_threads_cli_forwarding_and_bounds() -> None:
+    parser = probe_temp.build_arg_parser()
+    default_args = parser.parse_args(["--engine-cmd", "./roost gtp m.pt 100"])
+    assert default_args.threads is None
+    assert probe_temp.append_gtp_threads(default_args.engine_cmd, None) == [
+        "./roost",
+        "gtp",
+        "m.pt",
+        "100",
+    ]
+
+    threaded_args = parser.parse_args(
+        ["--engine-cmd", "./roost gtp m.pt 100", "--threads", "6"]
+    )
+    assert threaded_args.threads == 6
+    assert probe_temp.append_gtp_threads(
+        threaded_args.engine_cmd, threaded_args.threads
+    ) == ["./roost", "gtp", "m.pt", "100", "--threads", "6"]
+
+    for bad in (0, -1, 65):
+        with pytest.raises(ValueError, match="threads"):
+            probe_temp.append_gtp_threads("./roost gtp m.pt 100", bad)
+        with pytest.raises(SystemExit):
+            probe_temp.main(
+                ["--engine-cmd", "./roost gtp m.pt 100", "--threads", str(bad)]
+            )

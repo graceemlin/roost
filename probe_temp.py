@@ -311,6 +311,32 @@ def action_to_gtp_token(action: game.Action) -> str:
     return f"{col_ch}{row_num}"
 
 
+# Keep in sync with kMaxSearchThreads in cpp/src/include/player/MCTS_defs.h.
+MAX_GTP_THREADS: int = 64
+
+
+def validate_gtp_threads(threads: int | None) -> int | None:
+    """Checks optional GTP thread count is in ``[1, MAX_GTP_THREADS]``."""
+    if threads is None:
+        return None
+    if isinstance(threads, bool) or not 1 <= threads <= MAX_GTP_THREADS:
+        raise ValueError(
+            f"--threads must be in [1, {MAX_GTP_THREADS}], got {threads}."
+        )
+    return threads
+
+
+def append_gtp_threads(
+    command: list[str] | str, threads: int | None
+) -> list[str]:
+    """Splits a GTP engine command and appends ``--threads`` when set."""
+    argv = shlex.split(command) if isinstance(command, str) else list(command)
+    validated = validate_gtp_threads(threads)
+    if validated is None:
+        return argv
+    return [*argv, "--threads", str(validated)]
+
+
 class GtpProbeClient:
     """GTP v2 client for probing a Roost Environmental Go engine."""
 
@@ -319,11 +345,12 @@ class GtpProbeClient:
         command: list[str] | str | None = None,
         stdin_stream: Any = None,
         stdout_stream: Any = None,
+        threads: int | None = None,
     ) -> None:
         self._stack = contextlib.ExitStack()
         self._proc: subprocess.Popen[str] | None = None
         if command is not None:
-            argv = shlex.split(command) if isinstance(command, str) else command
+            argv = append_gtp_threads(command, threads)
             self._proc = self._stack.enter_context(
                 subprocess.Popen(
                     argv,
@@ -869,6 +896,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Use fast binary search for switch temperatures instead of sweep.",
     )
     parser.add_argument(
+        "--threads",
+        type=int,
+        default=None,
+        help="Optional search threads forwarded to roost gtp (1..64).",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         dest="as_json",
@@ -880,8 +913,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     """CLI entry point for GTP temperature probing and thermography."""
     args = build_arg_parser().parse_args(argv)
+    try:
+        engine_cmd = append_gtp_threads(args.engine_cmd, args.threads)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     moves = parse_move_list(args.moves)
-    with GtpProbeClient(command=args.engine_cmd) as client:
+    with GtpProbeClient(command=engine_cmd) as client:
         if args.binary_search:
             b_temp = binary_search_temperature(
                 client.evaluate,

@@ -126,6 +126,7 @@ class LiveEnvGoSession:
         gtp_client: probe_temp.GtpProbeClient | None = None,
         python_playouts: int = 60,
         c_score: float = mcts_player.DEFAULT_C_SCORE,
+        threads: int | None = None,
     ) -> None:
         if not math.isfinite(komi):
             raise ValueError("komi must be finite.")
@@ -133,6 +134,7 @@ class LiveEnvGoSession:
             raise ValueError("python_playouts must be >= 1.")
         if not math.isfinite(c_score) or c_score < 0.0:
             raise ValueError("c_score must be finite and non-negative.")
+        probe_temp.validate_gtp_threads(threads)
         self._lock = threading.Lock()
         self._engine_cmd = engine_cmd
         self._owns_gtp = gtp_client is None and engine_cmd is not None
@@ -167,7 +169,12 @@ class LiveEnvGoSession:
         if gtp_client is not None:
             self._gtp = gtp_client
         elif engine_cmd is not None:
-            self._gtp = probe_temp.GtpProbeClient(command=engine_cmd)
+            gtp_cmd: list[str] | str = (
+                probe_temp.append_gtp_threads(engine_cmd, threads)
+                if threads is not None
+                else engine_cmd
+            )
+            self._gtp = probe_temp.GtpProbeClient(command=gtp_cmd)
         try:
             self._sync_gtp()
         except Exception:
@@ -985,6 +992,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Launch interactive browser Goban + live coupon stack panel.",
     )
+    parser.add_argument(
+        "--threads",
+        type=int,
+        default=None,
+        help="Optional search threads forwarded to roost gtp (1..64).",
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     return parser
@@ -993,6 +1006,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> None:
     """CLI entry point for interactive Environmental Go play."""
     args = build_arg_parser().parse_args(argv)
+    try:
+        probe_temp.validate_gtp_threads(args.threads)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     cfg = game.CouponConfig(
         top_coupon=args.top_coupon,
         coupon_step=args.coupon_step,
@@ -1004,6 +1021,7 @@ def main(argv: list[str] | None = None) -> None:
         human_color=args.human_color,
         engine_cmd=args.engine_cmd,
         python_playouts=args.playouts,
+        threads=args.threads,
     )
     try:
         if args.web:

@@ -311,6 +311,22 @@ def checkpoint_arch_spec(pth_path: pathlib.Path) -> tuple[str, int, int] | None:
         return None
 
 
+def _save_checkpoint_pair(
+    torch_mod: Any,
+    model: Any,
+    out_pth: pathlib.Path,
+    out_pt: pathlib.Path,
+) -> None:
+    """Saves a model state dict and TorchScript pair atomically."""
+    out_pth.parent.mkdir(parents=True, exist_ok=True)
+    tmp_pth = out_pth.with_name(out_pth.name + ".tmp")
+    torch_mod.save(model.state_dict(), tmp_pth)
+    os.replace(tmp_pth, out_pth)
+    tmp_pt = out_pt.with_name(out_pt.name + ".tmp")
+    torch_mod.jit.script(model).save(str(tmp_pt))
+    os.replace(tmp_pt, out_pt)
+
+
 def export_seed_checkpoint(
     init_pth: pathlib.Path,
     out_pth: pathlib.Path,
@@ -350,13 +366,7 @@ def export_seed_checkpoint(
     model = net.build_net(arch, macros.BOARD_SIZE, channels, num_blocks)
     model.load_state_dict(state_dict)
     model.eval()
-    out_pth.parent.mkdir(parents=True, exist_ok=True)
-    tmp_pth = out_pth.with_name(out_pth.name + ".tmp")
-    torch.save(model.state_dict(), tmp_pth)
-    os.replace(tmp_pth, out_pth)
-    tmp_pt = out_pt.with_name(out_pt.name + ".tmp")
-    torch.jit.script(model).save(str(tmp_pt))
-    os.replace(tmp_pt, out_pt)
+    _save_checkpoint_pair(torch, model, out_pth, out_pt)
 
 
 def init_fresh_checkpoint(
@@ -387,13 +397,7 @@ def init_fresh_checkpoint(
     torch.manual_seed(seed)
     model = net.build_net(arch, macros.BOARD_SIZE, channels, num_blocks)
     model.eval()
-    out_pth.parent.mkdir(parents=True, exist_ok=True)
-    tmp_pth = out_pth.with_name(out_pth.name + ".tmp")
-    torch.save(model.state_dict(), tmp_pth)
-    os.replace(tmp_pth, out_pth)
-    tmp_pt = out_pt.with_name(out_pt.name + ".tmp")
-    torch.jit.script(model).save(str(tmp_pt))
-    os.replace(tmp_pt, out_pt)
+    _save_checkpoint_pair(torch, model, out_pth, out_pt)
 
 
 def load_state(
@@ -982,6 +986,18 @@ def _run_train_net(
     return best_pt, best_pth, best_metrics, elapsed
 
 
+def _publish_latest_checkpoint(
+    cfg: RunConfig, src_pt: pathlib.Path, src_pth: pathlib.Path
+) -> None:
+    """Atomically updates ``<prefix>_latest`` and optional ``envgo_0``."""
+    pfx = cfg.ckpt_prefix
+    _atomic_copy(src_pt, CKPT_DIR / f"{pfx}_latest.pt")
+    _atomic_copy(src_pth, CKPT_DIR / f"{pfx}_latest.pth")
+    if cfg.promote_envgo:
+        _atomic_copy(src_pt, CKPT_DIR / "envgo_0.pt")
+        _atomic_copy(src_pth, CKPT_DIR / "envgo_0.pth")
+
+
 def _promote_checkpoint(
     cfg: RunConfig,
     best_pt: pathlib.Path,
@@ -990,14 +1006,9 @@ def _promote_checkpoint(
     out_pth: pathlib.Path,
 ) -> None:
     """Atomically promotes a trained checkpoint to milestone/latest/envgo."""
-    pfx = cfg.ckpt_prefix
     _atomic_copy(best_pt, out_pt)
     _atomic_copy(best_pth, out_pth)
-    _atomic_copy(out_pt, CKPT_DIR / f"{pfx}_latest.pt")
-    _atomic_copy(out_pth, CKPT_DIR / f"{pfx}_latest.pth")
-    if cfg.promote_envgo:
-        _atomic_copy(out_pt, CKPT_DIR / "envgo_0.pt")
-        _atomic_copy(out_pth, CKPT_DIR / "envgo_0.pth")
+    _publish_latest_checkpoint(cfg, out_pt, out_pth)
 
 
 def train_generation(
@@ -1210,13 +1221,41 @@ def expand_checkpoint_net2net(
 
     model.load_state_dict(new_sd)
     model.eval()
-    out_pth.parent.mkdir(parents=True, exist_ok=True)
-    tmp_pth = out_pth.with_name(out_pth.name + ".tmp")
-    torch.save(model.state_dict(), tmp_pth)
-    os.replace(tmp_pth, out_pth)
-    tmp_pt = out_pt.with_name(out_pt.name + ".tmp")
-    torch.jit.script(model).save(str(tmp_pt))
-    os.replace(tmp_pt, out_pt)
+    _save_checkpoint_pair(torch, model, out_pth, out_pt)
+
+
+def _record_arch_upgrade(
+    cfg: RunConfig,
+    state: dict[str, Any],
+    gen: int,
+    out_pt: pathlib.Path,
+    out_pth: pathlib.Path,
+    method: str,
+    old_spec: tuple[str, int, int],
+    extra: dict[str, Any],
+) -> None:
+    """Updates ``state`` and appends an entry to ``arch_upgrades``."""
+    old_arch_name, old_channels, old_blocks = old_spec
+    state["arch"] = cfg.arch
+    state["channels"] = cfg.channels
+    state["num_blocks"] = cfg.num_blocks
+    state["arch_start_gen"] = gen
+    state["latest_pt"] = str(out_pt)
+    state["latest_pth"] = str(out_pth)
+    upgrades = list(state.get("arch_upgrades", []))
+    upgrades.append(
+        {
+            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "at_gen": gen,
+            "method": method,
+            "from_arch_name": old_arch_name,
+            "to_arch_name": cfg.arch,
+            "from_arch": [old_channels, old_blocks],
+            "to_arch": [cfg.channels, cfg.num_blocks],
+            **extra,
+        }
+    )
+    state["arch_upgrades"] = upgrades
 
 
 def _try_net2net_upgrade(
@@ -1265,27 +1304,17 @@ def _try_net2net_upgrade(
     tmp_pth.unlink(missing_ok=True)
     tmp_pt.unlink(missing_ok=True)
 
-    state["arch"] = cfg.arch
-    state["channels"] = cfg.channels
-    state["num_blocks"] = cfg.num_blocks
-    state["arch_start_gen"] = gen
-    state["latest_pt"] = str(out_pt)
-    state["latest_pth"] = str(out_pth)
-    upgrades = list(state.get("arch_upgrades", []))
-    upgrades.append(
-        {
-            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "at_gen": gen,
-            "method": "net2net",
-            # Net2Net expansion runs only for v1 -> v1 upgrades.
-            "from_arch_name": old_arch_name,
-            "to_arch_name": cfg.arch,
-            "from_arch": [old_arch[0], old_arch[1]],
-            "to_arch": [cfg.channels, cfg.num_blocks],
-            "train_sec": round(elapsed, 2),
-        }
+    # Net2Net expansion runs only for v1 -> v1 upgrades.
+    _record_arch_upgrade(
+        cfg,
+        state,
+        gen,
+        out_pt,
+        out_pth,
+        method="net2net",
+        old_spec=(old_arch_name, old_arch[0], old_arch[1]),
+        extra={"train_sec": round(elapsed, 2)},
     )
-    state["arch_upgrades"] = upgrades
     log(
         f"Net2Net expansion ({old_arch[1]}x{old_arch[0]} -> "
         f"{cfg.num_blocks}x{cfg.channels} at gen {gen:04d}) COMPLETE in "
@@ -1403,30 +1432,22 @@ def warm_start_architecture(
         pathlib.Path(f"{prefix}{ep}.pt").unlink(missing_ok=True)
         pathlib.Path(f"{prefix}{ep}.pth").unlink(missing_ok=True)
 
-    state["arch"] = cfg.arch
-    state["channels"] = cfg.channels
-    state["num_blocks"] = cfg.num_blocks
-    state["arch_start_gen"] = gen
-    state["latest_pt"] = str(out_pt)
-    state["latest_pth"] = str(out_pth)
-    upgrades = list(state.get("arch_upgrades", []))
-    upgrades.append(
-        {
-            "timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "at_gen": gen,
-            "method": "shard_warm_start",
-            "from_arch_name": old_arch_name,
-            "to_arch_name": cfg.arch,
-            "from_arch": [old_channels, old_blocks],
-            "to_arch": [cfg.channels, cfg.num_blocks],
+    _record_arch_upgrade(
+        cfg,
+        state,
+        gen,
+        out_pt,
+        out_pth,
+        method="shard_warm_start",
+        old_spec=(old_arch_name, old_channels, old_blocks),
+        extra={
             "shards": win_count,
             "epochs": epochs,
             "lr": lr,
             "train_sec": round(elapsed, 1),
             **best_metrics,
-        }
+        },
     )
-    state["arch_upgrades"] = upgrades
     log(
         f"Warm-start {cfg.arch} {cfg.num_blocks}x{cfg.channels} COMPLETE in "
         f"{elapsed:.1f}s -> {out_pt} | "
@@ -1760,14 +1781,9 @@ def _handle_collapse(
     if rollback is not None:
         state["latest_pt"] = rollback["pt"]
         state["latest_pth"] = rollback["pth"]
-        pfx = cfg.ckpt_prefix
         rb_pt = pathlib.Path(rollback["pt"])
         rb_pth = pathlib.Path(rollback["pth"])
-        _atomic_copy(rb_pt, CKPT_DIR / f"{pfx}_latest.pt")
-        _atomic_copy(rb_pth, CKPT_DIR / f"{pfx}_latest.pth")
-        if cfg.promote_envgo:
-            _atomic_copy(rb_pt, CKPT_DIR / "envgo_0.pt")
-            _atomic_copy(rb_pth, CKPT_DIR / "envgo_0.pth")
+        _publish_latest_checkpoint(cfg, rb_pt, rb_pth)
     moved_shards = quarantine_collapsed_shards(cfg, collapse["first_bad_gen"])
     moved_ckpts = quarantine_collapsed_checkpoints(
         cfg, collapse["first_bad_gen"]

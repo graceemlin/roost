@@ -640,3 +640,86 @@ def test_net2net_upgrade_falls_back_on_corrupt_checkpoint(
             train_loop._try_net2net_upgrade(cfg, state, (48, 4), bad_pth)
             is None
         )
+
+
+def test_main_max_hours_counts_warm_start_time(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    fake_bin = tmp_path / "roost"
+    fake_bin.write_bytes(b"")
+    monkeypatch.setattr(train_loop, "CKPT_DIR", ckpt)
+    monkeypatch.setattr(train_loop, "ROOST_BIN", fake_bin)
+
+    now = [100.0]
+    monkeypatch.setattr(train_loop.time, "monotonic", lambda: now[0])
+
+    run_dir = tmp_path / "run"
+    base_state = {
+        "completed_gen": 135,
+        "total_games": 71132,
+        "latest_pt": str(ckpt / "t_gen0135.pt"),
+        "latest_pth": str(ckpt / "t_gen0135.pth"),
+    }
+    monkeypatch.setattr(
+        train_loop, "load_state", lambda _cfg, _init, _gen: dict(base_state)
+    )
+
+    def _fake_warm_start(
+        _cfg: object, state: dict[str, Any], **_kwargs: object
+    ) -> dict[str, Any]:
+        # Simulate warm-start consuming the full 1.0 h budget.
+        now[0] += 3650.0
+        state["latest_pth"] = str(ckpt / "t_gen0135_b6c64.pth")
+        return state
+
+    gens_run: list[int] = []
+
+    def _fake_run_gen(_cfg: object, state: dict[str, Any]) -> dict[str, Any]:
+        gens_run.append(int(state["completed_gen"]) + 1)
+        now[0] += 2000.0
+        state["completed_gen"] = int(state["completed_gen"]) + 1
+        return state
+
+    monkeypatch.setattr(train_loop, "warm_start_architecture", _fake_warm_start)
+    monkeypatch.setattr(train_loop, "run_generation", _fake_run_gen)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_loop.py",
+            "--run-dir",
+            str(run_dir),
+            "--ckpt-prefix",
+            "t",
+            "--max-hours",
+            "1.0",
+        ],
+    )
+
+    train_loop.main()
+
+    assert gens_run == []
+    saved = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+    assert saved["latest_pth"].endswith("t_gen0135_b6c64.pth")
+
+    # When warm-start takes 0.5 h of a 1.0 h budget, one gen runs and then the
+    # loop stops once elapsed exceeds 1.0 h.
+    now[0] = 100.0
+
+    def _short_warm_start(
+        _cfg: object, state: dict[str, Any], **_kwargs: object
+    ) -> dict[str, Any]:
+        now[0] += 1800.0
+        return state
+
+    monkeypatch.setattr(
+        train_loop, "warm_start_architecture", _short_warm_start
+    )
+    monkeypatch.setattr(
+        train_loop, "detect_collapse", lambda *_args, **_kwargs: None
+    )
+
+    train_loop.main()
+    assert gens_run == [136]

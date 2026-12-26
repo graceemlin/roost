@@ -1705,6 +1705,7 @@ def _build_run_config(
 
 def main() -> None:
     """Runs the continuous resumable PCR self-play + training loop."""
+    run_start = time.monotonic()
     signal.signal(signal.SIGTERM, _handle_sigterm)
     args = _parse_args()
     cfg, init_pth = _build_run_config(args)
@@ -1739,7 +1740,6 @@ def main() -> None:
         f"total_games={state['total_games']}, model={state['latest_pt']}, "
         f"run_dir={cfg.run_dir})"
     )
-    run_start = time.monotonic()
     gens_this_run = 0
     while True:
         if args.max_gens > 0 and gens_this_run >= args.max_gens:
@@ -1747,7 +1747,10 @@ def main() -> None:
             break
         hours = (time.monotonic() - run_start) / 3600.0
         if args.max_hours > 0 and hours >= args.max_hours:
-            log(f"Reached --max-hours={args.max_hours}. Stopping cleanly.")
+            log(
+                f"Reached --max-hours={args.max_hours:.3f} "
+                f"(elapsed={hours:.3f}h). Stopping cleanly."
+            )
             break
         state = run_generation(cfg, state)
         gens_this_run += 1

@@ -209,3 +209,311 @@ def test_main_exit_codes_and_always_packages(
             kaggle_session.main(argv)
         assert exc_info.value.code == expected_exit
     assert packaged == [out_dir]
+
+
+def _write_live_state(
+    repo: pathlib.Path,
+    run_dir: pathlib.Path,
+    prefix: str,
+    gen: int,
+    suffix: str = "",
+) -> dict[str, object]:
+    ckpt_dir = repo / "checkpoints"
+    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "shards").mkdir(parents=True, exist_ok=True)
+    stem = f"{prefix}_gen{gen:04d}{suffix}"
+    pt = ckpt_dir / f"{stem}.pt"
+    pth = ckpt_dir / f"{stem}.pth"
+    pt.write_bytes(f"pt-{gen}{suffix}".encode())
+    pth.write_bytes(f"pth-{gen}{suffix}".encode())
+    (run_dir / "shards" / f"gen_{gen:04d}.npy").write_bytes(b"shard")
+    state: dict[str, object] = {
+        "completed_gen": gen,
+        "total_games": gen * 100,
+        "latest_pt": str(pt),
+        "latest_pth": str(pth),
+    }
+    (run_dir / "state.json").write_text(json.dumps(state), encoding="utf-8")
+    return state
+
+
+def test_remaining_budget_subtracts_elapsed_and_guards_zero() -> None:
+    assert kaggle_session._remaining_budget(0.0, 2.0) == 0.0
+    assert kaggle_session._remaining_budget(6.0, 0.5) == pytest.approx(5.5)
+    assert kaggle_session._remaining_budget(6.0, 6.0) is None
+    assert kaggle_session._remaining_budget(6.0, 6.5) is None
+    assert kaggle_session._remaining_budget(1.0, 1.0 - 1e-8) is None
+
+
+def test_periodic_checkpoint_mirrors_each_gen_and_packages_on_interval(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    run_dir = repo / "runs" / "gpu"
+    out_dir = tmp_path / "out"
+    monkeypatch.setattr(kaggle_session, "REPO_ROOT", repo)
+    monkeypatch.setattr(kaggle_session, "CKPT_DIR", repo / "checkpoints")
+
+    now = [1000.0]
+    monkeypatch.setattr(kaggle_session.time, "monotonic", lambda: now[0])
+
+    _write_live_state(repo, run_dir, "gpu", gen=1)
+    last_sig, last_t = kaggle_session._maybe_checkpoint_line(
+        line="[2026-12-25] Gen 0001 COMPLETE | total_games=100",
+        run_dir=run_dir,
+        prefix="gpu",
+        out_dir=out_dir,
+        initial_sig=None,
+        last_packaged_sig=None,
+        last_package_time=900.0,
+        package_interval_mins=45.0,
+    )
+    assert last_sig is None
+    assert last_t == 900.0
+    assert (out_dir / "gpu_latest.pt").read_bytes() == b"pt-1"
+    assert (out_dir / "gpu_latest.pth").read_bytes() == b"pth-1"
+    assert not (out_dir / kaggle_session.STATE_TARBALL).exists()
+
+    _write_live_state(repo, run_dir, "gpu", gen=2)
+    now[0] = 900.0 + 46.0 * 60.0
+    last_sig, last_t = kaggle_session._maybe_checkpoint_line(
+        line="[2026-12-25] Gen 0002 COMPLETE | total_games=200",
+        run_dir=run_dir,
+        prefix="gpu",
+        out_dir=out_dir,
+        initial_sig=None,
+        last_packaged_sig=last_sig,
+        last_package_time=last_t,
+        package_interval_mins=45.0,
+    )
+    assert last_sig is not None
+    assert last_sig[0] == 2
+    assert last_t == now[0]
+    tarball = out_dir / kaggle_session.STATE_TARBALL
+    assert tarball.exists()
+    assert kaggle_session._tarball_gen(tarball, run_dir) == 2
+    assert (out_dir / "gpu_latest.pt").read_bytes() == b"pt-2"
+    assert list(out_dir.glob("*.tmp")) == []
+
+
+def test_warm_start_trainer_start_triggers_immediate_package(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    run_dir = repo / "runs" / "gpu"
+    out_dir = tmp_path / "out"
+    monkeypatch.setattr(kaggle_session, "REPO_ROOT", repo)
+    monkeypatch.setattr(kaggle_session, "CKPT_DIR", repo / "checkpoints")
+
+    _write_live_state(repo, run_dir, "gpu", gen=135)
+    initial_sig = kaggle_session._state_signature(run_dir)
+    assert initial_sig is not None
+
+    sig, _ = kaggle_session._maybe_checkpoint_line(
+        line="[2026-12-25] Starting trainer at gen 135 (4x48)",
+        run_dir=run_dir,
+        prefix="gpu",
+        out_dir=out_dir,
+        initial_sig=initial_sig,
+        last_packaged_sig=None,
+        last_package_time=0.0,
+        package_interval_mins=45.0,
+    )
+    assert sig is None
+    assert not (out_dir / kaggle_session.STATE_TARBALL).exists()
+
+    _write_live_state(repo, run_dir, "gpu", gen=135, suffix="_b6c64")
+    sig, _ = kaggle_session._maybe_checkpoint_line(
+        line="[2026-12-25] Starting trainer at gen 135 (6x64)",
+        run_dir=run_dir,
+        prefix="gpu",
+        out_dir=out_dir,
+        initial_sig=initial_sig,
+        last_packaged_sig=None,
+        last_package_time=0.0,
+        package_interval_mins=45.0,
+    )
+    assert sig is not None
+    assert sig[1].endswith("gpu_gen0135_b6c64.pth")
+    assert (out_dir / kaggle_session.STATE_TARBALL).exists()
+    assert (out_dir / "gpu_latest.pth").read_bytes() == b"pth-135_b6c64"
+
+
+def test_main_subtracts_restore_time_and_skips_if_exhausted(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    run_dir = repo / "runs" / "gpu"
+    out_dir = tmp_path / "out"
+    monkeypatch.setattr(kaggle_session, "REPO_ROOT", repo)
+    monkeypatch.setattr(kaggle_session, "CKPT_DIR", repo / "checkpoints")
+    _write_live_state(repo, run_dir, "gpu", gen=5)
+
+    now = [100.0]
+    monkeypatch.setattr(kaggle_session.time, "monotonic", lambda: now[0])
+
+    def _slow_restore(
+        _in: pathlib.Path, _run: pathlib.Path, **_kw: object
+    ) -> bool:
+        now[0] += 1800.0
+        return True
+
+    recorded: list[tuple[float, float]] = []
+
+    def _fake_train(
+        _run: pathlib.Path,
+        _prefix: str,
+        hours: float,
+        hard_hours: float,
+        _extra: list[str],
+        **_kw: object,
+    ) -> tuple[int, bool]:
+        recorded.append((hours, hard_hours))
+        return 0, False
+
+    monkeypatch.setattr(kaggle_session, "restore", _slow_restore)
+    monkeypatch.setattr(kaggle_session, "train", _fake_train)
+
+    kaggle_session.main(
+        [
+            "--input-root",
+            str(tmp_path / "in"),
+            "--output-dir",
+            str(out_dir),
+            "--run-dir",
+            str(run_dir),
+            "--hours",
+            "6.0",
+            "--hard-hours",
+            "6.5",
+        ]
+    )
+    assert recorded == [(pytest.approx(5.5), pytest.approx(6.0))]
+    assert (out_dir / kaggle_session.STATE_TARBALL).exists()
+
+    recorded.clear()
+    kaggle_session.main(
+        [
+            "--input-root",
+            str(tmp_path / "in"),
+            "--output-dir",
+            str(out_dir),
+            "--run-dir",
+            str(run_dir),
+            "--hours",
+            "0.25",
+            "--hard-hours",
+            "0.5",
+        ]
+    )
+    assert recorded == []
+
+
+def test_sigterm_stops_trainer_and_packages_completed_state(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os  # noqa: PLC0415
+    import signal  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+    import time  # noqa: PLC0415
+
+    repo = tmp_path / "repo"
+    tools_dir = repo / "tools"
+    tools_dir.mkdir(parents=True)
+    monkeypatch.setattr(kaggle_session, "REPO_ROOT", repo)
+    out_dir = tmp_path / "out"
+    child_pid_file = tmp_path / "child.pid"
+
+    fake_trainer = tools_dir / "train_loop.py"
+    fake_trainer.write_text(
+        "\n".join(
+            [
+                "import json, os, pathlib, time",
+                f"repo = pathlib.Path({str(repo)!r})",
+                "run_dir = repo / 'runs' / 'gpu'",
+                "ckpt_dir = repo / 'checkpoints'",
+                "run_dir.mkdir(parents=True, exist_ok=True)",
+                "(run_dir / 'shards').mkdir(parents=True, exist_ok=True)",
+                "ckpt_dir.mkdir(parents=True, exist_ok=True)",
+                f"pathlib.Path({str(child_pid_file)!r}).write_text("
+                "str(os.getpid()), encoding='utf-8')",
+                "pt = ckpt_dir / 'gpu_gen0001.pt'",
+                "pth = ckpt_dir / 'gpu_gen0001.pth'",
+                "pt.write_bytes(b'pt-gen1')",
+                "pth.write_bytes(b'pth-gen1')",
+                "(run_dir / 'shards' / 'gen_0001.npy').write_bytes(b'sh1')",
+                "state = {'completed_gen': 1, 'total_games': 50, "
+                "'latest_pt': str(pt), 'latest_pth': str(pth)}",
+                "(run_dir / 'state.json').write_text("
+                "json.dumps(state), encoding='utf-8')",
+                "print('Gen 0001 COMPLETE | total_games=50', flush=True)",
+                "print('READY_FOR_SIGTERM', flush=True)",
+                "time.sleep(30)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    session_src = (
+        pathlib.Path(__file__).resolve().parents[1]
+        / "tools"
+        / "kaggle_session.py"
+    )
+    in_dir = tmp_path / "in"
+    runner = "\n".join(
+        [
+            "import importlib.util, pathlib",
+            "spec = importlib.util.spec_from_file_location(",
+            f"    'ks', {str(session_src)!r}",
+            ")",
+            "mod = importlib.util.module_from_spec(spec)",
+            "spec.loader.exec_module(mod)",
+            f"mod.REPO_ROOT = pathlib.Path({str(repo)!r})",
+            "mod.CKPT_DIR = mod.REPO_ROOT / 'checkpoints'",
+            "mod.main([",
+            f"    '--input-root', {str(in_dir)!r},",
+            f"    '--output-dir', {str(out_dir)!r},",
+            "    '--hours', '1.0',",
+            "    '--hard-hours', '2.0',",
+            "    '--package-interval-mins', '60',",
+            "])",
+        ]
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-u", "-c", runner],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    assert proc.stdout is not None
+    lines: list[str] = []
+    ready = False
+    deadline = time.monotonic() + 10.0
+    for line in proc.stdout:
+        lines.append(line)
+        if "READY_FOR_SIGTERM" in line:
+            ready = True
+            os.kill(proc.pid, signal.SIGTERM)
+            break
+        if time.monotonic() > deadline:
+            proc.kill()
+            break
+
+    rest, _ = proc.communicate(timeout=10.0)
+    lines.append(rest)
+    assert ready, "Fake trainer did not reach READY_FOR_SIGTERM:\n" + "".join(
+        lines
+    )
+    assert proc.returncode == 0
+
+    tarball = out_dir / kaggle_session.STATE_TARBALL
+    assert tarball.exists()
+    assert kaggle_session._tarball_gen(tarball, repo / "runs" / "gpu") == 1
+    assert (out_dir / "gpu_latest.pt").read_bytes() == b"pt-gen1"
+    assert (out_dir / "gpu_latest.pth").read_bytes() == b"pth-gen1"
+
+    child_pid = int(child_pid_file.read_text(encoding="utf-8"))
+    with pytest.raises(ProcessLookupError):
+        os.kill(child_pid, 0)

@@ -8,11 +8,14 @@ Kaggle notebooks give ~30 free GPU-hours/week (2x T4) in sessions of at most
      into the repo. With no prior state, training starts fresh from random
      Gen 0 weights.
   2. Train: runs ``tools/train_loop.py`` with a soft ``--max-hours`` budget
-     (it stops cleanly between generations) and a hard wall-clock kill as a
-     backstop. A killed generation is simply redone next session.
+     (subtracting restore overhead; it stops cleanly between generations) and
+     a hard wall-clock kill as a backstop. Latest weights are mirrored on
+     every completed generation, and ``roost_state.tar.gz`` is refreshed
+     periodically (default 45 min) and on ``SIGTERM`` so cancellations keep
+     completed progress.
   3. Package: writes ``roost_state.tar.gz`` (state, metrics, log, latest
      checkpoints, recent replay shards) plus ``<prefix>_latest.pt/.pth`` to
-     ``--output-dir`` so they persist as the notebook's output.
+     ``--output-dir`` atomically so they persist as the notebook's output.
 
 Example:
     python3 tools/kaggle_session.py --hours 10.5 -- \
@@ -39,9 +42,16 @@ CKPT_DIR = REPO_ROOT / "checkpoints"
 STATE_TARBALL = "roost_state.tar.gz"
 # Replay shards kept in the tarball (largest curriculum window is 16 gens).
 KEEP_SHARDS = 16
+DEFAULT_PACKAGE_INTERVAL_MINS = 45.0
+TERM_GRACE_SECS = 5.0
+_MIN_BUDGET_HOURS = 1e-6
 
 _SAFE_SHARD_RE = re.compile(r"gen_[A-Za-z0-9_-]+\.npy")
 _SAFE_CKPT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.(?:pt|pth)")
+_GEN_COMPLETE_RE = re.compile(r"Gen \d+ COMPLETE \|")
+_TRAINER_START_RE = re.compile(r"Starting trainer at gen \d+")
+
+StateSig = tuple[int, str, bool]
 
 
 def log(msg: str) -> None:
@@ -246,12 +256,182 @@ def restore(
     return (run_dir / "state.json").exists()
 
 
+def _signal_pg(pid: int, sig: int) -> None:
+    """Sends a signal to a child process group, ignoring exited groups."""
+    with contextlib.suppress(OSError):
+        os.killpg(pid, sig)
+
+
+class _SessionStop:
+    """Lock-free signal flag, active child PID, and last packaged state."""
+
+    def __init__(self) -> None:
+        self.signal_num: int = 0
+        self.child_pid: int | None = None
+        self.last_packaged_sig: StateSig | None = None
+
+    def handle_signal(self, signum: int, _frame: object) -> None:
+        """Records a termination signal and forwards SIGTERM to the child."""
+        if self.signal_num == 0:
+            self.signal_num = signum
+        pid = self.child_pid
+        if pid is not None:
+            _signal_pg(pid, signal.SIGTERM)
+
+
+def _remaining_budget(
+    budget_hours: float, elapsed_hours: float
+) -> float | None:
+    """Returns remaining hours, 0.0 when unlimited, or None if exhausted."""
+    if budget_hours <= 0.0:
+        return 0.0
+    rem = budget_hours - elapsed_hours
+    return rem if rem > _MIN_BUDGET_HOURS else None
+
+
+def _atomic_copy(src: pathlib.Path, dst: pathlib.Path) -> None:
+    """Copies a file atomically via a sibling temporary file."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst.with_name(dst.name + ".tmp")
+    try:
+        shutil.copy2(src, tmp)
+        tmp.replace(dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def _resolve_ckpt(raw_path: str) -> pathlib.Path:
+    """Resolves a checkpoint path from state.json, falling back to CKPT_DIR."""
+    path = pathlib.Path(raw_path)
+    if not path.exists():
+        path = CKPT_DIR / path.name
+    return path
+
+
+def _state_signature(run_dir: pathlib.Path) -> StateSig | None:
+    """Returns a compact tuple identifying the saved training state."""
+    state_path = run_dir / "state.json"
+    if not state_path.exists():
+        return None
+    try:
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        return (
+            int(state["completed_gen"]),
+            str(state.get("latest_pth", "")),
+            bool(state.get("collapse")),
+        )
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+
+
+def _wait_or_kill(proc: subprocess.Popen[str], grace_secs: float) -> int:
+    """Waits for a process to exit, escalating to SIGKILL on timeout."""
+    try:
+        return proc.wait(timeout=grace_secs)
+    except subprocess.TimeoutExpired:
+        _signal_pg(proc.pid, signal.SIGKILL)
+        return proc.wait()
+
+
+def _terminate_proc(proc: subprocess.Popen[str], grace_secs: float) -> int:
+    """Terminates a process group and waits, escalating to SIGKILL if needed."""
+    if proc.poll() is None:
+        _signal_pg(proc.pid, signal.SIGTERM)
+    return _wait_or_kill(proc, grace_secs)
+
+
+def _start_watchdogs(
+    proc: subprocess.Popen[str],
+    hard_hours: float,
+    hard_stopped_flag: list[bool],
+    stop: _SessionStop | None,
+    done_event: threading.Event,
+    grace_secs: float,
+) -> threading.Timer | None:
+    """Starts the hard-limit timer and SIGTERM escalation thread."""
+    watchdog: threading.Timer | None = None
+    if hard_hours > 0.0:
+
+        def _hard_stop() -> None:
+            """Sends SIGTERM to the trainer process group at hard_hours."""
+            hard_stopped_flag[0] = True
+            log("Hard time limit reached; terminating trainer.")
+            # Whole group: includes generate_data_pcr / train_net children.
+            _signal_pg(proc.pid, signal.SIGTERM)
+            if not done_event.wait(grace_secs):
+                _signal_pg(proc.pid, signal.SIGKILL)
+
+        watchdog = threading.Timer(hard_hours * 3600.0, _hard_stop)
+        watchdog.daemon = True
+        watchdog.start()
+
+    if stop is not None:
+
+        def _watch_stop() -> None:
+            while not done_event.wait(0.2):
+                if stop.signal_num:
+                    if not done_event.wait(grace_secs):
+                        _signal_pg(proc.pid, signal.SIGKILL)
+                    return
+
+        threading.Thread(target=_watch_stop, daemon=True).start()
+    return watchdog
+
+
+def _maybe_checkpoint_line(
+    line: str,
+    run_dir: pathlib.Path,
+    prefix: str,
+    out_dir: pathlib.Path,
+    initial_sig: StateSig | None,
+    last_packaged_sig: StateSig | None,
+    last_package_time: float,
+    package_interval_mins: float,
+) -> tuple[StateSig | None, float]:
+    """Mirrors latest weights and periodically packages on trainer markers."""
+    now = time.monotonic()
+    should_mirror = False
+    should_package = False
+    if _GEN_COMPLETE_RE.search(line):
+        should_mirror = True
+        if (
+            package_interval_mins > 0.0
+            and (now - last_package_time) >= package_interval_mins * 60.0
+        ):
+            should_package = True
+    elif _TRAINER_START_RE.search(line):
+        cur_sig = _state_signature(run_dir)
+        if cur_sig is not None and cur_sig != initial_sig:
+            should_mirror = True
+            should_package = package_interval_mins > 0.0
+
+    if not should_mirror and not should_package:
+        return last_packaged_sig, last_package_time
+
+    try:
+        if should_package:
+            sig = package(run_dir, prefix, out_dir)
+            if sig is not None:
+                return sig, time.monotonic()
+        elif should_mirror:
+            mirror_latest(run_dir, prefix, out_dir)
+    except (OSError, tarfile.TarError, json.JSONDecodeError) as exc:
+        log(f"Periodic checkpoint warning: {exc}")
+    return last_packaged_sig, last_package_time
+
+
 def train(
     run_dir: pathlib.Path,
     prefix: str,
     hours: float,
     hard_hours: float,
     extra: list[str],
+    *,
+    out_dir: pathlib.Path | None = None,
+    package_interval_mins: float = DEFAULT_PACKAGE_INTERVAL_MINS,
+    stop: _SessionStop | None = None,
+    term_grace_secs: float = TERM_GRACE_SECS,
 ) -> tuple[int, bool]:
     """Runs train_loop.py under soft and hard time budgets.
 
@@ -259,6 +439,7 @@ def train(
         Tuple ``(return_code, hard_stopped)`` where ``hard_stopped`` is True
         when the hard wall-clock timer terminated the trainer.
     """
+    max_hours_arg = f"{hours:.6f}" if hours > 0.0 else "0"
     cmd = [
         sys.executable,
         "-u",
@@ -268,12 +449,17 @@ def train(
         "--ckpt-prefix",
         prefix,
         "--max-hours",
-        str(hours),
+        max_hours_arg,
+        *extra,
     ]
-    cmd += extra
     log("Launching: " + " ".join(cmd))
     run_dir.mkdir(parents=True, exist_ok=True)
-    hard_stopped = False
+    hard_stopped_flag = [False]
+    initial_sig = _state_signature(run_dir)
+    last_packaged_sig: StateSig | None = None
+    last_package_time = time.monotonic()
+    done_event = threading.Event()
+
     with (run_dir / "train.log").open("a", encoding="utf-8") as logf:
         proc = subprocess.Popen(
             cmd,
@@ -283,43 +469,83 @@ def train(
             text=True,
             start_new_session=True,
         )
+        if stop is not None:
+            stop.child_pid = proc.pid
+            if stop.signal_num:
+                _signal_pg(proc.pid, signal.SIGTERM)
 
-        def _hard_stop() -> None:
-            """Sends SIGTERM to the trainer process group at hard_hours."""
-            nonlocal hard_stopped
-            hard_stopped = True
-            log("Hard time limit reached; terminating trainer.")
-            # Whole group: includes generate_data_pcr / train_net children.
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGTERM)
-
-        watchdog = threading.Timer(hard_hours * 3600.0, _hard_stop)
-        watchdog.daemon = True
-        watchdog.start()
+        watchdog = _start_watchdogs(
+            proc,
+            hard_hours,
+            hard_stopped_flag,
+            stop,
+            done_event,
+            term_grace_secs,
+        )
         try:
             if proc.stdout is not None:
                 for line in proc.stdout:
                     sys.stdout.write(line)
                     logf.write(line)
                     logf.flush()
-            try:
-                rc = proc.wait(timeout=60)
-            except subprocess.TimeoutExpired:
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
-                proc.kill()
-                rc = proc.wait()
-            return rc, hard_stopped
+                    if out_dir is None or (
+                        stop is not None and stop.signal_num
+                    ):
+                        continue
+                    last_packaged_sig, last_package_time = (
+                        _maybe_checkpoint_line(
+                            line=line,
+                            run_dir=run_dir,
+                            prefix=prefix,
+                            out_dir=out_dir,
+                            initial_sig=initial_sig,
+                            last_packaged_sig=last_packaged_sig,
+                            last_package_time=last_package_time,
+                            package_interval_mins=package_interval_mins,
+                        )
+                    )
+                    if stop is not None and last_packaged_sig is not None:
+                        stop.last_packaged_sig = last_packaged_sig
+            rc = _wait_or_kill(proc, term_grace_secs)
+            return rc, hard_stopped_flag[0]
         finally:
-            watchdog.cancel()
+            if proc.poll() is None:
+                _terminate_proc(proc, term_grace_secs)
+            done_event.set()
+            if watchdog is not None:
+                watchdog.cancel()
+            if stop is not None:
+                stop.child_pid = None
 
 
-def package(run_dir: pathlib.Path, prefix: str, out_dir: pathlib.Path) -> None:
-    """Writes the resumable state tarball and latest checkpoints."""
+def mirror_latest(
+    run_dir: pathlib.Path, prefix: str, out_dir: pathlib.Path
+) -> bool:
+    """Atomically copies latest .pt/.pth checkpoints into out_dir."""
+    state_path = run_dir / "state.json"
+    if not state_path.exists():
+        return False
+    state = json.loads(state_path.read_text(encoding="utf-8"))
+    copied = False
+    for key in ("latest_pt", "latest_pth"):
+        raw = state.get(key)
+        if not raw:
+            continue
+        src = _resolve_ckpt(str(raw))
+        if src.exists():
+            _atomic_copy(src, out_dir / f"{prefix}_latest{src.suffix}")
+            copied = True
+    return copied
+
+
+def package(
+    run_dir: pathlib.Path, prefix: str, out_dir: pathlib.Path
+) -> StateSig | None:
+    """Writes the resumable state tarball and latest checkpoints atomically."""
     state_path = run_dir / "state.json"
     if not state_path.exists():
         log("No state.json; nothing to package.")
-        return
+        return None
     state = json.loads(state_path.read_text(encoding="utf-8"))
     out_dir.mkdir(parents=True, exist_ok=True)
     members: list[pathlib.Path] = [state_path]
@@ -329,36 +555,47 @@ def package(run_dir: pathlib.Path, prefix: str, out_dir: pathlib.Path) -> None:
     shards = sorted((run_dir / "shards").glob("gen_*.npy"))[-KEEP_SHARDS:]
     members += shards
     for key in ("latest_pt", "latest_pth"):
-        path = pathlib.Path(state[key])
-        if not path.exists():
-            path = CKPT_DIR / path.name
+        raw = state.get(key)
+        if not raw:
+            continue
+        path = _resolve_ckpt(str(raw))
         if path.exists():
             members.append(path)
     # Keep milestone checkpoints (every 5th gen) and arch-upgrade anchors.
     members += sorted(CKPT_DIR.glob(f"{prefix}_gen*[05].pt*"))
     members += sorted(CKPT_DIR.glob(f"{prefix}_gen*_b*c*.pt*"))
 
+    repo_root = REPO_ROOT.resolve()
     tmp = out_dir / (STATE_TARBALL + ".tmp")
-    with tarfile.open(tmp, "w:gz", compresslevel=1) as tar:
-        for path in dict.fromkeys(members):
-            tar.add(path, arcname=str(path.resolve().relative_to(REPO_ROOT)))
-    tmp.replace(out_dir / STATE_TARBALL)
-    for key in ("latest_pt", "latest_pth"):
-        src = pathlib.Path(state[key])
-        if not src.exists():
-            src = CKPT_DIR / src.name
-        if src.exists():
-            shutil.copy2(src, out_dir / f"{prefix}_latest{src.suffix}")
+    try:
+        with tarfile.open(tmp, "w:gz", compresslevel=1) as tar:
+            for path in dict.fromkeys(members):
+                try:
+                    arcname = str(path.resolve().relative_to(repo_root))
+                    tar.add(path, arcname=arcname)
+                except FileNotFoundError:
+                    continue
+        tmp.replace(out_dir / STATE_TARBALL)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+    mirror_latest(run_dir, prefix, out_dir)
     size_mb = (out_dir / STATE_TARBALL).stat().st_size / 1e6
     log(
         f"Packaged gen {state['completed_gen']} "
         f"({state['total_games']} games since seed, {size_mb:.0f} MB) "
         f"-> {out_dir / STATE_TARBALL}"
     )
+    return (
+        int(state["completed_gen"]),
+        str(state.get("latest_pth", "")),
+        bool(state.get("collapse")),
+    )
 
 
-def main(argv: list[str] | None = None) -> None:
-    """Restores, trains for a time budget, and packages state."""
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    """Parses CLI arguments for a Kaggle session."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--input-root", default="/kaggle/input")
     parser.add_argument(
@@ -382,43 +619,103 @@ def main(argv: list[str] | None = None) -> None:
         help="Hard kill so packaging finishes inside Kaggle's 12h limit.",
     )
     parser.add_argument(
+        "--package-interval-mins",
+        type=float,
+        default=DEFAULT_PACKAGE_INTERVAL_MINS,
+        help="Minutes between mid-session packages to --output-dir "
+        "(0 disables periodic tarballs).",
+    )
+    parser.add_argument(
         "--package-only", action="store_true", help="Skip restore/train."
     )
     parser.add_argument("extra", nargs="*", help="Args for train_loop.py.")
-    args = parser.parse_args(argv)
+    return parser.parse_args(argv)
+
+
+def _run_session(
+    args: argparse.Namespace,
+    run_dir: pathlib.Path,
+    out_dir: pathlib.Path,
+    session_start: float,
+    stop: _SessionStop,
+) -> tuple[int, bool]:
+    """Restores prior state and runs the budgeted training phase."""
+    state_path = pathlib.Path(args.state_path) if args.state_path else None
+    restore(
+        pathlib.Path(args.input_root),
+        run_dir,
+        state_path=state_path,
+    )
+    if stop.signal_num:
+        log(
+            f"Received signal {stop.signal_num} during restore; "
+            "skipping training."
+        )
+        return 0, False
+    elapsed_hours = (time.monotonic() - session_start) / 3600.0
+    rem_soft = _remaining_budget(args.hours, elapsed_hours)
+    rem_hard = _remaining_budget(args.hard_hours, elapsed_hours)
+    if rem_soft is None or rem_hard is None:
+        log("Session time budget exhausted during restore; skipping training.")
+        return 0, False
+    rc, hard_stopped = train(
+        run_dir,
+        args.prefix,
+        rem_soft,
+        rem_hard,
+        args.extra,
+        out_dir=out_dir,
+        package_interval_mins=args.package_interval_mins,
+        stop=stop,
+    )
+    if stop.signal_num:
+        log(f"Stopped trainer on signal {stop.signal_num} (rc={rc}).")
+    else:
+        log(f"Trainer exited with code {rc}.")
+    if rc == 3:
+        log(
+            "COLLAPSE GUARD TRIPPED: Black win rate left the sane band. "
+            "Latest weights were rolled back to a pre-collapse milestone. "
+            "Inspect metrics.jsonl, then resume with --clear-collapse in "
+            "TRAIN_ARGS."
+        )
+    return rc, hard_stopped
+
+
+def main(argv: list[str] | None = None) -> None:
+    """Restores, trains for a time budget, and packages state."""
+    session_start = time.monotonic()
+    args = _parse_args(argv)
 
     run_dir = pathlib.Path(args.run_dir)
     if not run_dir.is_absolute():
         run_dir = REPO_ROOT / run_dir
     out_dir = pathlib.Path(args.output_dir)
-    state_path = pathlib.Path(args.state_path) if args.state_path else None
     rc = 0
     hard_stopped = False
+    stop = _SessionStop()
+    prev_sigterm = signal.signal(signal.SIGTERM, stop.handle_signal)
     try:
         if not args.package_only:
-            restore(
-                pathlib.Path(args.input_root),
-                run_dir,
-                state_path=state_path,
+            rc, hard_stopped = _run_session(
+                args, run_dir, out_dir, session_start, stop
             )
-            rc, hard_stopped = train(
-                run_dir,
-                args.prefix,
-                args.hours,
-                args.hard_hours,
-                args.extra,
-            )
-            log(f"Trainer exited with code {rc}.")
-            if rc == 3:
-                log(
-                    "COLLAPSE GUARD TRIPPED: Black win rate left the sane "
-                    "band. Latest weights were rolled back to a pre-collapse "
-                    "milestone. Inspect metrics.jsonl, then resume with "
-                    "--clear-collapse in TRAIN_ARGS."
-                )
     finally:
-        package(run_dir, args.prefix, out_dir)
-    if not hard_stopped and rc != 0:
+        cur_sig = _state_signature(run_dir)
+        if (
+            stop.signal_num
+            and cur_sig is not None
+            and cur_sig == stop.last_packaged_sig
+            and (out_dir / STATE_TARBALL).exists()
+        ):
+            log(
+                f"Signal {stop.signal_num}: gen {cur_sig[0]} already packaged "
+                f"at {out_dir / STATE_TARBALL}; skipping re-tar."
+            )
+        else:
+            package(run_dir, args.prefix, out_dir)
+        signal.signal(signal.SIGTERM, prev_sigterm)
+    if not hard_stopped and not stop.signal_num and rc != 0:
         sys.exit(rc if rc > 0 else 1)
 
 

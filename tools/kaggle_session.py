@@ -52,6 +52,7 @@ _MIN_BUDGET_HOURS = 1e-6
 _SAFE_SHARD_RE = re.compile(r"gen_[A-Za-z0-9_-]+(?:\.own)?\.npy")
 _SAFE_CKPT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.(?:pt|pth)")
 _CKPT_SUFFIXES = frozenset({".pt", ".pth"})
+# Keep these patterns in sync with the log() lines in tools/train_loop.py.
 _GEN_COMPLETE_RE = re.compile(r"Gen \d+ COMPLETE \|")
 _TRAINER_START_RE = re.compile(r"Starting trainer at gen \d+")
 
@@ -365,6 +366,8 @@ def _start_watchdogs(
 
         def _hard_stop() -> None:
             """Sends SIGTERM to the trainer process group at hard_hours."""
+            if done_event.is_set():
+                return
             hard_stopped_flag[0] = True
             log("Hard time limit reached; terminating trainer.")
             # Whole group: includes generate_data_pcr / train_net children.
@@ -520,6 +523,7 @@ def train(
                     if stop is not None and last_packaged_sig is not None:
                         stop.last_packaged_sig = last_packaged_sig
             rc = _wait_or_kill(proc, term_grace_secs)
+            done_event.set()
             return rc, hard_stopped_flag[0]
         finally:
             if proc.poll() is None:
@@ -532,13 +536,17 @@ def train(
 
 
 def mirror_latest(
-    run_dir: pathlib.Path, prefix: str, out_dir: pathlib.Path
+    run_dir: pathlib.Path,
+    prefix: str,
+    out_dir: pathlib.Path,
+    state: Mapping[str, Any] | None = None,
 ) -> bool:
     """Atomically copies latest .pt/.pth checkpoints into out_dir."""
-    state_path = run_dir / "state.json"
-    if not state_path.exists():
-        return False
-    state = json.loads(state_path.read_text(encoding="utf-8"))
+    if state is None:
+        state_path = run_dir / "state.json"
+        if not state_path.exists():
+            return False
+        state = json.loads(state_path.read_text(encoding="utf-8"))
     copied = False
     for key in ("latest_pt", "latest_pth"):
         raw = state.get(key)
@@ -661,7 +669,10 @@ def package(
         tmp.unlink(missing_ok=True)
         raise
 
-    mirror_latest(run_dir, prefix, out_dir)
+    try:
+        mirror_latest(run_dir, prefix, out_dir, state=state)
+    except OSError as exc:
+        log(f"Mirror latest warning: {exc}")
     size_mb = (out_dir / STATE_TARBALL).stat().st_size / 1e6
     log(
         f"Packaged gen {state['completed_gen']} "
@@ -700,7 +711,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=float,
         default=DEFAULT_PACKAGE_INTERVAL_MINS,
         help="Minutes between mid-session packages to --output-dir "
-        "(0 disables periodic tarballs).",
+        "(>= 0; 0 disables periodic tarballs).",
     )
     parser.add_argument(
         "--package-only", action="store_true", help="Skip restore/train."
@@ -713,6 +724,8 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("extra", nargs="*", help="Args for train_loop.py.")
     args = parser.parse_args(argv)
+    if args.package_interval_mins < 0.0:
+        parser.error("--package-interval-mins must be >= 0.")
     if args.keep_shards < 1:
         parser.error("--keep-shards must be >= 1.")
     return args

@@ -1587,6 +1587,8 @@ def run_generation(cfg: RunConfig, state: dict[str, Any]) -> dict[str, Any]:
     with cfg.metrics_path.open("a", encoding="utf-8") as fout:
         fout.write(json.dumps(record) + "\n")
 
+    # Keep "Gen N COMPLETE |" in sync with _GEN_COMPLETE_RE in
+    # tools/kaggle_session.py.
     log(
         f"Gen {gen:04d} COMPLETE | total_games={state['total_games']} | "
         f"val_total={metrics.get('val_total', -1):.4f} "
@@ -1942,6 +1944,8 @@ def main() -> None:
     )
     save_state(cfg, state)
 
+    # Keep "Starting trainer at gen N" in sync with _TRAINER_START_RE in
+    # tools/kaggle_session.py.
     log(
         f"Starting trainer at gen {state['completed_gen']} "
         f"({cfg.num_blocks}x{cfg.channels}, "

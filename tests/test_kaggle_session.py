@@ -969,3 +969,147 @@ def test_restore_keeps_existing_state_json(
         reexport_pt=False,
     )
     assert existing.read_text(encoding="utf-8") == '{"completed_gen": 7}'
+
+
+def test_hard_stop_skips_when_done_event_set(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Fails without the done_event guard because _hard_stop still signals.
+    import threading  # noqa: PLC0415
+    import types  # noqa: PLC0415
+    from typing import Any  # noqa: PLC0415
+
+    callbacks: list[Any] = []
+
+    class _FakeTimer:
+        """Minimal timer double that captures the scheduled callback."""
+
+        def __init__(self, _delay: float, callback: Any) -> None:
+            self.daemon = False
+            callbacks.append(callback)
+
+        def start(self) -> None:
+            pass
+
+    signals: list[tuple[int, int]] = []
+    monkeypatch.setattr(kaggle_session.threading, "Timer", _FakeTimer)
+    monkeypatch.setattr(
+        kaggle_session,
+        "_signal_pg",
+        lambda pid, sig: signals.append((pid, sig)),
+    )
+
+    done = threading.Event()
+    done.set()
+    flag = [False]
+    proc: Any = types.SimpleNamespace(pid=4242)
+    kaggle_session._start_watchdogs(
+        proc,
+        hard_hours=1.0,
+        hard_stopped_flag=flag,
+        stop=None,
+        done_event=done,
+        grace_secs=0.0,
+    )
+    callbacks[0]()
+    assert flag == [False]
+    assert signals == []
+
+
+def test_train_sets_done_event_immediately_after_wait(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading  # noqa: PLC0415
+    from typing import Any  # noqa: PLC0415
+
+    repo = tmp_path / "repo"
+    run_dir = repo / "runs" / "gpu"
+    monkeypatch.setattr(kaggle_session, "REPO_ROOT", repo)
+    seen_events: list[threading.Event] = []
+    set_before_finally: list[bool] = []
+
+    class _FakeWatchdog:
+        """Minimal timer double for train() cleanup."""
+
+        def cancel(self) -> None:
+            pass
+
+    def _fake_watchdogs(*args: Any, **kwargs: Any) -> _FakeWatchdog:
+        del kwargs
+        seen_events.append(args[4])
+        return _FakeWatchdog()
+
+    class _FakeProc:
+        """Minimal Popen double recording done_event before finally cleanup."""
+
+        pid = 1234
+        stdout = iter(())
+
+        def poll(self) -> int:
+            set_before_finally.append(seen_events[0].is_set())
+            return 0
+
+    monkeypatch.setattr(
+        kaggle_session.subprocess, "Popen", lambda *_a, **_kw: _FakeProc()
+    )
+    monkeypatch.setattr(kaggle_session, "_start_watchdogs", _fake_watchdogs)
+    monkeypatch.setattr(kaggle_session, "_wait_or_kill", lambda _p, _g: 2)
+
+    rc, hard_stopped = kaggle_session.train(run_dir, "gpu", 1.0, 2.0, [])
+    assert (rc, hard_stopped) == (2, False)
+    assert set_before_finally == [True]
+
+
+def test_package_reuses_state_and_survives_mirror_oserror(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Fails without passing state and catching OSError from mirror_latest.
+    from typing import Any  # noqa: PLC0415
+
+    repo = tmp_path / "repo"
+    run_dir = repo / "runs" / "gpu"
+    out_dir = tmp_path / "out"
+    monkeypatch.setattr(kaggle_session, "REPO_ROOT", repo)
+    monkeypatch.setattr(kaggle_session, "CKPT_DIR", repo / "checkpoints")
+    expected_state = _write_live_state(repo, run_dir, "gpu", gen=3)
+
+    real_read_text = pathlib.Path.read_text
+    state_reads: list[pathlib.Path] = []
+
+    def _spy_read_text(self: pathlib.Path, *args: Any, **kwargs: Any) -> str:
+        if self.name == "state.json":
+            state_reads.append(self)
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "read_text", _spy_read_text)
+
+    def _fail_copy(_src: pathlib.Path, _dst: pathlib.Path) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(kaggle_session, "_atomic_copy", _fail_copy)
+    sig = kaggle_session.package(run_dir, "gpu", out_dir)
+    assert state_reads == []
+    assert sig == (3, str(expected_state["latest_pth"]), False)
+    assert (out_dir / kaggle_session.STATE_TARBALL).exists()
+
+
+def test_mirror_latest_uses_explicit_state_without_reading_file(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    run_dir = repo / "runs" / "gpu"
+    out_dir = tmp_path / "out"
+    monkeypatch.setattr(kaggle_session, "REPO_ROOT", repo)
+    monkeypatch.setattr(kaggle_session, "CKPT_DIR", repo / "checkpoints")
+    _write_live_state(repo, run_dir, "gpu", gen=1)
+
+    assert not kaggle_session.mirror_latest(run_dir, "gpu", out_dir, state={})
+    assert not out_dir.exists()
+
+
+def test_parse_args_rejects_negative_package_interval() -> None:
+    args = kaggle_session._parse_args(["--package-interval-mins", "0"])
+    assert args.package_interval_mins == 0.0
+    with pytest.raises(SystemExit) as exc_info:
+        kaggle_session._parse_args(["--package-interval-mins", "-0.5"])
+    assert exc_info.value.code == 2

@@ -258,3 +258,51 @@ def test_export_onnx_cli_infers_arch_and_matches_ort(
         ]
     )
     assert custom_out.exists()
+
+
+def test_export_onnx_cli_infers_and_exports_net_v2(
+    tmp_path: pathlib.Path,
+) -> None:
+    torch_mod = pytest.importorskip("torch")
+    net_mod = pytest.importorskip("net")
+    onnx = pytest.importorskip("onnx")
+    ort = pytest.importorskip("onnxruntime")
+
+    torch_mod.manual_seed(31)
+    model = net_mod.build_net("v2", macros.BOARD_SIZE, 12, 3)
+    with torch_mod.no_grad():
+        for mod in model.modules():
+            if isinstance(mod, torch_mod.nn.BatchNorm2d):
+                mod.weight.uniform_(0.5, 1.5)
+                mod.bias.uniform_(-0.5, 0.5)
+                mod.running_mean.uniform_(-1.0, 1.0)
+                mod.running_var.uniform_(0.5, 2.0)
+    model.eval()
+
+    pth_path = tmp_path / "ckpt_v2_b3c12.pth"
+    torch_mod.save(model.state_dict(), pth_path)
+
+    export_onnx.main(["--pth", str(pth_path)])
+    default_out = tmp_path / "ckpt_v2_b3c12.onnx"
+    assert default_out.exists()
+    onnx.checker.check_model(onnx.load(str(default_out)))
+
+    session = ort.InferenceSession(
+        str(default_out), providers=["CPUExecutionProvider"]
+    )
+    rng = np.random.default_rng(303)
+    x_np = rng.standard_normal(
+        (3, macros.INPUT_CHANNELS, macros.BOARD_SIZE, macros.BOARD_SIZE)
+    ).astype(np.float32)
+    with torch_mod.no_grad():
+        eager_out = [t.numpy() for t in model(torch_mod.from_numpy(x_np))]
+    ort_out = session.run(None, {"state": x_np})
+    assert len(ort_out) == 3
+    for eager_arr, ort_arr in zip(eager_out, ort_out, strict=True):
+        np.testing.assert_allclose(ort_arr, eager_arr, rtol=1e-4, atol=1e-4)
+
+    explicit_out = tmp_path / "explicit_v2.onnx"
+    export_onnx.main(
+        ["--pth", str(pth_path), "--out", str(explicit_out), "--arch", "v2"]
+    )
+    assert explicit_out.exists()

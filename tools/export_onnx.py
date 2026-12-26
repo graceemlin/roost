@@ -2,7 +2,6 @@
 
 import argparse
 import pathlib
-import re
 import sys
 from typing import Any
 
@@ -13,37 +12,12 @@ if str(REPO_ROOT) not in sys.path:
 import macros  # noqa: E402
 import train_net  # noqa: E402
 
-# Keep weight-key parsing in sync with tools/train_loop.py and
-# tools/kaggle_session.py.
-_RES_BLOCK_RE = re.compile(r"res_blocks\.\d+\.conv1\.weight")
-
 
 def infer_arch_from_state_dict(state_dict: dict[str, Any]) -> tuple[int, int]:
-    """Infers ``(channels, num_blocks)`` from a ``net.Net`` state dict.
+    """Infers ``(channels, num_blocks)`` using ``net.infer_arch_spec``."""
+    import net  # noqa: PLC0415
 
-    Args:
-        state_dict: Mapping loaded from a Roost ``.pth`` checkpoint.
-
-    Returns:
-        Tuple of ``(channels, num_blocks)``.
-
-    Raises:
-        ValueError: If stem or residual-block weight tensors are missing.
-    """
-    stem = state_dict.get("conv_block.conv1.weight")
-    if stem is None or not hasattr(stem, "shape") or len(stem.shape) < 1:
-        raise ValueError(
-            "Checkpoint state dict is missing conv_block.conv1.weight."
-        )
-    channels = int(stem.shape[0])
-    num_blocks = sum(
-        1 for key in state_dict if _RES_BLOCK_RE.fullmatch(str(key))
-    )
-    if channels < 1 or num_blocks < 1:
-        raise ValueError(
-            f"Invalid inferred architecture: channels={channels}, "
-            f"num_blocks={num_blocks}."
-        )
+    _, channels, num_blocks = net.infer_arch_spec(state_dict)
     return channels, num_blocks
 
 
@@ -53,6 +27,7 @@ def export_checkpoint(
     channels: int | None = None,
     num_blocks: int | None = None,
     opset_version: int = train_net.DEFAULT_ONNX_OPSET,
+    arch: str | None = None,
 ) -> pathlib.Path:
     """Loads a ``.pth`` state dict and exports it to ONNX.
 
@@ -64,6 +39,7 @@ def export_checkpoint(
         num_blocks: Optional ResNet residual block count (inferred when
             omitted).
         opset_version: Target ONNX opset version.
+        arch: Optional architecture version (inferred when omitted).
 
     Returns:
         Path to the written ``.onnx`` file.
@@ -80,6 +56,10 @@ def export_checkpoint(
         raise ValueError(f"--num-blocks must be >= 1, got {num_blocks}.")
     if opset_version < 1:
         raise ValueError(f"--opset must be >= 1, got {opset_version}.")
+    if arch is not None and arch not in train_net.VALID_ARCHES:
+        raise ValueError(
+            f"--arch must be one of {train_net.VALID_ARCHES}, got {arch!r}."
+        )
 
     import torch  # noqa: PLC0415
 
@@ -92,17 +72,21 @@ def export_checkpoint(
             f"got {type(state_dict).__name__}."
         )
 
-    if channels is None or num_blocks is None:
-        inferred_channels, inferred_blocks = infer_arch_from_state_dict(
+    if arch is None or channels is None or num_blocks is None:
+        inferred_arch, inferred_channels, inferred_blocks = net.infer_arch_spec(
             state_dict
         )
+        resolved_arch = inferred_arch if arch is None else arch
         resolved_channels = inferred_channels if channels is None else channels
         resolved_blocks = inferred_blocks if num_blocks is None else num_blocks
     else:
+        resolved_arch = arch
         resolved_channels = channels
         resolved_blocks = num_blocks
 
-    model = net.Net(macros.BOARD_SIZE, resolved_channels, resolved_blocks)
+    model = net.build_net(
+        resolved_arch, macros.BOARD_SIZE, resolved_channels, resolved_blocks
+    )
     model.load_state_dict(state_dict)
     model.eval()
 
@@ -134,6 +118,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Output .onnx file path (default: <pth stem>.onnx).",
     )
     parser.add_argument(
+        "--arch",
+        choices=train_net.VALID_ARCHES,
+        default=None,
+        help="Model architecture version (inferred when omitted).",
+    )
+    parser.add_argument(
         "--channels",
         type=int,
         default=None,
@@ -163,6 +153,7 @@ def main(argv: list[str] | None = None) -> None:
         channels=args.channels,
         num_blocks=args.num_blocks,
         opset_version=args.opset,
+        arch=args.arch,
     )
 
 

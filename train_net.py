@@ -989,6 +989,54 @@ def train(
             )
 
 
+def build_optimizer(
+    model: Any,
+    lr: float,
+    weight_decay: float,
+    momentum: float = 0.9,
+) -> Any:
+    """Builds an SGD optimizer that skips weight decay on 1D parameters.
+
+    Applies ``weight_decay`` to trainable weights with ``ndim >= 2`` and sets
+    ``weight_decay=0.0`` on biases and BatchNorm affine parameters
+    (``ndim < 2``).
+
+    Args:
+        model: PyTorch module whose trainable parameters are optimized.
+        lr: Optimizer learning rate.
+        weight_decay: L2 penalty applied to weights with ``ndim >= 2``.
+        momentum: SGD momentum factor.
+
+    Returns:
+        Configured ``torch.optim.SGD`` instance.
+
+    Raises:
+        ImportError: If PyTorch is not installed.
+        ValueError: If ``weight_decay`` is negative.
+    """
+    if torch is None:
+        raise ImportError("PyTorch is required to build an optimizer.")
+    if weight_decay < 0.0:
+        raise ValueError(f"weight_decay must be >= 0.0, got {weight_decay}.")
+    decay_params: list[Any] = []
+    no_decay_params: list[Any] = []
+    for param in model.parameters():
+        if not param.requires_grad:
+            continue
+        if param.ndim >= 2:
+            decay_params.append(param)
+        else:
+            no_decay_params.append(param)
+    param_groups: list[dict[str, Any]] = []
+    if decay_params:
+        param_groups.append(
+            {"params": decay_params, "weight_decay": weight_decay}
+        )
+    if no_decay_params:
+        param_groups.append({"params": no_decay_params, "weight_decay": 0.0})
+    return torch.optim.SGD(param_groups, lr=lr, momentum=momentum)
+
+
 def start_train(config: TrainConfig) -> None:
     """Loads datasets, initializes ``net.Net``, and runs training.
 
@@ -1053,9 +1101,8 @@ def start_train(config: TrainConfig) -> None:
         model.load_state_dict(state_dict)
     model = model.to(device)
     loss_fn = net.AlphaLoss(lambda_score=config.lambda_score)
-    optimizer = torch.optim.SGD(
-        model.parameters(),
-        momentum=0.9,
+    optimizer = build_optimizer(
+        model,
         lr=config.lr,
         weight_decay=config.weight_decay,
     )

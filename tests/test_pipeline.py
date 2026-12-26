@@ -1287,3 +1287,39 @@ def test_game_dataset_lazy_tensor_views_and_list_fallback(
         assert rt_p.dtype == real_torch.float32
         assert float(rt_w.item()) == pytest.approx(1.0)
         assert float(rt_sc.item()) == pytest.approx(1.25)
+
+
+def test_build_optimizer_skips_weight_decay_on_1d_params() -> None:
+    """Checks Conv2d/Linear weights decay while biases and BN weights do not."""
+    torch_mod = pytest.importorskip("torch")
+    net_mod = pytest.importorskip("net")
+
+    model = net_mod.Net(macros.BOARD_SIZE, num_filters=8, num_blocks=1)
+    model.conv_block.conv1.bias.requires_grad = False
+    optimizer = train_net.build_optimizer(
+        model, lr=1e-3, weight_decay=3e-5, momentum=0.9
+    )
+
+    assert len(optimizer.param_groups) == 2
+    decay_group, no_decay_group = optimizer.param_groups
+    assert decay_group["weight_decay"] == pytest.approx(3e-5)
+    assert no_decay_group["weight_decay"] == pytest.approx(0.0)
+    assert decay_group["lr"] == pytest.approx(1e-3)
+    assert decay_group["momentum"] == pytest.approx(0.9)
+
+    decay_ids = {id(p) for p in decay_group["params"]}
+    no_decay_ids = {id(p) for p in no_decay_group["params"]}
+    assert decay_ids.isdisjoint(no_decay_ids)
+    assert id(model.conv_block.conv1.bias) not in no_decay_ids
+
+    for mod in model.modules():
+        if isinstance(mod, (torch_mod.nn.Conv2d, torch_mod.nn.Linear)):
+            assert id(mod.weight) in decay_ids
+            if mod.bias is not None and mod.bias.requires_grad:
+                assert id(mod.bias) in no_decay_ids
+        if isinstance(mod, torch_mod.nn.BatchNorm2d):
+            assert id(mod.weight) in no_decay_ids
+            assert id(mod.bias) in no_decay_ids
+
+    with pytest.raises(ValueError, match="weight_decay"):
+        train_net.build_optimizer(model, lr=1e-3, weight_decay=-1e-4)

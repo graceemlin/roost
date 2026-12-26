@@ -16,6 +16,40 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 find_package(Torch QUIET)
 find_package(Threads REQUIRED)
 
+option(ROOST_ENABLE_ONNXRUNTIME "Build optional ONNX Runtime inference backend" OFF)
+set(ROOST_ONNXRUNTIME_ROOT "" CACHE PATH "ONNX Runtime install root (include/ and lib/)")
+
+set(ROOST_HAS_ONNXRUNTIME OFF)
+set(ROOST_ORT_LIB_DIR "")
+if(ROOST_ENABLE_ONNXRUNTIME)
+  if(NOT "${ROOST_ONNXRUNTIME_ROOT}" STREQUAL "${_ROOST_LAST_ORT_ROOT}")
+    unset(ROOST_ORT_INCLUDE_DIR CACHE)
+    unset(ROOST_ORT_LIBRARY CACHE)
+    set(_ROOST_LAST_ORT_ROOT "${ROOST_ONNXRUNTIME_ROOT}" CACHE INTERNAL "")
+  endif()
+  if(ROOST_ONNXRUNTIME_ROOT)
+    find_path(ROOST_ORT_INCLUDE_DIR NAMES onnxruntime_cxx_api.h
+      PATHS "${ROOST_ONNXRUNTIME_ROOT}/include" "${ROOST_ONNXRUNTIME_ROOT}/include/onnxruntime/core/session"
+      NO_DEFAULT_PATH)
+    find_library(ROOST_ORT_LIBRARY NAMES onnxruntime
+      PATHS "${ROOST_ONNXRUNTIME_ROOT}/lib" "${ROOST_ONNXRUNTIME_ROOT}/lib64"
+      NO_DEFAULT_PATH)
+  else()
+    find_path(ROOST_ORT_INCLUDE_DIR NAMES onnxruntime_cxx_api.h PATH_SUFFIXES onnxruntime/core/session)
+    find_library(ROOST_ORT_LIBRARY NAMES onnxruntime)
+  endif()
+  if(NOT ROOST_ORT_INCLUDE_DIR OR NOT ROOST_ORT_LIBRARY)
+    message(FATAL_ERROR "ROOST_ENABLE_ONNXRUNTIME=ON but ONNX Runtime was not found; set ROOST_ONNXRUNTIME_ROOT.")
+  endif()
+  get_filename_component(ROOST_ORT_LIB_DIR "${ROOST_ORT_LIBRARY}" DIRECTORY)
+  add_library(roost_onnxruntime INTERFACE)
+  target_include_directories(roost_onnxruntime SYSTEM INTERFACE "${ROOST_ORT_INCLUDE_DIR}")
+  target_link_libraries(roost_onnxruntime INTERFACE "${ROOST_ORT_LIBRARY}")
+  target_compile_definitions(roost_onnxruntime INTERFACE ROOST_HAS_ONNXRUNTIME)
+  set(ROOST_HAS_ONNXRUNTIME ON)
+  message(STATUS "Found ONNX Runtime: ${ROOST_ORT_LIBRARY}")
+endif()
+
 set(ROOST_SANITIZER "" CACHE STRING
   "Sanitizer mode: '' or auto (Debug ASan+UBSan), address, thread, or none"
 )
@@ -165,4 +199,11 @@ if(Torch_FOUND)
   add_executable(nn_unit_tests test/player_test.cpp)
   target_link_libraries(nn_unit_tests PRIVATE roost_core GTest::gtest_main "${TORCH_LIBRARIES}")
   add_test(NAME nn_unit_tests COMMAND nn_unit_tests)
+endif()
+
+if(ROOST_HAS_ONNXRUNTIME)
+  add_executable(onnx_unit_tests test/onnx_test.cpp)
+  target_link_libraries(onnx_unit_tests PRIVATE roost_core GTest::gtest_main roost_onnxruntime)
+  set_target_properties(onnx_unit_tests PROPERTIES BUILD_RPATH "${ROOST_ORT_LIB_DIR}")
+  add_test(NAME onnx_unit_tests COMMAND onnx_unit_tests)
 endif()

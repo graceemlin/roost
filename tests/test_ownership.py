@@ -1,11 +1,13 @@
 """Differential tests for Tromp-Taylor ownership and .own.npy shard output."""
 
+import pathlib
 import random
 
 import numpy as np
 import pytest
 
 import game
+import generate_data
 import macros
 
 
@@ -75,3 +77,169 @@ def test_ownership_matches_score_across_random_games() -> None:
         assert set(np.unique(own).tolist()) <= {-1, 0, 1}
         expected_area = state.score() - (state.coupon_score_diff - state.komi)
         assert float(own.sum()) == pytest.approx(expected_area, abs=1e-3)
+
+
+def test_ownership_path_for_handles_npy_and_tmp() -> None:
+    assert generate_data.ownership_path_for("gen_0001.npy") == pathlib.Path(
+        "gen_0001.own.npy"
+    )
+    assert generate_data.ownership_path_for(
+        pathlib.Path("/tmp/gen_0001.npy.tmp")
+    ) == pathlib.Path("/tmp/gen_0001.own.npy.tmp")
+
+
+def test_read_from_sgf_with_ownership_alignment_and_resign(
+    tmp_path: pathlib.Path,
+) -> None:
+    sgf_dir = tmp_path / "sgfs"
+    sgf_dir.mkdir()
+    # Game 0: Black plays (0, 1) -> entire board is Black (+1), 3 plies.
+    (sgf_dir / "g0_scored.sgf").write_text(
+        "(;GM[1]SZ[9]KM[0]\n"
+        ";B[ab]C[1 20,]\n"
+        ";W[]C[81 20,]\n"
+        ";B[]C[81 20,]\n"
+        "RE[B+81])\n",
+        encoding="utf-8",
+    )
+    # Game 1: Resignation game -> OWNERSHIP_UNKNOWN (-128) when included.
+    (sgf_dir / "g1_resign.sgf").write_text(
+        "(;GM[1]SZ[9]KM[0]\n;B[cd]C[21 20,]\n;W[ef]C[41 20,]\nRE[B+R])\n",
+        encoding="utf-8",
+    )
+
+    # Default with_ownership=False writes no .own.npy companion file.
+    no_own_shard = tmp_path / "no_own.npy"
+    written_plain = generate_data.read_from_sgf(
+        str(sgf_dir),
+        str(no_own_shard),
+        min_playouts=1,
+        augment=False,
+        max_workers=1,
+    )
+    assert written_plain == 3
+    assert not generate_data.ownership_path_for(no_own_shard).exists()
+
+    # Check --no-augment and augment=True with resignation included.
+    for augment, mult in ((False, 1), (True, 8)):
+        shard = tmp_path / f"shard_aug_{int(augment)}.npy"
+        written = generate_data.read_from_sgf(
+            str(sgf_dir),
+            str(shard),
+            min_playouts=1,
+            augment=augment,
+            skip_resign=False,
+            max_workers=1,
+            with_ownership=True,
+        )
+        assert written == 5 * mult
+        own_path = generate_data.ownership_path_for(shard)
+        assert own_path.exists()
+
+        shard_counts: list[int] = []
+        with shard.open("rb") as fin:
+            while fin.peek(1):
+                st = np.load(fin, allow_pickle=False)
+                _ = np.load(fin, allow_pickle=False)
+                _ = np.load(fin, allow_pickle=False)
+                _ = np.load(fin, allow_pickle=False)
+                shard_counts.append(int(st.shape[0]))
+
+        own_records: list[np.ndarray] = []
+        with own_path.open("rb") as own_fin:
+            while own_fin.peek(1):
+                arr = np.load(own_fin, allow_pickle=False)
+                assert arr.dtype == np.int8
+                assert arr.shape[1:] == (9, 9)
+                own_records.append(arr)
+
+        assert [int(rec.shape[0]) for rec in own_records] == shard_counts
+        assert shard_counts == [3 * mult, 2 * mult]
+        assert np.all(own_records[0] == 1)
+        assert np.all(own_records[1] == generate_data.OWNERSHIP_UNKNOWN)
+
+
+def test_save_return_ownership_matches_dihedral_alignment(
+    tmp_path: pathlib.Path,
+) -> None:
+    sgf_path = tmp_path / "asym.sgf"
+    # Black plays (0, 1) and White plays (8, 7) -> asymmetric ownership map:
+    # (0, 1) == +1, (8, 7) == -1, all other points == 0 (dame).
+    sgf_path.write_text(
+        "(;GM[1]SZ[9]KM[0]\n"
+        ";B[ab]C[1 20,]\n"
+        ";W[ih]C[79 20,]\n"
+        ";B[]C[81 20,]\n"
+        ";W[]C[81 20,]\n"
+        "RE[0])\n",
+        encoding="utf-8",
+    )
+    states, _, _, _, ownership = generate_data.save(
+        str(sgf_path), min_playouts=1, augment=True, return_ownership=True
+    )
+    assert states.shape == (32, macros.INPUT_CHANNELS, 9, 9)
+    assert ownership.shape == (32, 9, 9)
+    assert ownership.dtype == np.int8
+    # On ply 2 (Black to move, rows 16..23), ch 0 is Black stone and ch 1 is
+    # White stone. Every dihedral symmetry must align stone planes with +1/-1.
+    for sym_idx in range(8):
+        row = 16 + sym_idx
+        b_pos = np.argwhere(states[row, 0] == 1.0)
+        w_pos = np.argwhere(states[row, 1] == 1.0)
+        assert len(b_pos) == 1 and len(w_pos) == 1
+        br, bc = int(b_pos[0, 0]), int(b_pos[0, 1])
+        wr, wc = int(w_pos[0, 0]), int(w_pos[0, 1])
+        assert int(ownership[row, br, bc]) == 1
+        assert int(ownership[row, wr, wc]) == -1
+        assert int(np.count_nonzero(ownership[row] == 0)) == 79
+
+
+def test_read_from_sgf_with_ownership_skip_after_pass_alignment(
+    tmp_path: pathlib.Path,
+) -> None:
+    sgf_dir = tmp_path / "sgfs_skip"
+    sgf_dir.mkdir()
+    # 6 plies total; 2 plies occur with passes == 1 and are skipped.
+    (sgf_dir / "pass_resume.sgf").write_text(
+        "(;GM[1]SZ[9]KM[0]\n"
+        ";B[ab]C[1 20,]\n"
+        ";W[ih]C[79 20,]\n"
+        ";B[]C[81 20,]\n"
+        ";W[cd]C[21 20,]\n"
+        ";B[]C[81 20,]\n"
+        ";W[]C[81 20,]\n"
+        "RE[W+1])\n",
+        encoding="utf-8",
+    )
+
+    for augment, mult in ((False, 1), (True, 8)):
+        shard = tmp_path / f"skip_aug_{int(augment)}.npy"
+        written = generate_data.read_from_sgf(
+            str(sgf_dir),
+            str(shard),
+            min_playouts=1,
+            augment=augment,
+            skip_after_pass=True,
+            max_workers=1,
+            with_ownership=True,
+        )
+        assert written == 4 * mult
+        own_path = generate_data.ownership_path_for(shard)
+        with shard.open("rb") as fin:
+            states = np.load(fin, allow_pickle=False)
+        with own_path.open("rb") as own_fin:
+            own = np.load(own_fin, allow_pickle=False)
+        assert states.shape[0] == 4 * mult
+        assert own.shape == (4 * mult, 9, 9)
+        assert own.dtype == np.int8
+        # Last kept ply (ply index 3, Black to move) has all 3 stones on board.
+        start = 3 * mult
+        for offset in range(mult):
+            row = start + offset
+            b_pts = np.argwhere(states[row, 0] == 1.0)
+            w_pts = np.argwhere(states[row, 1] == 1.0)
+            assert len(b_pts) == 1 and len(w_pts) == 2
+            assert int(own[row, int(b_pts[0, 0]), int(b_pts[0, 1])]) == 1
+            for pt in w_pts:
+                assert int(own[row, int(pt[0]), int(pt[1])]) == -1
+            assert int(np.count_nonzero(own[row] == 0)) == 78

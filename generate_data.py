@@ -3,12 +3,16 @@
 import argparse
 from collections.abc import Iterable
 import concurrent.futures
+import contextlib
 import math
 import os
+import pathlib
 import random
 import re
 from typing import Any
 from typing import cast
+from typing import Literal
+from typing import overload
 
 import numpy as np
 
@@ -24,6 +28,7 @@ except ImportError:
 
 SAMPLE_PLAYOUT_NUM: int = 599
 NUM_DIHEDRAL_SYMMETRIES: int = 8
+OWNERSHIP_UNKNOWN: int = -128
 
 _COMMENT_RE = re.compile(r"(?<![A-Z])C\[[^\]]*\]")
 _MOVE_RE = re.compile(r";([BW])\[([^\]]*)\](?:\s*C\[([^\]]*)\])?")
@@ -38,6 +43,19 @@ def _progress(items: Iterable[Any]) -> Iterable[Any]:
     return cast(Iterable[Any], tqdm.tqdm(items))
 
 
+# Keep companion .own.npy naming in sync with tools/train_loop.py and
+# tools/kaggle_session.py.
+def ownership_path_for(shard_path: str | os.PathLike[str]) -> pathlib.Path:
+    """Returns the companion ``.own.npy`` path for ``shard_path``."""
+    path = pathlib.Path(shard_path)
+    if path.name.endswith(".npy.tmp"):
+        stem = path.name[: -len(".npy.tmp")]
+        return path.with_name(f"{stem}.own.npy.tmp")
+    if path.suffix == ".npy":
+        return path.with_suffix(".own.npy")
+    return path.with_name(f"{path.name}.own.npy")
+
+
 def _empty_dataset() -> tuple[Any, Any, Any, Any]:
     """Returns empty 4-tuple of float32 dataset arrays with canonical shapes."""
     return (
@@ -48,6 +66,69 @@ def _empty_dataset() -> tuple[Any, Any, Any, Any]:
         np.zeros((0, macros.NUM_ACTIONS), dtype=np.float32),
         np.zeros((0,), dtype=np.float32),
         np.zeros((0,), dtype=np.float32),
+    )
+
+
+def _empty_save_result(
+    return_ownership: bool,
+) -> tuple[Any, Any, Any, Any] | tuple[Any, Any, Any, Any, Any]:
+    """Returns empty 4-tuple or 5-tuple matching ``return_ownership``."""
+    base = _empty_dataset()
+    if return_ownership:
+        empty_own = np.zeros(
+            (0, macros.BOARD_SIZE, macros.BOARD_SIZE), dtype=np.int8
+        )
+        return (*base, empty_own)
+    return base
+
+
+def apply_dihedral_ownership(ownership: Any, sym_idx: int) -> Any:
+    """Applies dihedral symmetry ``sym_idx`` to a ``(9, 9)`` ownership map."""
+    if not 0 <= sym_idx < NUM_DIHEDRAL_SYMMETRIES:
+        raise ValueError(f"sym_idx must be in [0, 7], got {sym_idx}.")
+    own_arr = np.asarray(ownership, dtype=np.int8)
+    expected = (macros.BOARD_SIZE, macros.BOARD_SIZE)
+    if own_arr.shape != expected:
+        raise ValueError(
+            f"Expected ownership shape {expected}, got {own_arr.shape}."
+        )
+    aug = np.rot90(own_arr, k=sym_idx % 4)
+    if sym_idx >= 4:
+        aug = np.flip(aug, axis=1)
+    return np.array(aug, dtype=np.int8, copy=True, order="C")
+
+
+def _build_ownership_batch(
+    state: game.Game,
+    final_score: float | None,
+    num_plies: int,
+    augment: bool,
+) -> Any:
+    """Builds aligned ``[N, 9, 9]`` ``int8`` ownership targets for one game."""
+    if final_score is None:
+        final_own = np.full(
+            (macros.BOARD_SIZE, macros.BOARD_SIZE),
+            OWNERSHIP_UNKNOWN,
+            dtype=np.int8,
+        )
+    else:
+        final_own = state.ownership()
+    if augment:
+        own_syms = np.stack(
+            [
+                apply_dihedral_ownership(final_own, sym_idx)
+                for sym_idx in range(NUM_DIHEDRAL_SYMMETRIES)
+            ],
+            axis=0,
+        )
+        return np.ascontiguousarray(
+            np.tile(own_syms, (num_plies, 1, 1)), dtype=np.int8
+        )
+    return np.ascontiguousarray(
+        np.broadcast_to(
+            final_own, (num_plies, macros.BOARD_SIZE, macros.BOARD_SIZE)
+        ).copy(),
+        dtype=np.int8,
     )
 
 
@@ -271,13 +352,48 @@ def _parse_sgf_action(color_ch: str, coord: str) -> game.Action:
     raise ValueError(f"Invalid SGF move token: ;{color_ch}[{coord}]")
 
 
+@overload
+def save(
+    filename: str,
+    min_playouts: int = ...,
+    augment: bool = ...,
+    skip_resign: bool = ...,
+    skip_after_pass: bool = ...,
+    return_ownership: Literal[False] = ...,
+) -> tuple[Any, Any, Any, Any]: ...
+
+
+@overload
+def save(
+    filename: str,
+    min_playouts: int,
+    augment: bool,
+    skip_resign: bool,
+    skip_after_pass: bool,
+    return_ownership: Literal[True],
+) -> tuple[Any, Any, Any, Any, Any]: ...
+
+
+@overload
+def save(
+    filename: str,
+    min_playouts: int = ...,
+    augment: bool = ...,
+    skip_resign: bool = ...,
+    skip_after_pass: bool = ...,
+    *,
+    return_ownership: Literal[True],
+) -> tuple[Any, Any, Any, Any, Any]: ...
+
+
 def save(
     filename: str,
     min_playouts: int = SAMPLE_PLAYOUT_NUM + 1,
     augment: bool = False,
     skip_resign: bool = True,
     skip_after_pass: bool = False,
-) -> tuple[Any, Any, Any, Any]:
+    return_ownership: bool = False,
+) -> tuple[Any, Any, Any, Any] | tuple[Any, Any, Any, Any, Any]:
     """Parses one C++-generated Environmental Go SGF file into training arrays.
 
     Args:
@@ -293,10 +409,13 @@ def save(
             pass-count plane while MCTS already evaluates a game-ending second
             pass exactly, excluding these prevents ``passes == 1`` winning
             pass targets from leaking high PASS priors onto ``passes == 0``.
+        return_ownership: If True, appends ``ownership`` of shape ``(N, 9, 9)``
+            (``int8``, values in ``{-1, 0, +1}`` or ``OWNERSHIP_UNKNOWN`` on
+            resignations) as a 5th return element.
 
     Returns:
-        4-tuple ``(states, policies, wins, remaining_scores)`` of float32 NumPy
-        arrays with shapes ``(N, 9, 9, 9)``, ``(N, 83)``, ``(N,)``, ``(N,)``.
+        4-tuple ``(states, policies, wins, remaining_scores)`` by default, or
+        5-tuple with ``ownership`` when ``return_ownership=True``.
 
     Raises:
         ValueError: If ``min_playouts < 1`` or the SGF contains invalid tags,
@@ -310,7 +429,7 @@ def save(
 
     win_target, final_score = parse_sgf_result(sgf_text)
     if final_score is None and skip_resign:
-        return _empty_dataset()
+        return _empty_save_result(return_ownership)
 
     first_move = _MOVE_RE.search(sgf_text)
     header = sgf_text[: first_move.start()] if first_move else sgf_text
@@ -328,6 +447,7 @@ def save(
     states: list[Any] = []
     policies: list[Any] = []
     scores: list[float] = []
+    num_plies = 0
 
     for move_match in _MOVE_RE.finditer(moves_text):
         color_ch, coord, comment = move_match.groups()
@@ -340,6 +460,7 @@ def save(
         if comment is not None and not (skip_after_pass and state.passes >= 1):
             counts, num_playouts = parse_playout_comment(comment)
             if num_playouts >= min_playouts:
+                num_plies += 1
                 encoded = nn_player.get_nn_input(state)
                 policy = counts / np.float32(num_playouts)
                 rem_score = (
@@ -362,27 +483,72 @@ def save(
         state.move(action)
 
     if not states:
-        return _empty_dataset()
+        return _empty_save_result(return_ownership)
 
     states_arr = np.stack(states, axis=0).astype(np.float32)
     policies_arr = np.stack(policies, axis=0).astype(np.float32)
     wins_arr = np.full((len(states),), win_target, dtype=np.float32)
     scores_arr = np.array(scores, dtype=np.float32)
+    if return_ownership:
+        own_arr = _build_ownership_batch(state, final_score, num_plies, augment)
+        return states_arr, policies_arr, wins_arr, scores_arr, own_arr
     return states_arr, policies_arr, wins_arr, scores_arr
 
 
-def _save_worker(
-    args: tuple[str, int, bool, bool, bool],
-) -> tuple[Any, Any, Any, Any]:
-    """Process-pool worker wrapper for ``save``."""
-    filepath, min_playouts, augment, skip_resign, skip_after_pass = args
-    return save(
+def _save_for_shard(
+    filepath: str,
+    min_playouts: int,
+    augment: bool,
+    skip_resign: bool,
+    skip_after_pass: bool,
+    with_ownership: bool,
+) -> tuple[Any, Any, Any, Any, Any | None]:
+    """Runs ``save`` and normalizes output to a 5-tuple for sharding."""
+    if with_ownership:
+        return save(
+            filepath,
+            min_playouts=min_playouts,
+            augment=augment,
+            skip_resign=skip_resign,
+            skip_after_pass=skip_after_pass,
+            return_ownership=True,
+        )
+    states, policies, wins, scores = save(
         filepath,
         min_playouts=min_playouts,
         augment=augment,
         skip_resign=skip_resign,
         skip_after_pass=skip_after_pass,
+        return_ownership=False,
     )
+    return states, policies, wins, scores, None
+
+
+def _save_worker(
+    args: tuple[str, int, bool, bool, bool, bool],
+) -> tuple[Any, Any, Any, Any, Any | None]:
+    """Process-pool worker wrapper for ``_save_for_shard``."""
+    return _save_for_shard(*args)
+
+
+def _write_shard_records(
+    fout: Any,
+    own_fout: Any | None,
+    records: Iterable[tuple[Any, Any, Any, Any, Any | None]],
+) -> int:
+    """Writes non-empty game records to the shard and optional ownership."""
+    total_written = 0
+    for states, policies, wins, scores, ownership in records:
+        if len(states) == 0:
+            continue
+        np.save(fout, states)
+        np.save(fout, policies)
+        np.save(fout, wins)
+        np.save(fout, scores)
+        if own_fout is not None and ownership is not None:
+            np.save(own_fout, ownership)
+        total_written += len(states)
+    return total_written
 
 
 def read_from_sgf(
@@ -393,6 +559,7 @@ def read_from_sgf(
     skip_resign: bool = True,
     max_workers: int | None = None,
     skip_after_pass: bool = False,
+    with_ownership: bool = False,
 ) -> int:
     """Converts a directory of SGF files into appended 4-tuple NumPy shards.
 
@@ -404,6 +571,7 @@ def read_from_sgf(
         skip_resign: Whether to skip games ending by resignation.
         max_workers: Optional worker count; ``1`` runs in-process.
         skip_after_pass: Whether to skip ``state.passes >= 1`` positions.
+        with_ownership: Whether to write aligned companion ``.own.npy`` maps.
 
     Returns:
         Total number of training examples written across all SGF files.
@@ -415,50 +583,47 @@ def read_from_sgf(
                 sgf_paths.append(os.path.join(root, name))
     sgf_paths.sort()
 
-    total_written = 0
     parent_dir = os.path.dirname(save_file)
     if parent_dir:
         os.makedirs(parent_dir, exist_ok=True)
 
-    with open(save_file, "ab+") as fout:
+    with contextlib.ExitStack() as stack:
+        fout = stack.enter_context(open(save_file, "ab+"))
+        own_fout = (
+            stack.enter_context(open(ownership_path_for(save_file), "ab+"))
+            if with_ownership
+            else None
+        )
         if max_workers == 1:
-            results: Iterable[tuple[Any, Any, Any, Any]] = (
-                save(
+            records: Iterable[tuple[Any, Any, Any, Any, Any | None]] = (
+                _save_for_shard(
                     path,
-                    min_playouts=min_playouts,
-                    augment=augment,
-                    skip_resign=skip_resign,
-                    skip_after_pass=skip_after_pass,
+                    min_playouts,
+                    augment,
+                    skip_resign,
+                    skip_after_pass,
+                    with_ownership,
                 )
                 for path in _progress(sgf_paths)
             )
-            for states, policies, wins, scores in results:
-                if len(states) == 0:
-                    continue
-                np.save(fout, states)
-                np.save(fout, policies)
-                np.save(fout, wins)
-                np.save(fout, scores)
-                total_written += len(states)
-        else:
-            tasks = [
-                (path, min_playouts, augment, skip_resign, skip_after_pass)
-                for path in sgf_paths
-            ]
-            with concurrent.futures.ProcessPoolExecutor(
-                max_workers=max_workers
-            ) as executor:
-                for states, policies, wins, scores in _progress(
-                    executor.map(_save_worker, tasks)
-                ):
-                    if len(states) == 0:
-                        continue
-                    np.save(fout, states)
-                    np.save(fout, policies)
-                    np.save(fout, wins)
-                    np.save(fout, scores)
-                    total_written += len(states)
-    return total_written
+            return _write_shard_records(fout, own_fout, records)
+        tasks = [
+            (
+                path,
+                min_playouts,
+                augment,
+                skip_resign,
+                skip_after_pass,
+                with_ownership,
+            )
+            for path in sgf_paths
+        ]
+        executor = stack.enter_context(
+            concurrent.futures.ProcessPoolExecutor(max_workers=max_workers)
+        )
+        return _write_shard_records(
+            fout, own_fout, _progress(executor.map(_save_worker, tasks))
+        )
 
 
 def generate_training_data(
@@ -558,6 +723,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Omit targets when passes >= 1 (exact terminal pass).",
     )
+    sgf_parser.add_argument(
+        "--with-ownership",
+        action="store_true",
+        help="Write companion .own.npy Tromp-Taylor ownership maps.",
+    )
 
     selfplay_parser = subparsers.add_parser(
         "generate_training_data",
@@ -584,6 +754,7 @@ def main(argv: list[str] | None = None) -> None:
             skip_resign=not args.include_resign,
             max_workers=args.max_workers,
             skip_after_pass=args.skip_after_pass,
+            with_ownership=args.with_ownership,
         )
     elif args.command == "generate_training_data":
         generate_training_data(

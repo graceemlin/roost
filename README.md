@@ -10,14 +10,14 @@
 
 This fork of [Roost](https://github.com/jchiu342/roost) implements a 9×9 **Environmental Go** (Coupon Go) AlphaGo Zero engine in C++20 and PyTorch, with dual win/score-margin heads, GTP extensions, and Combinatorial Game Theory (CGT) temperature / thermograph probing.
 
-Environmental Go, devised by Elwyn Berlekamp, modifies Go by adding a descending stack of point-valued coupons ("an environment of simple gote") alongside the board, allowing position temperatures and global (or isolated local) thermographs to be estimated directly through self-play and search.
+Elwyn Berlekamp devised Environmental Go by adding a descending stack of point-valued coupons ("an environment of simple gote") beside the board. Self-play and search can then estimate position temperatures and global or isolated local thermographs directly.
 
 ---
 
 ## Environmental Go Rules & Representation
 
-* **Standard 9×9 Go rules (Chinese area scoring):** The upstream Tetris Go 4-stone chain ban has been removed. Simple ko is enforced on board plays.
-* **Parameterized Arithmetic Coupon Stack:** Configured via `CouponConfig{top_coupon, coupon_step, num_coupons}` (with `0 <= num_coupons <= 64`, default `coupon_step = 0.5`).
+* **Standard 9×9 Go rules (Chinese area scoring):** No 4-stone chain ban applies. Simple ko applies to board plays.
+* **Parameterized Arithmetic Coupon Stack:** Configured with `CouponConfig{top_coupon, coupon_step, num_coupons}` (with `0 <= num_coupons <= 64`, default `coupon_step = 0.5`).
 * **83-Action Policy Space:**
   * `0..80`: Board intersections (`row * 9 + col`)
   * `81`: `PASS` (SGF `;B[]` / `;W[]`, GTP `PASS`)
@@ -25,7 +25,7 @@ Environmental Go, devised by Elwyn Berlekamp, modifies Go by adding a descending
   * `83`: `RESIGN` (outside policy vector)
 * **Coupon & Pass Semantics:**
   * `COUPON` is legal whenever `remaining_coupons > 0`. Playing `COUPON` adds `+top_coupon` (Black) or `-top_coupon` (White) to `coupon_score_diff`, decrements `top_coupon` by `coupon_step` (clamped at `0.0`), decrements `remaining_coupons` by `1`, resets consecutive passes to `0`, shifts board history, and lifts simple ko.
-  * When `remaining_coupons > 0 && top_coupon > 0`, `PASS` is disallowed (taking a positive coupon strictly dominates passing and prevents pass-pass loops). Once the stack is exhausted (or `top_coupon == 0`), `PASS` is legal and two consecutive passes end the game.
+  * When `remaining_coupons > 0 && top_coupon > 0`, `PASS` is disallowed (taking a positive coupon strictly dominates passing and prevents pass-pass loops). When the stack is exhausted (or `top_coupon == 0`), `PASS` is legal and two consecutive passes end the game.
 * **Exact Scoring:** `score() = area_score_diff + coupon_score_diff - komi` (Black perspective).
 
 ---
@@ -42,13 +42,13 @@ Environmental Go, devised by Elwyn Berlekamp, modifies Go by adding a descending
   7. `ch 6`: `coupon_step / 15.0` if `remaining_coupons > 0`, else `0.0`
   8. `ch 7`: `1.0` if `remaining_coupons > 0`, else `0.0`
   9. `ch 8`: `clip((coupon_score_diff - komi) / 20.0, -3.0, 3.0)` (Black perspective)
-* **Outputs (`net.Net`, exported as a 3-tuple via `torch.jit.script`):**
+* **Outputs (`net.Net`, exported as a 3-tuple with `torch.jit.script`):**
   * `policy_logits`: `[batch, 83]`
   * `win_value`: `[batch, 1]` (`tanh` in `[-1, 1]`, Black perspective)
-  * `score_mean`: `[batch, 1]` linear prediction of normalized remaining score `(final_score - (coupon_score_diff - komi)) / 20.0` (`= (final_area_diff + future_coupon_diff) / 20.0`, Black perspective, stripping out the realized off-board offset `coupon_score_diff - komi` so training targets are not confounded by `komi` or past coupons)
+  * `score_mean`: `[batch, 1]` linear prediction of normalized remaining score from Black's perspective. It equals `(final_score - (coupon_score_diff - komi)) / 20.0`, or `(final_area_diff + future_coupon_diff) / 20.0`. Removing the realized off-board offset `coupon_score_diff - komi` prevents `komi` and past coupons from confounding training targets.
 * **Dual-Utility & Score-Only MCTS (`MCTSPlayer`):** Reconstructs total score `score_mean * 20.0 + (coupon_score_diff - komi)`, backs up `win_value` and `total_score` running means separately, and evaluates KataGo-style utility during PUCT selection and visit tie-breaking:
   $$U = v_{\text{win}} + c_{\text{score}} \tanh\!\left(\frac{s_{\text{total}}}{20}\right)$$
-  with configurable `c_score` (default `0.15`; `0.0` recovers pure win/loss AlphaZero backup) and sign flip for White. Enabling `score_only` (`--score-only` in GTP) switches to pure linear score maximization $U = s_{\text{total}} / 20$ (ignoring `win_value`, making MCTS PUCT selection invariant to constant `komi` shifts for a fixed evaluator; note that a trained neural network still observes `coupon_score_diff - komi` through channel 8) for CGT thermograph probing.
+  Here `c_score` is configurable (default `0.15`; `0.0` uses pure win/loss AlphaZero backup), with a sign flip for White. For CGT thermograph probing, `score_only` (`--score-only` in GTP) uses $U = s_{\text{total}} / 20$ and ignores `win_value`. For a fixed evaluator, this keeps PUCT selection invariant to constant `komi` shifts. A trained neural network still sees `coupon_score_diff - komi` on channel 8.
 
 ---
 
@@ -74,7 +74,12 @@ cmake -S cpp -B cpp/build-release -DCMAKE_BUILD_TYPE=Release \
 cmake --build cpp/build-release -j
 ```
 
-For a manual CMake build with the optional ONNX Runtime backend, pass `-DROOST_ENABLE_ONNXRUNTIME=ON -DROOST_ONNXRUNTIME_ROOT=<dir>` to `cmake`. To install ONNX Runtime and build with the setup script, run `scripts/rent_setup.sh --onnxruntime --build-only` (or set `ROOST_ONNXRUNTIME=1` with `--build-only`). `scripts/rent_setup.sh` exits with code 2 when `--onnxruntime` is set without `--build-only`, because `tools/train_loop.py` passes only `.pt` models. With an ONNX Runtime build, pass a `.onnx` file to `roost gtp` or `roost test_strength`.
+Optional ONNX Runtime backend:
+
+* Pass `-DROOST_ENABLE_ONNXRUNTIME=ON -DROOST_ONNXRUNTIME_ROOT=<dir>` to `cmake` for a manual build.
+* Run `scripts/rent_setup.sh --onnxruntime --build-only` (or set `ROOST_ONNXRUNTIME=1` with `--build-only`) to install ONNX Runtime and build.
+* `scripts/rent_setup.sh` exits with code `2` if `--onnxruntime` lacks `--build-only`, because `tools/train_loop.py` passes only `.pt` models.
+* Pass a `.onnx` file to `roost gtp` or `roost test_strength` after an ONNX Runtime build.
 
 ### Python Test Suite (Including 1,000-Game C++↔Python Differential Fuzzer)
 
@@ -149,17 +154,12 @@ window, records the event in `state.json`, and exits with code 3. Restarting
 refuses to continue until you pass `--clear-collapse`, so a collapsed run
 cannot silently burn compute.
 
-Self-play and GTP search add a *dynamic* score utility,
-`0.3 · tanh((score − root_score) / 10)`, centered on the root's expected score
-so moves keep a score gradient even in decided games, anchor FPU to
-`max(raw NN, running mean)` with lighter root reduction (`0.1` vs `0.2`) so
-fast PCR searches still explore siblings across noisy turn-flip jumps, and
-value an unvisited game-ending pass reply exactly from the terminal score.
-`tools/train_loop.py` also passes `--skip-after-pass` to `generate_data.py` so
-`passes >= 1` terminal-pass targets cannot leak high `PASS` priors onto
-`passes == 0` positions. Together these target the observed cause of a slow
-Black-win-rate collapse: the side ahead off-board passing repeatedly into a
-loss.
+To limit premature-pass collapse, self-play and GTP search apply these defaults:
+
+* Add dynamic score utility `0.3 · tanh((score − root_score) / 10)` so moves keep a score gradient in decided games.
+* Anchor FPU to `max(raw NN, running mean)` with root reduction `0.1` (instead of `0.2`) to explore siblings across turn-flip jumps.
+* Score an unvisited game-ending pass reply directly from the terminal score.
+* Pass `--skip-after-pass` to `generate_data.py` from `tools/train_loop.py` so `passes >= 1` targets do not leak `PASS` priors into `passes == 0` positions.
 
 ### Training on a Rented GPU
 
@@ -241,9 +241,19 @@ Pass `--threads <1..64>` to `play_envgo.py` or `probe_temp.py` to forward `--thr
 * Left wall (Black to move): $L(T) = \text{score}_B(T) - B(T, \delta, n)$
 * Right wall (White to move): $R(T) = \text{score}_W(T) + B(T, \delta, n)$
 
-Switch-point temperature is combined as $\min(T_B, T_W)$, which prevents upward bias on single-sente positions where one player has a score-tied sente move above the true temperature. Full sweeps also compute `wall_temperature` from consecutive-pair averaged wall convergence to detect where $L(T)$ and $R(T)$ meet—including double-sente or symmetric canceling positions where *both* players have score-tied moves above $T^*$.
+Temperature estimates use two definitions:
 
-> **CGT caveats:** Because `score()` includes `-komi`, $L(T)$ and $R(T)$ represent the global thermograph of $G - \text{komi}$ (to measure an isolated local thermograph, construct a position with only that local subgame active), and `mean_value` equals the CGT mean only when $T_{\max} \ge T^*$. Pass `--score-only` to `./roost gtp` so MCTS maximizes expected score rather than winrate; finite coupon step $\delta$ introduces $O(\delta)$ staircase discretization below the mast and $O(\delta)$ alternating wall oscillation above the mast for non-grid temperatures (canceled by pair-averaging in `wall_temperature` and by $\frac{1}{2}(L(T) + R(T))$ in `mean_value`), `--binary-search` assumes monotonicity in `T`, and classical loop-free thermography is approximate in positions with active ko.
+* **Switch-point temperature:** $\min(T_B, T_W)$. This avoids upward bias on single-sente positions where one player has a score-tied sente move above $T^*$.
+* **`wall_temperature` (full sweeps):** Consecutive-pair averaged convergence where $L(T)$ and $R(T)$ meet. This covers double-sente and symmetric canceling positions where both players have score-tied moves above $T^*$.
+
+**CGT caveats:**
+
+* `score()` includes `-komi`, so $L(T)$ and $R(T)$ describe the global thermograph of $G - \text{komi}$. To measure an isolated local thermograph, build a position with only that local subgame active.
+* `mean_value` equals the CGT mean only when $T_{\max} \ge T^*$.
+* Pass `--score-only` to `./roost gtp` so MCTS maximizes expected score instead of winrate.
+* A finite coupon step $\delta$ adds $O(\delta)$ staircase discretization below the mast and $O(\delta)$ alternating wall oscillation above the mast for non-grid temperatures. Pair-averaging in `wall_temperature` and $\frac{1}{2}(L(T) + R(T))$ in `mean_value` cancel that oscillation.
+* `--binary-search` assumes monotonicity in `T`.
+* Classical loop-free thermography is approximate in positions with active ko.
 
 ```bash
 # Full thermograph sweep across T in [0, 15] with step 0.5 (score-only MCTS):
@@ -265,7 +275,7 @@ python3 probe_temp.py \
 
 ## Verification & Sample Endgame Thermograph Results
 
-Every push and pull request runs [`.github/workflows/ci.yml`](.github/workflows/ci.yml), which builds `roost_core`, `core_unit_tests`, and `roost_oracle` with ASan/UBSan, runs `ctest`, `ruff`, the full `pytest` suite (including the 1,000-game C++↔Python differential fuzzer), and verifies the exact 9×9 endgame thermograph suite via:
+Every push and pull request runs the full check suite in [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Run the exact 9×9 endgame thermograph suite with:
 
 ```bash
 python3 tools/eval_endgame.py --check --require-oracle --markdown
@@ -273,7 +283,7 @@ python3 tools/eval_endgame.py --check --require-oracle --markdown
 
 Pass `--checkpoint <model.pth>` to `tools/eval_endgame.py` to probe with a saved `.pth` network instead of the default heuristic. `roost test_strength` also accepts `--output-dir <dir>` and `--symmetry <none|random|average>`; `tools/eval_elo.py` passes `--output-dir` automatically to isolate temporary match SGFs.
 
-Each benchmark position is constructed legally from an empty 9×9 board, checked bit-for-bit against C++ `roost_oracle` (board, legal actions, exact score, and all 729 NN input floats), and probed through `probe_temp.sweep_thermograph` (step `0.5`) using both an exact memoized minimax solver on `game.Game` and deterministic score-only MCTS (`PythonMctsProbeClient`, 160 playouts, generic area + stack-baseline leaf heuristic with no position-specific priors):
+Each benchmark position starts legally from an empty 9×9 board. It matches C++ `roost_oracle` bit-for-bit on board, legal actions, exact score, and all 729 NN input floats. `probe_temp.sweep_thermograph` probes each position at step `0.5` with an exact memoized minimax solver on `game.Game`. It also probes with deterministic score-only MCTS (`PythonMctsProbeClient`, 160 playouts, generic area + stack-baseline leaf heuristic, no position-specific priors):
 
 | Position (9x9) | CGT Form | Exact `T*` / `m*` | Exact Probe `T_wall` / `m` | `L(0)` / `R(0)` | Score-Only MCTS `T_wall` (160p) | C++ Oracle |
 |---|---|---:|---:|---:|---:|:---:|
@@ -287,7 +297,11 @@ Notes:
 - With discrete coupon step $\delta = 0.5$, bracketing switches with the effective stack swing $2 B(T, \delta, n)$ keeps estimates within $\pm \delta$ (`±0.50`) of continuous $T^*$ across gote and single-sente positions; mast means $m$ and cold walls $L(0), R(0)$ match exact analytical CGT values to `0.00`.
 - Score-only MCTS (with a position-agnostic leaf evaluator) hits exact temperatures through `T* = 2.0` and preserves strict temperature ordering across all five positions, with finite-playout underestimation on the deeper 3-stone capture and sente trees.
 
-Sample thermograph trace — **Black Sente** (`{{+9 | +1} | -5}`, vertical left wall `L(T) = +1.0` for `T <= 4.0`, sloped right wall `R(T) = -5 + T`, step `0.5`):
+<details>
+
+<summary>Sample thermograph trace: Black Sente</summary>
+
+**Black Sente** (`{{+9 | +1} | -5}`, vertical left wall `L(T) = +1.0` for `T <= 4.0`, sloped right wall `R(T) = -5 + T`, step `0.5`):
 
 | `T` | `L(T)` | `R(T)` | Black move | White move |
 |---:|---:|---:|:---:|:---:|
@@ -300,9 +314,11 @@ Sample thermograph trace — **Black Sente** (`{{+9 | +1} | -5}`, vertical left 
 | `5.0` | `+0.00` | `+0.00` | `COUPON` | `COUPON` |
 | `6.0` | `+0.00` | `+0.00` | `COUPON` | `COUPON` |
 
+</details>
+
 ### Self-Play Training Progression (4×48 ResNet, 10.5 h on Kaggle 2× T4)
 
-Fresh zero-knowledge run from random Gen 0 weights (`--games-scale 2 --selfplay-procs 2 --gpus 2`, `71,132` PCR self-play games over 135 generations, `B_win` staying balanced at `58–65%` and `pass_p` around `0.029`). Each milestone was evaluated against the previous milestone using `tools/eval_elo.py --ladder` across 48 deterministic color-paired 9×9 Environmental Go games (24 paired inner-5×5 openings and coupon stacks, `eval_mode=true`, 50 playouts/move):
+This zero-knowledge run started from random Gen 0 weights with `--games-scale 2 --selfplay-procs 2 --gpus 2`. It played `71,132` PCR self-play games over 135 generations (`B_win` stayed at `58–65%`; `pass_p` stayed near `0.029`). `tools/eval_elo.py --ladder` tested each milestone against the previous milestone across 48 deterministic color-paired 9×9 Environmental Go games. Those games used 24 paired inner-5×5 openings and coupon stacks, `eval_mode=true`, and 50 playouts/move:
 
 | Checkpoint | Self-Play Games | Val Loss | W-D-L vs Prev (50p) | Score | Step Elo (95% CI) | Cumulative Elo |
 |---|---:|---:|:---:|---:|---:|---:|

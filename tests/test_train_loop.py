@@ -1139,3 +1139,83 @@ def test_valid_arches_in_sync() -> None:
     assert train_loop.VALID_ARCHES == train_net.VALID_ARCHES
     net_mod = pytest.importorskip("net")
     assert train_loop.VALID_ARCHES == net_mod.VALID_ARCHES
+
+
+def test_atomic_copy_removes_temp_file_on_failure(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Fails without cleanup because interrupted copies leave a .tmp file.
+    src = tmp_path / "src.pt"
+    dst = tmp_path / "dst.pt"
+    tmp_file = tmp_path / "dst.pt.tmp"
+    src.write_bytes(b"weights")
+
+    def _fail_copy(from_path: Any, to_path: Any) -> None:
+        del from_path
+        pathlib.Path(to_path).write_bytes(b"part")
+        raise SystemExit(143)
+
+    monkeypatch.setattr(train_loop.shutil, "copy2", _fail_copy)
+    with pytest.raises(SystemExit):
+        train_loop._atomic_copy(src, dst)
+    assert not tmp_file.exists()
+    assert not dst.exists()
+
+    monkeypatch.undo()
+
+    def _fail_replace(from_path: Any, to_path: Any) -> None:
+        del from_path, to_path
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(train_loop.os, "replace", _fail_replace)
+    with pytest.raises(OSError, match="replace failed"):
+        train_loop._atomic_copy(src, dst)
+    assert not tmp_file.exists()
+    assert not dst.exists()
+
+
+def test_load_state_removes_seed_temp_on_export_failure(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Fails without finally cleanup because export errors leave .pth.seed.
+    ckpt = tmp_path / "ckpt"
+    ckpt.mkdir()
+    monkeypatch.setattr(train_loop, "CKPT_DIR", ckpt)
+    init_pth = tmp_path / "init.pth"
+    init_pth.write_bytes(b"seed")
+    seed_tmp = ckpt / "t_gen0000.pth.seed"
+    monkeypatch.setattr(train_loop, "checkpoint_arch_spec", lambda _p: None)
+
+    def _fail_export(tmp_pth: pathlib.Path, *_args: Any, **_kw: Any) -> None:
+        assert tmp_pth == seed_tmp
+        assert seed_tmp.exists()
+        raise RuntimeError("export failed")
+
+    monkeypatch.setattr(train_loop, "export_seed_checkpoint", _fail_export)
+    with pytest.raises(RuntimeError, match="export failed"):
+        train_loop.load_state(_cfg(tmp_path / "run"), init_pth, init_gen=0)
+    assert not seed_tmp.exists()
+
+
+def test_build_replay_window_unlinks_ownership_before_stale_shard(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Fails without swapping unlink order because stale .npy unlinks first.
+    cfg = _cfg(tmp_path / "run")
+    cfg.shards_dir.mkdir(parents=True)
+    total = train_loop.MAX_KEPT_SHARDS + 1
+    for gen in range(1, total + 1):
+        (cfg.shards_dir / f"gen_{gen:04d}.npy").write_bytes(b"shard")
+    (cfg.shards_dir / "gen_0001.own.npy").write_bytes(b"own")
+
+    real_unlink = pathlib.Path.unlink
+    unlinked: list[str] = []
+
+    def _spy_unlink(self: pathlib.Path, missing_ok: bool = False) -> None:
+        if self.parent == cfg.shards_dir:
+            unlinked.append(self.name)
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(pathlib.Path, "unlink", _spy_unlink)
+    train_loop.build_replay_window(cfg, window_gens=4)
+    assert unlinked == ["gen_0001.own.npy", "gen_0001.npy"]

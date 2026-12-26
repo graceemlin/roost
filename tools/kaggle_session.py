@@ -25,6 +25,7 @@ Example:
 import argparse
 from collections.abc import Callable
 import contextlib
+import io
 import json
 import os
 import pathlib
@@ -48,6 +49,7 @@ _MIN_BUDGET_HOURS = 1e-6
 
 _SAFE_SHARD_RE = re.compile(r"gen_[A-Za-z0-9_-]+(?:\.own)?\.npy")
 _SAFE_CKPT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.(?:pt|pth)")
+_CKPT_SUFFIXES = frozenset({".pt", ".pth"})
 _GEN_COMPLETE_RE = re.compile(r"Gen \d+ COMPLETE \|")
 _TRAINER_START_RE = re.compile(r"Starting trainer at gen \d+")
 
@@ -120,7 +122,7 @@ def _tarball_gen(
                     fobj = tar.extractfile(member)
                     if fobj is not None:
                         return int(json.load(fobj)["completed_gen"])
-    except (OSError, tarfile.TarError, KeyError, ValueError):
+    except (EOFError, OSError, tarfile.TarError, KeyError, ValueError):
         return -1
     return -1
 
@@ -216,7 +218,8 @@ def restore(
     Returns:
         True if prior state was restored.
     """
-    if (run_dir / "state.json").exists():
+    state_file = run_dir / "state.json"
+    if state_file.exists():
         log(f"State already present in {run_dir}; skipping restore.")
         return True
     if state_path is not None:
@@ -234,20 +237,26 @@ def restore(
             return False
         best = max(candidates, key=lambda p: _tarball_gen(p, run_dir))
     log(f"Restoring gen {_tarball_gen(best, run_dir)} from {best}")
-    with tarfile.open(best, "r:gz") as tar:
-        safe_members, reexport_pairs, orphan_pts = _select_safe_members(
-            tar, run_dir, reexport_pt=reexport_pt
+    try:
+        with tarfile.open(best, "r:gz") as tar:
+            safe_members, reexport_pairs, orphan_pts = _select_safe_members(
+                tar, run_dir, reexport_pt=reexport_pt
+            )
+            tar.extractall(REPO_ROOT, members=safe_members, filter="data")
+        for orphan in orphan_pts:
+            log(
+                f"Warning: keeping orphan TorchScript file {orphan} "
+                "(no matching .pth in archive)."
+            )
+        exporter = (
+            reexport_fn if reexport_fn is not None else _reexport_pt_from_pth
         )
-        tar.extractall(REPO_ROOT, members=safe_members, filter="data")
-    for orphan in orphan_pts:
-        log(
-            f"Warning: keeping orphan TorchScript file {orphan} "
-            "(no matching .pth in archive)."
-        )
-    exporter = reexport_fn if reexport_fn is not None else _reexport_pt_from_pth
-    for pth_path, pt_path in reexport_pairs:
-        exporter(pth_path, pt_path)
-    return (run_dir / "state.json").exists()
+        for pth_path, pt_path in reexport_pairs:
+            exporter(pth_path, pt_path)
+    except BaseException:
+        state_file.unlink(missing_ok=True)
+        raise
+    return state_file.exists()
 
 
 def _signal_pg(pid: int, sig: int) -> None:
@@ -565,6 +574,18 @@ def _collect_kept_shards(
     return collected
 
 
+def _collect_milestone_ckpts(prefix: str) -> list[pathlib.Path]:
+    """Returns milestone and upgrade checkpoint paths with allowed suffixes."""
+    ckpts: list[pathlib.Path] = []
+    for pattern in (f"{prefix}_gen*[05].pt*", f"{prefix}_gen*_b*c*.pt*"):
+        ckpts.extend(
+            path
+            for path in sorted(CKPT_DIR.glob(pattern))
+            if path.suffix in _CKPT_SUFFIXES
+        )
+    return ckpts
+
+
 def package(
     run_dir: pathlib.Path,
     prefix: str,
@@ -575,12 +596,18 @@ def package(
     if keep_shards < 1:
         raise ValueError(f"keep_shards must be >= 1, got {keep_shards}.")
     state_path = run_dir / "state.json"
-    if not state_path.exists():
+    # Snapshot state.json bytes before listing members so a concurrent gen
+    # cannot write a newer state.json into the archive than the checkpoints.
+    try:
+        with state_path.open("rb") as state_file:
+            state_mtime = os.fstat(state_file.fileno()).st_mtime
+            state_bytes = state_file.read()
+    except FileNotFoundError:
         log("No state.json; nothing to package.")
         return None
-    state = json.loads(state_path.read_text(encoding="utf-8"))
+    state = json.loads(state_bytes.decode("utf-8"))
     out_dir.mkdir(parents=True, exist_ok=True)
-    members: list[pathlib.Path] = [state_path]
+    members: list[pathlib.Path] = []
     for name in ("metrics.jsonl", "train.log"):
         if (run_dir / name).exists():
             members.append(run_dir / name)
@@ -593,13 +620,17 @@ def package(
         if path.exists():
             members.append(path)
     # Keep milestone checkpoints (every 5th gen) and arch-upgrade anchors.
-    members += sorted(CKPT_DIR.glob(f"{prefix}_gen*[05].pt*"))
-    members += sorted(CKPT_DIR.glob(f"{prefix}_gen*_b*c*.pt*"))
+    members += _collect_milestone_ckpts(prefix)
 
     repo_root = REPO_ROOT.resolve()
+    state_arcname = str(state_path.resolve().relative_to(repo_root))
     tmp = out_dir / (STATE_TARBALL + ".tmp")
     try:
         with tarfile.open(tmp, "w:gz", compresslevel=1) as tar:
+            state_info = tarfile.TarInfo(name=state_arcname)
+            state_info.size = len(state_bytes)
+            state_info.mtime = state_mtime
+            tar.addfile(state_info, io.BytesIO(state_bytes))
             for path in dict.fromkeys(members):
                 try:
                     arcname = str(path.resolve().relative_to(repo_root))

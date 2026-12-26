@@ -200,8 +200,12 @@ def _atomic_copy(src: pathlib.Path, dst: pathlib.Path) -> None:
     """Atomically copies ``src`` to ``dst`` via temp file + os.replace."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_name(dst.name + ".tmp")
-    shutil.copy2(src, tmp)
-    os.replace(tmp, dst)
+    try:
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _audit_shard(shard_path: pathlib.Path) -> dict[str, Any]:
@@ -459,16 +463,18 @@ def load_state(
     seed_pth = CKPT_DIR / f"{cfg.ckpt_prefix}_gen{init_gen:04d}.pth"
     seed_pt = CKPT_DIR / f"{cfg.ckpt_prefix}_gen{init_gen:04d}.pt"
     tmp_pth = seed_pth.with_name(seed_pth.name + ".seed")
-    shutil.copy2(init_pth, tmp_pth)
-    export_seed_checkpoint(
-        tmp_pth,
-        seed_pth,
-        seed_pt,
-        channels=cfg.channels,
-        num_blocks=cfg.num_blocks,
-        arch=cfg.arch,
-    )
-    tmp_pth.unlink(missing_ok=True)
+    try:
+        shutil.copy2(init_pth, tmp_pth)
+        export_seed_checkpoint(
+            tmp_pth,
+            seed_pth,
+            seed_pt,
+            channels=cfg.channels,
+            num_blocks=cfg.num_blocks,
+            arch=cfg.arch,
+        )
+    finally:
+        tmp_pth.unlink(missing_ok=True)
     log(
         f"Seeded gen {init_gen} ({cfg.arch} {cfg.num_blocks}x{cfg.channels}) "
         f"from {init_pth} -> {seed_pt}"
@@ -810,8 +816,8 @@ def build_replay_window(
     )
     if len(shards) > MAX_KEPT_SHARDS:
         for stale in shards[:-MAX_KEPT_SHARDS]:
-            stale.unlink(missing_ok=True)
             _own_path_for(stale).unlink(missing_ok=True)
+            stale.unlink(missing_ok=True)
         shards = shards[-MAX_KEPT_SHARDS:]
 
     selected = shards[-window_gens:]

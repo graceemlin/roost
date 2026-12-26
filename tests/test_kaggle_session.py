@@ -778,3 +778,194 @@ def test_v1_to_v2_warm_start_triggers_immediate_package(
         names = set(tf.getnames())
     assert "checkpoints/gpu_gen0135_v2_b6c64.pth" in names
     assert "checkpoints/gpu_gen0135_v2_b6c64.pt" in names
+
+
+def test_package_skips_temporary_checkpoint_suffixes(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Fails without the suffix filter because package() adds .tmp and .seed.
+    repo = tmp_path / "repo"
+    run_dir = repo / "runs" / "gpu"
+    ckpt_dir = repo / "checkpoints"
+    out_dir = tmp_path / "out"
+    monkeypatch.setattr(kaggle_session, "REPO_ROOT", repo)
+    monkeypatch.setattr(kaggle_session, "CKPT_DIR", ckpt_dir)
+
+    _write_live_state(repo, run_dir, "gpu", gen=135)
+    (ckpt_dir / "gpu_gen0135_b6c64.pt").write_bytes(b"pt-upg")
+    (ckpt_dir / "gpu_gen0135_b6c64.pth").write_bytes(b"pth-upg")
+    for temp_name in (
+        "gpu_gen0135.pt.tmp",
+        "gpu_gen0135.pth.tmp",
+        "gpu_gen0000.pth.seed",
+        "gpu_gen0135_b6c64.pt.tmp",
+    ):
+        (ckpt_dir / temp_name).write_bytes(b"partial")
+
+    kaggle_session.package(run_dir, "gpu", out_dir)
+    tar_path = out_dir / kaggle_session.STATE_TARBALL
+    with tarfile.open(tar_path, "r:gz") as tf:
+        names = set(tf.getnames())
+    assert "checkpoints/gpu_gen0135.pt" in names
+    assert "checkpoints/gpu_gen0135.pth" in names
+    assert "checkpoints/gpu_gen0135_b6c64.pt" in names
+    assert "checkpoints/gpu_gen0135_b6c64.pth" in names
+    assert not any(name.endswith((".tmp", ".seed")) for name in names)
+
+    repo2 = tmp_path / "repo2"
+    repo2.mkdir()
+    monkeypatch.setattr(kaggle_session, "REPO_ROOT", repo2)
+    monkeypatch.setattr(kaggle_session, "CKPT_DIR", repo2 / "checkpoints")
+    assert kaggle_session.restore(
+        tmp_path, repo2 / "runs" / "gpu", state_path=tar_path, reexport_pt=False
+    )
+
+
+def test_package_snapshots_state_json_before_collecting_members(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Fails without the byte snapshot because tar.add reads the newer file.
+    import os  # noqa: PLC0415
+
+    repo = tmp_path / "repo"
+    run_dir = repo / "runs" / "gpu"
+    out_dir = tmp_path / "out"
+    monkeypatch.setattr(kaggle_session, "REPO_ROOT", repo)
+    monkeypatch.setattr(kaggle_session, "CKPT_DIR", repo / "checkpoints")
+
+    _write_live_state(repo, run_dir, "gpu", gen=1)
+    state_path = run_dir / "state.json"
+    expected_bytes = state_path.read_bytes()
+    old_mtime = 1_700_000_000
+    os.utime(state_path, (old_mtime, old_mtime))
+
+    real_collect = kaggle_session._collect_kept_shards
+
+    def _advance_state(
+        rdir: pathlib.Path, keep_shards: int
+    ) -> list[pathlib.Path]:
+        _write_live_state(repo, rdir, "gpu", gen=2)
+        os.utime(state_path, (old_mtime + 500, old_mtime + 500))
+        return real_collect(rdir, keep_shards)
+
+    monkeypatch.setattr(kaggle_session, "_collect_kept_shards", _advance_state)
+    kaggle_session.package(run_dir, "gpu", out_dir)
+
+    with tarfile.open(out_dir / kaggle_session.STATE_TARBALL, "r:gz") as tf:
+        info = tf.getmember("runs/gpu/state.json")
+        fobj = tf.extractfile(info)
+        assert fobj is not None
+        archived_bytes = fobj.read()
+        names = set(tf.getnames())
+    assert archived_bytes == expected_bytes
+    assert info.size == len(expected_bytes)
+    assert info.mtime == old_mtime
+    assert "checkpoints/gpu_gen0001.pth" in names
+    assert "checkpoints/gpu_gen0002.pth" not in names
+
+
+def test_restore_unlinks_state_json_on_reexport_failure(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Fails without cleanup because state.json stays and package() writes it.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setattr(kaggle_session, "REPO_ROOT", repo)
+    monkeypatch.setattr(kaggle_session, "CKPT_DIR", repo / "checkpoints")
+
+    tar_path = tmp_path / kaggle_session.STATE_TARBALL
+    _write_valid_tarball(tar_path, gen=135)
+    run_dir = repo / "runs" / "gpu"
+
+    def _fail_reexport(pth_path: pathlib.Path, pt_path: pathlib.Path) -> None:
+        del pth_path, pt_path
+        assert (run_dir / "state.json").exists()
+        raise RuntimeError("reexport failed")
+
+    with pytest.raises(RuntimeError, match="reexport failed"):
+        kaggle_session.restore(
+            tmp_path, run_dir, state_path=tar_path, reexport_fn=_fail_reexport
+        )
+    assert not (run_dir / "state.json").exists()
+    out_dir = tmp_path / "out"
+    assert kaggle_session.package(run_dir, "gpu", out_dir) is None
+    assert not (out_dir / kaggle_session.STATE_TARBALL).exists()
+
+
+def test_restore_unlinks_state_json_on_extract_failure(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Fails without cleanup because a partial extract leaves state.json behind.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setattr(kaggle_session, "REPO_ROOT", repo)
+    monkeypatch.setattr(kaggle_session, "CKPT_DIR", repo / "checkpoints")
+
+    tar_path = tmp_path / kaggle_session.STATE_TARBALL
+    _write_valid_tarball(tar_path, gen=135)
+    run_dir = repo / "runs" / "gpu"
+
+    def _fail_extractall(
+        self: tarfile.TarFile, *_args: object, **_kwargs: object
+    ) -> None:
+        del self
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "state.json").write_text('{"completed_gen": 135}', "utf-8")
+        raise OSError("extract failed")
+
+    monkeypatch.setattr(tarfile.TarFile, "extractall", _fail_extractall)
+    with pytest.raises(OSError, match="extract failed"):
+        kaggle_session.restore(
+            tmp_path, run_dir, state_path=tar_path, reexport_pt=False
+        )
+    assert not (run_dir / "state.json").exists()
+
+
+def test_tarball_gen_skips_truncated_gzip_candidate(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Fails without catching EOFError when a gzip stream ends early.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setattr(kaggle_session, "REPO_ROOT", repo)
+    monkeypatch.setattr(kaggle_session, "CKPT_DIR", repo / "checkpoints")
+
+    input_root = tmp_path / "input"
+    good_dir = input_root / "a_good"
+    bad_dir = input_root / "b_bad"
+    good_dir.mkdir(parents=True)
+    bad_dir.mkdir(parents=True)
+    _write_valid_tarball(good_dir / kaggle_session.STATE_TARBALL, gen=10)
+
+    bad_path = bad_dir / kaggle_session.STATE_TARBALL
+    with tarfile.open(bad_path, "w:gz") as tar:
+        _add_bytes(tar, "runs/gpu/state.json", b'{"completed_gen": 200}')
+        _add_bytes(tar, "runs/gpu/shards/gen_0200.npy", bytes(range(256)) * 200)
+    raw = bad_path.read_bytes()
+    bad_path.write_bytes(raw[: len(raw) // 2])
+
+    run_dir = repo / "runs" / "gpu"
+    assert kaggle_session._tarball_gen(bad_path, run_dir) == -1
+    assert kaggle_session.restore(input_root, run_dir, reexport_pt=False)
+    state = json.loads((run_dir / "state.json").read_text(encoding="utf-8"))
+    assert state["completed_gen"] == 10
+
+
+def test_restore_keeps_existing_state_json(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    run_dir = repo / "runs" / "gpu"
+    run_dir.mkdir(parents=True)
+    monkeypatch.setattr(kaggle_session, "REPO_ROOT", repo)
+    monkeypatch.setattr(kaggle_session, "CKPT_DIR", repo / "checkpoints")
+
+    existing = run_dir / "state.json"
+    existing.write_text('{"completed_gen": 7}', encoding="utf-8")
+    assert kaggle_session.restore(
+        tmp_path,
+        run_dir,
+        state_path=tmp_path / "missing.tar.gz",
+        reexport_pt=False,
+    )
+    assert existing.read_text(encoding="utf-8") == '{"completed_gen": 7}'

@@ -723,3 +723,100 @@ def test_main_max_hours_counts_warm_start_time(
 
     train_loop.main()
     assert gens_run == [136]
+
+
+def test_train_loop_forwards_amp_fp16_and_weight_decay_when_set(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_dir = tmp_path / "run"
+    default_args = train_loop._parse_args(["--run-dir", str(run_dir)])
+    default_cfg, _ = train_loop._build_run_config(default_args)
+    assert default_cfg.amp is False
+    assert default_cfg.fp16_selfplay is False
+    assert default_cfg.weight_decay is None
+
+    opt_args = train_loop._parse_args(
+        [
+            "--run-dir",
+            str(run_dir),
+            "--amp",
+            "--fp16",
+            "--weight-decay",
+            "3e-5",
+        ]
+    )
+    opt_cfg, _ = train_loop._build_run_config(opt_args)
+    assert opt_cfg.amp is True
+    assert opt_cfg.fp16_selfplay is True
+    assert opt_cfg.weight_decay == pytest.approx(3e-5)
+
+    for bad_wd in ("-1e-4", "nan"):
+        bad_args = train_loop._parse_args(
+            ["--run-dir", str(run_dir), f"--weight-decay={bad_wd}"]
+        )
+        with pytest.raises(SystemExit):
+            train_loop._build_run_config(bad_args)
+
+    train_cmds: list[list[str]] = []
+
+    def _fake_stream(
+        cmd: list[str], env: dict[str, str], log_path: pathlib.Path
+    ) -> tuple[list[str], float]:
+        del env, log_path
+        train_cmds.append(cmd)
+        prefix = pathlib.Path(cmd[cmd.index("--save-name") + 1])
+        pathlib.Path(f"{prefix}0.pt").write_bytes(b"pt")
+        pathlib.Path(f"{prefix}0.pth").write_bytes(b"pth")
+        return ["val epoch 0: total=1.0 policy=0.5 win=0.3 score=0.2\n"], 0.1
+
+    monkeypatch.setattr(train_loop, "_stream_command_to_log", _fake_stream)
+    for cfg in (default_cfg, opt_cfg):
+        train_loop._run_train_net(
+            cfg=cfg,
+            prefix=cfg.tmp_ckpt_dir / "g1_e",
+            prev_pth=None,
+            epochs=1,
+            lr=1e-4,
+            samples_per_epoch=1,
+            include_prob=1.0,
+            seed=1,
+        )
+    assert "--amp" not in train_cmds[0]
+    assert "--weight-decay" not in train_cmds[0]
+    assert "--amp" in train_cmds[1]
+    wd_idx = train_cmds[1].index("--weight-decay")
+    assert float(train_cmds[1][wd_idx + 1]) == pytest.approx(3e-5)
+
+    sp_cmds: list[list[str]] = []
+
+    class _OkProc:
+        """Minimal Popen double returning exit code 0."""
+
+        returncode = 0
+
+        def poll(self) -> int:
+            return 0
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            return 0
+
+    def _fake_popen(cmd: list[str], **kwargs: Any) -> _OkProc:
+        del kwargs
+        sp_cmds.append(cmd)
+        out_dir = pathlib.Path(cmd[7])
+        (out_dir / "g_0.sgf").write_text(
+            "(;GM[1]SZ[9];B[aa];W[]RE[B+1])\n", encoding="utf-8"
+        )
+        return _OkProc()
+
+    monkeypatch.setattr(train_loop.subprocess, "Popen", _fake_popen)
+    sched = train_loop.GenSchedule(1, 20, 100, 80, 40, 4, 1e-3, 1, 1)
+    train_loop.harvest_selfplay(
+        default_cfg, "m.pt", default_cfg.sgf_root / "g1", sched, gen=1
+    )
+    train_loop.harvest_selfplay(
+        opt_cfg, "m.pt", opt_cfg.sgf_root / "g2", sched, gen=2
+    )
+    assert "--fp16" not in sp_cmds[0]
+    assert "--fp16" in sp_cmds[1]

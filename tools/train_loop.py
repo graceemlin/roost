@@ -89,6 +89,9 @@ class RunConfig:
     gpus: int = 0
     channels: int = CHANNELS
     num_blocks: int = NUM_BLOCKS
+    amp: bool = False
+    fp16_selfplay: bool = False
+    weight_decay: float | None = None
 
     @property
     def shards_dir(self) -> pathlib.Path:
@@ -691,6 +694,8 @@ def harvest_selfplay(
                 "--min-pass-stones",
                 str(sched.min_pass_stones),
             ]
+            if cfg.fp16_selfplay:
+                cmd.append("--fp16")
             proc_env = dict(env)
             if cfg.gpus > 0:
                 proc_env["CUDA_VISIBLE_DEVICES"] = str(k % cfg.gpus)
@@ -890,6 +895,10 @@ def _run_train_net(
         cmd.extend(["--legacy-before-gen", str(legacy_before_gen)])
     if prev_pth is not None:
         cmd.extend(["--checkpoint", prev_pth])
+    if cfg.amp:
+        cmd.append("--amp")
+    if cfg.weight_decay is not None:
+        cmd.extend(["--weight-decay", f"{cfg.weight_decay:g}"])
 
     output_lines, elapsed = _stream_command_to_log(cmd, env, log_path)
     best_epoch, best_metrics = _parse_val_metrics(output_lines)
@@ -1455,7 +1464,7 @@ def run_generation(cfg: RunConfig, state: dict[str, Any]) -> dict[str, Any]:
     return state
 
 
-def _parse_args() -> argparse.Namespace:
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parses command-line flags."""
     parser = argparse.ArgumentParser(description="Roost indefinite trainer.")
     parser.add_argument("--run-dir", default="runs/gpu")
@@ -1576,7 +1585,23 @@ def _parse_args() -> argparse.Namespace:
         help="Resume a run the collapse guard stopped (from its rollback "
         "checkpoint), after the underlying cause has been fixed.",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--amp",
+        action="store_true",
+        help="Enable CUDA mixed precision in train_net.py.",
+    )
+    parser.add_argument(
+        "--fp16",
+        action="store_true",
+        help="Enable FP16 self-play inference in generate_data_pcr.",
+    )
+    parser.add_argument(
+        "--weight-decay",
+        type=float,
+        default=None,
+        help="Optional weight decay for train_net.py (must be >= 0).",
+    )
+    return parser.parse_args(argv)
 
 
 def _handle_collapse(
@@ -1675,6 +1700,10 @@ def _build_run_config(
         raise SystemExit(
             "--warm-start-epochs must be >= 1 and --warm-start-lr > 0."
         )
+    if args.weight_decay is not None and (
+        not math.isfinite(args.weight_decay) or args.weight_decay < 0.0
+    ):
+        raise SystemExit("--weight-decay must be finite and >= 0.")
     run_dir = pathlib.Path(args.run_dir)
     if not run_dir.is_absolute():
         run_dir = REPO_ROOT / run_dir
@@ -1699,6 +1728,9 @@ def _build_run_config(
         gpus=max(0, args.gpus),
         channels=channels,
         num_blocks=num_blocks,
+        amp=args.amp,
+        fp16_selfplay=args.fp16,
+        weight_decay=args.weight_decay,
     )
     return cfg, init_pth
 

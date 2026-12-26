@@ -468,6 +468,7 @@ int RunMain(const int argc, char* argv[]) {
       std::cerr << "test_strength usage: ./roost test_strength "
                    "<model_1_file> <model_2_file> <num_games> <num_threads> "
                    "<num_playouts> [--fp16] [--opening-seed <uint32>] "
+                   "[--output-dir <path>] "
                    "[--symmetry <none|random|average>]\n";
       return 1;
     }
@@ -483,6 +484,7 @@ int RunMain(const int argc, char* argv[]) {
     }
     NNEvaluator::Precision precision = NNEvaluator::Precision::kFloat32;
     std::uint32_t opening_seed = kDefaultOpeningSeed;
+    std::string output_dir = "test_strength";
     SymmetryEvaluator::Mode symmetry_mode = SymmetryEvaluator::Mode::kNone;
     for (int i = 7; i < argc; ++i) {
       const std::string_view arg = argv[i];
@@ -499,6 +501,12 @@ int RunMain(const int argc, char* argv[]) {
           return 1;
         }
         opening_seed = *parsed;
+      } else if (arg == "--output-dir") {
+        if (i + 1 >= argc || std::string_view(argv[i + 1]).empty()) {
+          std::cerr << "--output-dir requires a non-empty path argument\n";
+          return 1;
+        }
+        output_dir = argv[++i];
       } else if (arg == "--symmetry") {
         if (!ParseSymmetryFlag(argc, argv, &i, &symmetry_mode)) {
           return 1;
@@ -510,7 +518,7 @@ int RunMain(const int argc, char* argv[]) {
     }
     const std::optional<int> wins =
         TestStrength(argv[2], argv[3], *num_threads, *num_games, *num_playouts,
-                     "test_strength", precision, opening_seed, symmetry_mode);
+                     output_dir, precision, opening_seed, symmetry_mode);
     if (!wins.has_value()) {
       return 1;
     }

@@ -24,6 +24,7 @@ Example:
 
 import argparse
 from collections.abc import Callable
+from collections.abc import Mapping
 import contextlib
 import io
 import json
@@ -37,6 +38,7 @@ import sys
 import tarfile
 import threading
 import time
+from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 CKPT_DIR = REPO_ROOT / "checkpoints"
@@ -312,6 +314,15 @@ def _resolve_ckpt(raw_path: str) -> pathlib.Path:
     return path
 
 
+def _build_state_sig(state: Mapping[str, Any]) -> StateSig:
+    """Returns a compact tuple identifying a parsed training state."""
+    return (
+        int(state["completed_gen"]),
+        str(state.get("latest_pth", "")),
+        bool(state.get("collapse")),
+    )
+
+
 def _state_signature(run_dir: pathlib.Path) -> StateSig | None:
     """Returns a compact tuple identifying the saved training state."""
     state_path = run_dir / "state.json"
@@ -319,11 +330,7 @@ def _state_signature(run_dir: pathlib.Path) -> StateSig | None:
         return None
     try:
         state = json.loads(state_path.read_text(encoding="utf-8"))
-        return (
-            int(state["completed_gen"]),
-            str(state.get("latest_pth", "")),
-            bool(state.get("collapse")),
-        )
+        return _build_state_sig(state)
     except (OSError, KeyError, TypeError, ValueError):
         return None
 
@@ -410,7 +417,7 @@ def _maybe_checkpoint_line(
             should_mirror = True
             should_package = package_interval_mins > 0.0
 
-    if not should_mirror and not should_package:
+    if not should_mirror:
         return last_packaged_sig, last_package_time
 
     try:
@@ -418,7 +425,7 @@ def _maybe_checkpoint_line(
             sig = package(run_dir, prefix, out_dir, keep_shards=keep_shards)
             if sig is not None:
                 return sig, time.monotonic()
-        elif should_mirror:
+        else:
             mirror_latest(run_dir, prefix, out_dir)
     except (OSError, tarfile.TarError, json.JSONDecodeError) as exc:
         log(f"Periodic checkpoint warning: {exc}")
@@ -586,6 +593,31 @@ def _collect_milestone_ckpts(prefix: str) -> list[pathlib.Path]:
     return ckpts
 
 
+def _collect_package_members(
+    run_dir: pathlib.Path,
+    prefix: str,
+    state: Mapping[str, Any],
+    keep_shards: int,
+) -> list[pathlib.Path]:
+    """Returns non-state files to archive for ``state``."""
+    members = [
+        run_dir / name
+        for name in ("metrics.jsonl", "train.log")
+        if (run_dir / name).exists()
+    ]
+    members += _collect_kept_shards(run_dir, keep_shards)
+    for key in ("latest_pt", "latest_pth"):
+        raw = state.get(key)
+        if not raw:
+            continue
+        path = _resolve_ckpt(str(raw))
+        if path.exists():
+            members.append(path)
+    # Keep milestone checkpoints (every 5th gen) and arch-upgrade anchors.
+    members += _collect_milestone_ckpts(prefix)
+    return members
+
+
 def package(
     run_dir: pathlib.Path,
     prefix: str,
@@ -607,20 +639,7 @@ def package(
         return None
     state = json.loads(state_bytes.decode("utf-8"))
     out_dir.mkdir(parents=True, exist_ok=True)
-    members: list[pathlib.Path] = []
-    for name in ("metrics.jsonl", "train.log"):
-        if (run_dir / name).exists():
-            members.append(run_dir / name)
-    members += _collect_kept_shards(run_dir, keep_shards)
-    for key in ("latest_pt", "latest_pth"):
-        raw = state.get(key)
-        if not raw:
-            continue
-        path = _resolve_ckpt(str(raw))
-        if path.exists():
-            members.append(path)
-    # Keep milestone checkpoints (every 5th gen) and arch-upgrade anchors.
-    members += _collect_milestone_ckpts(prefix)
+    members = _collect_package_members(run_dir, prefix, state, keep_shards)
 
     repo_root = REPO_ROOT.resolve()
     state_arcname = str(state_path.resolve().relative_to(repo_root))
@@ -649,11 +668,7 @@ def package(
         f"({state['total_games']} games since seed, {size_mb:.0f} MB) "
         f"-> {out_dir / STATE_TARBALL}"
     )
-    return (
-        int(state["completed_gen"]),
-        str(state.get("latest_pth", "")),
-        bool(state.get("collapse")),
-    )
+    return _build_state_sig(state)
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:

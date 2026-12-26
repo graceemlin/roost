@@ -8,6 +8,7 @@ import pathlib
 import pickle
 import subprocess
 import sys
+import types
 from typing import Any
 
 import pytest
@@ -1217,3 +1218,55 @@ def test_build_replay_window_unlinks_ownership_before_stale_shard(
     monkeypatch.setattr(pathlib.Path, "unlink", _spy_unlink)
     train_loop.build_replay_window(cfg, window_gens=4)
     assert unlinked == ["gen_0001.own.npy", "gen_0001.npy"]
+
+
+def test_export_seed_checkpoint_writes_pth_atomically(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Fails when export_seed_checkpoint writes directly to out_pth.
+    out_pth = tmp_path / "seed.pth"
+    out_pt = tmp_path / "seed.pt"
+    out_pth.write_bytes(b"old-pth")
+    saved_targets: list[pathlib.Path] = []
+    old_intact_during_save: list[bool] = []
+
+    class _FakeModel:
+        """Minimal model double for seed checkpoint export."""
+
+        def load_state_dict(self, _sd: object) -> None:
+            pass
+
+        def eval(self) -> None:
+            pass
+
+        def state_dict(self) -> dict[str, int]:
+            return {"w": 1}
+
+    class _FakeScripted:
+        """Minimal TorchScript double for seed checkpoint export."""
+
+        def save(self, path: str) -> None:
+            pathlib.Path(path).write_bytes(b"new-pt")
+
+    def _fake_save(_obj: object, target: pathlib.Path) -> None:
+        saved_targets.append(pathlib.Path(target))
+        old_intact_during_save.append(out_pth.read_bytes() == b"old-pth")
+        pathlib.Path(target).write_bytes(b"new-pth")
+
+    fake_torch: Any = types.ModuleType("torch")
+    fake_torch.load = lambda *_a, **_kw: {"w": 1}
+    fake_torch.save = _fake_save
+    fake_torch.jit = types.SimpleNamespace(script=lambda _m: _FakeScripted())
+    fake_net: Any = types.ModuleType("net")
+    fake_net.infer_arch_spec = lambda _sd: ("v1", 8, 2)
+    fake_net.build_net = lambda *_a: _FakeModel()
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "net", fake_net)
+
+    train_loop.export_seed_checkpoint(
+        tmp_path / "init.pth", out_pth, out_pt, channels=8, num_blocks=2
+    )
+    assert saved_targets == [tmp_path / "seed.pth.tmp"]
+    assert old_intact_during_save == [True]
+    assert out_pth.read_bytes() == b"new-pth"
+    assert out_pt.read_bytes() == b"new-pt"

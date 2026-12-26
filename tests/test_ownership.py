@@ -9,6 +9,7 @@ import pytest
 import game
 import generate_data
 import macros
+import train_net
 
 
 def test_ownership_matches_score_on_canonical_boards() -> None:
@@ -243,3 +244,61 @@ def test_read_from_sgf_with_ownership_skip_after_pass_alignment(
             for pt in w_pts:
                 assert int(own[row, int(pt[0]), int(pt[1])]) == -1
             assert int(np.count_nonzero(own[row] == 0)) == 78
+
+
+def test_load_numpy_shards_mixed_ownership_and_legacy_dedup(
+    tmp_path: pathlib.Path,
+) -> None:
+    shard_dir = tmp_path / "mixed"
+    shard_dir.mkdir()
+
+    # Legacy shard gen_0001.npy has 8 rows and NO companion .own.npy.
+    with (shard_dir / "gen_0001.npy").open("wb") as fout:
+        np.save(fout, np.zeros((8, 9, 9, 9), dtype=np.float32))
+        np.save(fout, np.full((8, 83), 1.0 / 83.0, dtype=np.float32))
+        np.save(fout, np.ones((8,), dtype=np.float32))
+        np.save(fout, np.zeros((8,), dtype=np.float32))
+
+    # Newer shard gen_0002.npy has 3 rows WITH companion gen_0002.own.npy.
+    with (shard_dir / "gen_0002.npy").open("wb") as fout:
+        np.save(fout, np.zeros((3, 9, 9, 9), dtype=np.float32))
+        np.save(fout, np.full((3, 83), 1.0 / 83.0, dtype=np.float32))
+        np.save(fout, np.full((3,), -1.0, dtype=np.float32))
+        np.save(fout, np.zeros((3,), dtype=np.float32))
+    own_vals = np.zeros((3, 9, 9), dtype=np.int8)
+    own_vals[0].fill(1)
+    own_vals[1].fill(-1)
+    own_vals[2].fill(0)
+    with (shard_dir / "gen_0002.own.npy").open("wb") as own_fout:
+        np.save(own_fout, own_vals)
+
+    train_ex, val_ex = train_net.load_numpy_shards(
+        str(shard_dir),
+        train_split=1.0,
+        sample_include_prob=1.0,
+        seed=7,
+        legacy_before_gen=2,
+    )
+    assert len(val_ex) == 0
+    assert len(train_ex) == 4
+    assert train_ex.ownership is not None
+    assert train_ex.ownership.shape == (4, 9, 9)
+    assert train_ex.ownership.dtype == np.int8
+    assert np.all(train_ex.ownership[0] == generate_data.OWNERSHIP_UNKNOWN)
+    assert np.all(train_ex.ownership[1] == 1)
+    assert np.all(train_ex.ownership[2] == -1)
+    assert np.all(train_ex.ownership[3] == 0)
+
+    sliced = train_ex[1:3]
+    assert sliced.ownership is not None
+    assert sliced.ownership.shape == (2, 9, 9)
+    assert np.all(sliced.ownership[0] == 1)
+
+    torch_mod = pytest.importorskip("torch")
+    loader = train_net.TensorBatchLoader(
+        train_ex, batch_size=2, shuffle=False, device=torch_mod.device("cpu")
+    )
+    batches = list(loader)
+    assert len(batches) == 2
+    assert len(batches[0]) == 5
+    assert tuple(batches[0][4].shape) == (2, 9, 9)

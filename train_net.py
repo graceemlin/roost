@@ -20,6 +20,7 @@ from typing import Self
 
 import numpy as np
 
+import generate_data
 import macros
 
 try:
@@ -179,7 +180,12 @@ class ShardExamples(Sequence[ExampleTuple]):
     """Compact contiguous float32 storage for 4-tuple training examples."""
 
     def __init__(
-        self, states: Any, policies: Any, wins: Any, scores: Any
+        self,
+        states: Any,
+        policies: Any,
+        wins: Any,
+        scores: Any,
+        ownership: Any | None = None,
     ) -> None:
         self.states = np.ascontiguousarray(states, dtype=np.float32)
         self.policies = np.ascontiguousarray(policies, dtype=np.float32)
@@ -193,9 +199,28 @@ class ShardExamples(Sequence[ExampleTuple]):
         )
         if len(set(counts)) != 1:
             raise ValueError(f"Mismatched example counts: {counts}.")
+        if ownership is None:
+            self.ownership: Any | None = None
+        else:
+            own_arr = np.ascontiguousarray(ownership, dtype=np.int8)
+            expected = (
+                self.states.shape[0],
+                macros.BOARD_SIZE,
+                macros.BOARD_SIZE,
+            )
+            if own_arr.shape != expected:
+                raise ValueError(
+                    f"Mismatched ownership shape {own_arr.shape}; "
+                    f"expected {expected}."
+                )
+            self.ownership = own_arr
 
     @classmethod
-    def from_chunks(cls, chunks: Sequence[ShardChunk]) -> Self:
+    def from_chunks(
+        cls,
+        chunks: Sequence[ShardChunk],
+        ownership_chunks: Sequence[Any | None] | None = None,
+    ) -> Self:
         """Builds a compact ``ShardExamples`` from 4-array shard chunks."""
         if not chunks:
             empty_state_shape = (
@@ -210,13 +235,35 @@ class ShardExamples(Sequence[ExampleTuple]):
                 np.zeros((0,), dtype=np.float32),
                 np.zeros((0,), dtype=np.float32),
             )
+        has_own = ownership_chunks is not None and any(
+            own is not None for own in ownership_chunks
+        )
         if len(chunks) == 1:
-            return cls(*chunks[0])
+            own_single = (
+                ownership_chunks[0]
+                if has_own and ownership_chunks is not None
+                else None
+            )
+            return cls(*chunks[0], ownership=own_single)
+        merged_own: Any | None = None
+        if has_own and ownership_chunks is not None:
+            own_parts = [
+                own
+                if own is not None
+                else np.full(
+                    (chunk[0].shape[0], macros.BOARD_SIZE, macros.BOARD_SIZE),
+                    generate_data.OWNERSHIP_UNKNOWN,
+                    dtype=np.int8,
+                )
+                for chunk, own in zip(chunks, ownership_chunks, strict=True)
+            ]
+            merged_own = np.concatenate(own_parts, axis=0)
         return cls(
             np.concatenate([chunk[0] for chunk in chunks], axis=0),
             np.concatenate([chunk[1] for chunk in chunks], axis=0),
             np.concatenate([chunk[2] for chunk in chunks], axis=0),
             np.concatenate([chunk[3] for chunk in chunks], axis=0),
+            ownership=merged_own,
         )
 
     def __len__(self) -> int:
@@ -235,6 +282,11 @@ class ShardExamples(Sequence[ExampleTuple]):
                 self.policies[idx].copy(),
                 self.wins[idx].copy(),
                 self.scores[idx].copy(),
+                ownership=(
+                    self.ownership[idx].copy()
+                    if self.ownership is not None
+                    else None
+                ),
             )
         index = operator.index(idx)
         return (
@@ -246,21 +298,31 @@ class ShardExamples(Sequence[ExampleTuple]):
 
 
 def _subsample_chunk(
-    chunk: ShardChunk, sample_include_prob: float, rng: random.Random
-) -> ShardChunk | None:
+    chunk: ShardChunk,
+    sample_include_prob: float,
+    rng: random.Random,
+    ownership: Any | None = None,
+) -> tuple[ShardChunk, Any | None] | None:
     """Subsamples one shard block while preserving per-row RNG draw counts."""
     states, policies, wins, scores = chunk
     num_items = states.shape[0]
     if sample_include_prob >= 1.0:
         for _ in range(num_items):
             rng.random()
-        return chunk if num_items > 0 else None
+        return (chunk, ownership) if num_items > 0 else None
     kept = [
         idx for idx in range(num_items) if rng.random() < sample_include_prob
     ]
     if not kept:
         return None
-    return (states[kept], policies[kept], wins[kept], scores[kept])
+    sub_chunk: ShardChunk = (
+        states[kept],
+        policies[kept],
+        wins[kept],
+        scores[kept],
+    )
+    sub_own = ownership[kept] if ownership is not None else None
+    return sub_chunk, sub_own
 
 
 def _assign_train_split(
@@ -279,12 +341,12 @@ def _assign_train_split(
 
 
 def _discover_shard_paths(dataset_dir: str) -> list[str]:
-    """Lists ``.npy`` shard paths under ``dataset_dir``, skipping quarantine."""
+    """Lists ``.npy`` shard paths under ``dataset_dir``, skipping companion."""
     shard_paths: list[str] = []
     for root, dirs, files in os.walk(dataset_dir, topdown=True):
         dirs[:] = sorted(name for name in dirs if name != "quarantined")
         for name in sorted(files):
-            if name.endswith(".npy"):
+            if name.endswith(".npy") and not name.endswith(".own.npy"):
                 shard_paths.append(os.path.join(root, name))
     shard_paths.sort()
     return shard_paths
@@ -298,19 +360,74 @@ def _is_legacy_shard(shard_name: str, legacy_before_gen: int) -> bool:
     return match is not None and int(match.group(1)) < legacy_before_gen
 
 
-def _dedup_legacy_chunk(chunk: ShardChunk) -> ShardChunk:
+def _dedup_legacy_chunk(
+    chunk: ShardChunk, ownership: Any | None = None
+) -> tuple[ShardChunk, Any | None]:
     """Keeps every 8th (identity) row from a legacy 8x pre-augmented block."""
     states, policies, wins, scores = chunk
     num_items = states.shape[0]
     if num_items == 0 or num_items % _NUM_DIHEDRAL_SYMMETRIES != 0:
-        return chunk
+        return chunk, ownership
     step = _NUM_DIHEDRAL_SYMMETRIES
-    return (
+    dedup_chunk: ShardChunk = (
         states[::step].copy(),
         policies[::step].copy(),
         wins[::step].copy(),
         scores[::step].copy(),
     )
+    dedup_own = ownership[::step].copy() if ownership is not None else None
+    return dedup_chunk, dedup_own
+
+
+def _load_one_record(
+    fin: Any,
+    own_fin: Any | None,
+    path: str,
+    own_path: Any,
+    expected_spatial: tuple[int, int, int],
+) -> tuple[ShardChunk, Any | None]:
+    """Reads and validates one game block from shard and optional ownership."""
+    try:
+        states = np.asarray(np.load(fin, allow_pickle=False), dtype=np.float32)
+        policies = np.asarray(
+            np.load(fin, allow_pickle=False), dtype=np.float32
+        )
+        wins = np.asarray(np.load(fin, allow_pickle=False), dtype=np.float32)
+        scores = np.asarray(np.load(fin, allow_pickle=False), dtype=np.float32)
+    except EOFError as exc:
+        raise ValueError(f"Truncated 4-tuple shard record in {path}.") from exc
+
+    if states.ndim != 4 or states.shape[1:] != expected_spatial:
+        raise ValueError(
+            f"Invalid states shape {states.shape} in {path}; "
+            f"expected (N, {expected_spatial[0]}, "
+            f"{expected_spatial[1]}, {expected_spatial[2]})."
+        )
+    num_items = states.shape[0]
+    if policies.shape != (num_items, macros.NUM_ACTIONS):
+        raise ValueError(f"Invalid policies shape {policies.shape} in {path}.")
+    if wins.shape != (num_items,) or scores.shape != (num_items,):
+        raise ValueError(
+            f"Invalid target shapes wins={wins.shape}, "
+            f"scores={scores.shape} in {path}."
+        )
+    ownership: Any | None = None
+    if own_fin is not None:
+        try:
+            ownership = np.asarray(
+                np.load(own_fin, allow_pickle=False), dtype=np.int8
+            )
+        except EOFError as exc:
+            raise ValueError(
+                f"Truncated ownership record in {own_path}."
+            ) from exc
+        expected_own = (num_items, macros.BOARD_SIZE, macros.BOARD_SIZE)
+        if ownership.shape != expected_own:
+            raise ValueError(
+                f"Invalid ownership shape {ownership.shape} in {own_path}; "
+                f"expected {expected_own}."
+            )
+    return (states, policies, wins, scores), ownership
 
 
 def load_numpy_shards(
@@ -324,7 +441,8 @@ def load_numpy_shards(
 
     Assigns each game block to train or validation with a stable hash of
     ``(shard_basename, record_index)`` so games never cross splits across
-    generations. Ignores non-``.npy`` files and ``quarantined`` directories.
+    generations. Loads aligned companion ``.own.npy`` files when present and
+    ignores non-``.npy`` files and ``quarantined`` directories.
 
     Args:
         dataset_dir: Directory containing NumPy shard files written by
@@ -345,6 +463,8 @@ def load_numpy_shards(
     rng = random.Random(seed)
     train_chunks: list[ShardChunk] = []
     val_chunks: list[ShardChunk] = []
+    train_own_chunks: list[Any | None] = []
+    val_own_chunks: list[Any | None] = []
     expected_spatial = (
         macros.INPUT_CHANNELS,
         macros.BOARD_SIZE,
@@ -356,57 +476,44 @@ def load_numpy_shards(
     for path in _progress(shard_paths):
         shard_name = os.path.basename(path)
         is_legacy = _is_legacy_shard(shard_name, legacy_before_gen)
+        own_path = generate_data.ownership_path_for(path)
         record_idx = 0
-        with open(path, "rb") as fin:
+        with contextlib.ExitStack() as stack:
+            fin = stack.enter_context(open(path, "rb"))
+            own_fin = (
+                stack.enter_context(open(own_path, "rb"))
+                if own_path.exists()
+                else None
+            )
             while fin.peek(1):
-                try:
-                    states = np.asarray(
-                        np.load(fin, allow_pickle=False), dtype=np.float32
-                    )
-                    policies = np.asarray(
-                        np.load(fin, allow_pickle=False), dtype=np.float32
-                    )
-                    wins = np.asarray(
-                        np.load(fin, allow_pickle=False), dtype=np.float32
-                    )
-                    scores = np.asarray(
-                        np.load(fin, allow_pickle=False), dtype=np.float32
-                    )
-                except EOFError as exc:
-                    raise ValueError(
-                        f"Truncated 4-tuple shard record in {path}."
-                    ) from exc
-
-                if states.ndim != 4 or states.shape[1:] != expected_spatial:
-                    raise ValueError(
-                        f"Invalid states shape {states.shape} in {path}; "
-                        f"expected (N, {expected_spatial[0]}, "
-                        f"{expected_spatial[1]}, {expected_spatial[2]})."
-                    )
-                num_items = states.shape[0]
-                if policies.shape != (num_items, macros.NUM_ACTIONS):
-                    raise ValueError(
-                        f"Invalid policies shape {policies.shape} in {path}."
-                    )
-                if wins.shape != (num_items,) or scores.shape != (num_items,):
-                    raise ValueError(
-                        f"Invalid target shapes wins={wins.shape}, "
-                        f"scores={scores.shape} in {path}."
-                    )
+                raw_chunk, raw_own = _load_one_record(
+                    fin, own_fin, path, own_path, expected_spatial
+                )
                 is_train = _assign_train_split(
                     shard_name, record_idx, train_split
                 )
                 record_idx += 1
-                target_chunks = train_chunks if is_train else val_chunks
-                raw_chunk: ShardChunk = (states, policies, wins, scores)
                 if is_legacy:
-                    raw_chunk = _dedup_legacy_chunk(raw_chunk)
-                chunk = _subsample_chunk(raw_chunk, sample_include_prob, rng)
-                if chunk is not None:
-                    target_chunks.append(chunk)
-    train_examples = ShardExamples.from_chunks(train_chunks)
+                    raw_chunk, raw_own = _dedup_legacy_chunk(raw_chunk, raw_own)
+                sub = _subsample_chunk(
+                    raw_chunk, sample_include_prob, rng, ownership=raw_own
+                )
+                if sub is not None:
+                    sub_chunk, sub_own = sub
+                    if is_train:
+                        train_chunks.append(sub_chunk)
+                        train_own_chunks.append(sub_own)
+                    else:
+                        val_chunks.append(sub_chunk)
+                        val_own_chunks.append(sub_own)
+            if own_fin is not None and own_fin.peek(1):
+                raise ValueError(
+                    f"Extra trailing ownership records in {own_path}."
+                )
+    train_examples = ShardExamples.from_chunks(train_chunks, train_own_chunks)
     train_chunks.clear()
-    return train_examples, ShardExamples.from_chunks(val_chunks)
+    train_own_chunks.clear()
+    return train_examples, ShardExamples.from_chunks(val_chunks, val_own_chunks)
 
 
 class GameDataset:
@@ -462,15 +569,23 @@ class TensorBatchLoader:
         policies_t = torch.from_numpy(examples.policies)
         wins_t = torch.from_numpy(examples.wins)
         scores_t = torch.from_numpy(examples.scores)
+        own_t: Any | None = (
+            torch.from_numpy(examples.ownership)
+            if examples.ownership is not None
+            else None
+        )
         if self._fits_on_cuda(examples, device):
             states_t = states_t.to(device)
             policies_t = policies_t.to(device)
             wins_t = wins_t.to(device)
             scores_t = scores_t.to(device)
+            if own_t is not None:
+                own_t = own_t.to(device)
         self._states = states_t
         self._policies = policies_t
         self._wins = wins_t
         self._scores = scores_t
+        self._ownership = own_t
         self._tensor_device = states_t.device
 
     @staticmethod
@@ -478,11 +593,15 @@ class TensorBatchLoader:
         """Returns True when ``examples`` fits within safe CUDA RAM limits."""
         if device is None or getattr(device, "type", None) != "cuda":
             return False
+        own_bytes = (
+            examples.ownership.nbytes if examples.ownership is not None else 0
+        )
         total_bytes = (
             examples.states.nbytes
             + examples.policies.nbytes
             + examples.wins.nbytes
             + examples.scores.nbytes
+            + own_bytes
         )
         if total_bytes > _MAX_GPU_RESIDENT_BYTES:
             return False
@@ -497,29 +616,34 @@ class TensorBatchLoader:
             return 0
         return math.ceil(self._num_examples / self._batch_size)
 
-    def __iter__(self) -> Iterable[tuple[Any, Any, Any, Any]]:
+    def __iter__(self) -> Iterable[tuple[Any, ...]]:
         if self._num_examples == 0:
             return
-        if self._shuffle:
-            perm = torch.randperm(
-                self._num_examples, device=self._tensor_device
+        indices: Any = (
+            torch.randperm(self._num_examples, device=self._tensor_device)
+            if self._shuffle
+            else None
+        )
+        for start in range(0, self._num_examples, self._batch_size):
+            sel: Any = (
+                indices[start : start + self._batch_size]
+                if indices is not None
+                else slice(start, start + self._batch_size)
             )
-            for start in range(0, self._num_examples, self._batch_size):
-                idx = perm[start : start + self._batch_size]
+            if self._ownership is not None:
                 yield (
-                    self._states[idx],
-                    self._policies[idx],
-                    self._wins[idx],
-                    self._scores[idx],
+                    self._states[sel],
+                    self._policies[sel],
+                    self._wins[sel],
+                    self._scores[sel],
+                    self._ownership[sel],
                 )
-        else:
-            for start in range(0, self._num_examples, self._batch_size):
-                end = start + self._batch_size
+            else:
                 yield (
-                    self._states[start:end],
-                    self._policies[start:end],
-                    self._wins[start:end],
-                    self._scores[start:end],
+                    self._states[sel],
+                    self._policies[sel],
+                    self._wins[sel],
+                    self._scores[sel],
                 )
 
 
@@ -553,7 +677,7 @@ def _snapshot_state_dict(model: Any) -> dict[str, Any]:
 
 def _iter_train_batches(
     trainset: Any, max_passes: int, samples_per_epoch: int
-) -> Iterable[tuple[Any, Any, Any, Any]]:
+) -> Iterable[tuple[Any, ...]]:
     """Yields up to ``samples_per_epoch`` batches across ``max_passes``."""
     yielded = 0
     for _ in range(max_passes):
@@ -597,7 +721,8 @@ def _run_train_epoch(
     steps = 0
     max_passes = _NUM_DIHEDRAL_SYMMETRIES if augment else 1
     batches = _iter_train_batches(trainset, max_passes, samples_per_epoch)
-    for raw_state, raw_policy, raw_win, raw_score in _progress(batches):
+    for batch in _progress(batches):
+        raw_state, raw_policy, raw_win, raw_score = batch[:4]
         state = raw_state.to(target_device)
         policy_target = raw_policy.to(target_device)
         if augment:
@@ -853,9 +978,10 @@ def val(
         iterator = iter(valset)
         for _ in _progress(range(samples_per_epoch)):
             try:
-                state, policy_target, win_target, score_target = next(iterator)
+                batch = next(iterator)
             except StopIteration:
                 break
+            state, policy_target, win_target, score_target = batch[:4]
             state = state.to(target_device)
             policy_target = policy_target.to(target_device)
             win_target = win_target.to(target_device)

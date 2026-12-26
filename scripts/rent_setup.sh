@@ -6,18 +6,26 @@
 #   scripts/rent_setup.sh                 # build, start fresh Gen 0, train
 #   scripts/rent_setup.sh --build-only    # build + tests, do not train
 #   scripts/rent_setup.sh --cpu-only      # force a CPU LibTorch build
+#   scripts/rent_setup.sh --onnxruntime --build-only
+#                                         # build ONNX Runtime-only engine
 #   scripts/rent_setup.sh -- --games-scale 8 --selfplay-procs 3
 #                                         # extra args go to train_loop.py
 #
 # Recommended image: a PyTorch *devel* image with the CUDA toolkit (nvcc),
 # e.g. pytorch/pytorch:<ver>-cuda<ver>-cudnn9-devel or RunPod's PyTorch
 # template. Building the C++ engine against CUDA LibTorch needs nvcc.
+# Pass --onnxruntime --build-only (or ROOST_ONNXRUNTIME=1 with --build-only)
+# to build an ONNX Runtime-only engine with pinned ONNX Runtime 1.32.0 (no
+# nvcc needed; CUDA builds require CUDA 12.x; requires --build-only because
+# tools/train_loop.py uses .pt models).
 #
 # Environment overrides:
 #   SEED_GEN   Optional seed generation number (default: 0 = fresh random net).
 #              When > 0, reads seeds/seed_genNNNN.pth (or downloads via SEED_URL).
 #   SEED_URL   Optional base URL to download seed_genNNNN.pth from instead.
 #   RUN_DIR    Run directory (default: runs/gpu).
+#   ROOST_ONNXRUNTIME
+#              Set to 1 to build C++ with ONNX Runtime (default: 0).
 set -euo pipefail
 
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -25,16 +33,28 @@ cd "${REPO_DIR}"
 
 BUILD_ONLY=0
 FORCE_CPU=0
+ROOST_ONNXRUNTIME="${ROOST_ONNXRUNTIME:-0}"
 EXTRA_ARGS=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --build-only) BUILD_ONLY=1 ;;
     --cpu-only) FORCE_CPU=1 ;;
+    --onnxruntime) ROOST_ONNXRUNTIME=1 ;;
     --) shift; EXTRA_ARGS=("$@"); break ;;
     *) echo "Unknown flag: $1" >&2; exit 2 ;;
   esac
   shift
 done
+
+if [[ "${ROOST_ONNXRUNTIME}" != "0" && "${ROOST_ONNXRUNTIME}" != "1" ]]; then
+  echo "ERROR: ROOST_ONNXRUNTIME must be 0 or 1 (got '${ROOST_ONNXRUNTIME}')." >&2
+  exit 2
+fi
+if [[ "${ROOST_ONNXRUNTIME}" -eq 1 && "${BUILD_ONLY}" -eq 0 ]]; then
+  echo "ERROR: --onnxruntime builds an ONNX Runtime-only engine and requires --build-only." >&2
+  echo "tools/train_loop.py passes .pt models, which need the default LibTorch build." >&2
+  exit 2
+fi
 
 SEED_URL="${SEED_URL:-}"
 SEED_GEN="${SEED_GEN:-0}"
@@ -67,11 +87,15 @@ if ! "${PY}" -c "import torch" >/dev/null 2>&1; then
     "${PY}" -m pip install -q "torch<2.16" --index-url https://download.pytorch.org/whl/cpu
   fi
 fi
-"${PY}" -m pip install -q numpy tensorboard
-if ! "${PY}" -c 'import torch; assert hasattr(torch.jit, "script")' \
-  >/dev/null 2>&1; then
-  echo "ERROR: installed PyTorch lacks torch.jit.script (need torch<2.16)." >&2
-  exit 1
+if [[ "${ROOST_ONNXRUNTIME}" -eq 1 ]]; then
+  "${PY}" -m pip install -q numpy tensorboard onnx
+else
+  "${PY}" -m pip install -q numpy tensorboard
+  if ! "${PY}" -c 'import torch; assert hasattr(torch.jit, "script")' \
+    >/dev/null 2>&1; then
+    echo "ERROR: installed PyTorch lacks torch.jit.script (need torch<2.16)." >&2
+    exit 1
+  fi
 fi
 
 USE_CUDA="$("${PY}" -c 'import torch; print(int(torch.cuda.is_available()))')"
@@ -81,7 +105,7 @@ fi
 TORCH_INFO="$("${PY}" -c 'import torch; print(torch.__version__, torch.version.cuda)')"
 log "PyTorch: ${TORCH_INFO} | CUDA available to engine: ${USE_CUDA}"
 
-if [[ "${USE_CUDA}" -eq 1 ]] && ! command -v nvcc >/dev/null 2>&1; then
+if [[ "${USE_CUDA}" -eq 1 && "${ROOST_ONNXRUNTIME}" -eq 0 ]] && ! command -v nvcc >/dev/null 2>&1; then
   if [[ -x /usr/local/cuda/bin/nvcc ]]; then
     export PATH="/usr/local/cuda/bin:${PATH}"
   else
@@ -92,23 +116,66 @@ if [[ "${USE_CUDA}" -eq 1 ]] && ! command -v nvcc >/dev/null 2>&1; then
   fi
 fi
 
-# 3. Build the C++ engine against the Python wheel's LibTorch.
-TORCH_CMAKE="$("${PY}" -c 'import torch; print(torch.utils.cmake_prefix_path)')"
+# 3. Build the C++ engine (LibTorch by default, or opt-in ONNX Runtime).
 CXX_FLAGS=""
 if [[ "${USE_CUDA}" -eq 0 ]]; then
   CXX_FLAGS="-DUSE_CPU_ONLY"
 fi
+CMAKE_BACKEND_ARGS=()
+if [[ "${ROOST_ONNXRUNTIME}" -eq 1 ]]; then
+  ORT_VER="1.32.0"
+  ORT_DIR="cpp/.deps/onnxruntime-${ORT_VER}"
+  if [[ "${USE_CUDA}" -eq 1 ]]; then
+    TORCH_CUDA_VER="$("${PY}" -c 'import torch; print(torch.version.cuda or "")')"
+    if [[ "${TORCH_CUDA_VER}" != 12.* ]]; then
+      echo "ERROR: ONNX Runtime GPU archive requires CUDA 12.x (found '${TORCH_CUDA_VER}')." >&2
+      echo "Use a CUDA 12.x image or pass --cpu-only." >&2
+      exit 1
+    fi
+    ORT_VARIANT="cuda12"
+    ORT_URL="https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VER}/onnxruntime-linux-x64-gpu_cuda12-${ORT_VER}.tgz"
+    ORT_SHA256="78d4893569fb3a9ed61cb860a89241133c33e09b08d25043a1b6e72bd918099b"
+  else
+    ORT_VARIANT="cpu"
+    ORT_URL="https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VER}/onnxruntime-linux-x64-${ORT_VER}.tgz"
+    ORT_SHA256="bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503"
+  fi
+  if [[ ! -f "${ORT_DIR}/include/onnxruntime_cxx_api.h" ]] ||
+     [[ "$(cat "${ORT_DIR}/.ort_variant" 2>/dev/null || true)" != "${ORT_VARIANT}" ]]; then
+    log "Downloading ONNX Runtime ${ORT_VER} (${ORT_VARIANT})..."
+    mkdir -p cpp/.deps
+    ORT_TGZ="cpp/.deps/onnxruntime-${ORT_VER}-${ORT_VARIANT}.tgz"
+    rm -rf "${ORT_DIR}" "${ORT_DIR}.tmp" "${ORT_TGZ}"
+    curl -fL --retry 3 -o "${ORT_TGZ}" "${ORT_URL}"
+    echo "${ORT_SHA256}  ${ORT_TGZ}" | sha256sum -c -
+    mkdir -p "${ORT_DIR}.tmp"
+    tar -xzf "${ORT_TGZ}" -C "${ORT_DIR}.tmp" --strip-components=1
+    echo "${ORT_VARIANT}" > "${ORT_DIR}.tmp/.ort_variant"
+    rm -f "${ORT_TGZ}"
+    mv "${ORT_DIR}.tmp" "${ORT_DIR}"
+  fi
+  CMAKE_BACKEND_ARGS=(
+    -DROOST_ENABLE_ONNXRUNTIME=ON
+    -DROOST_ONNXRUNTIME_ROOT="${REPO_DIR}/${ORT_DIR}"
+  )
+  STAMP_VAL="cuda=${USE_CUDA},ort=1,ort_ver=${ORT_VER},ort_root=${REPO_DIR}/${ORT_DIR}"
+else
+  TORCH_CMAKE="$("${PY}" -c 'import torch; print(torch.utils.cmake_prefix_path)')"
+  CMAKE_BACKEND_ARGS=(-DCMAKE_PREFIX_PATH="${TORCH_CMAKE}")
+  STAMP_VAL="cuda=${USE_CUDA},ort=0"
+fi
+
 BUILD_DIR="${BUILD_DIR:-cpp/build-release}"
 STAMP="${BUILD_DIR}/.roost_device"
-if [[ -f "${STAMP}" ]] && [[ "$(cat "${STAMP}")" != "cuda=${USE_CUDA}" ]]; then
-  log "Device mode changed; wiping ${BUILD_DIR}."
+if [[ -f "${STAMP}" ]] && [[ "$(cat "${STAMP}")" != "${STAMP_VAL}" ]]; then
+  log "Device or backend mode changed; wiping ${BUILD_DIR}."
   rm -rf "${BUILD_DIR}"
 fi
-log "Configuring + building engine (cuda=${USE_CUDA})..."
+log "Configuring + building engine (${STAMP_VAL})..."
 cmake -S cpp -B "${BUILD_DIR}" -DCMAKE_BUILD_TYPE=Release \
-  -DCMAKE_PREFIX_PATH="${TORCH_CMAKE}" -DCMAKE_CXX_FLAGS="${CXX_FLAGS}" >/dev/null
+  "${CMAKE_BACKEND_ARGS[@]}" -DCMAKE_CXX_FLAGS="${CXX_FLAGS}" >/dev/null
 cmake --build "${BUILD_DIR}" -j"$(nproc)"
-echo "cuda=${USE_CUDA}" > "${STAMP}"
+echo "${STAMP_VAL}" > "${STAMP}"
 (cd "${BUILD_DIR}" && ctest --output-on-failure)
 
 if [[ "${BUILD_ONLY}" -eq 1 ]]; then

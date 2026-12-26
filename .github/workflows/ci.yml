@@ -54,13 +54,13 @@ jobs:
             --source_dirs cpp/src,cpp/test --quiet || status=1
           exit "${status}"
 
-      - name: Build and run BatchingEvaluator and MCTS virtual-loss tests (TSan)
+      - name: Build and run BatchingEvaluator, MCTS virtual-loss, and symmetry tests (TSan)
         run: |
           cmake -S cpp -B cpp/build-tsan \
             -DCMAKE_BUILD_TYPE=RelWithDebInfo \
             -DROOST_SANITIZER=thread
           cmake --build cpp/build-tsan --target core_unit_tests -j"$(nproc)"
-          ./cpp/build-tsan/core_unit_tests --gtest_filter='BatchingEvaluator*:MctsVirtualLossTest*'
+          ./cpp/build-tsan/core_unit_tests --gtest_filter='BatchingEvaluator*:MctsVirtualLossTest*:Symmetry*'
 
       - name: Build roost_core, core_unit_tests, and roost_oracle (ASan/UBSan)
         run: |
@@ -92,6 +92,39 @@ jobs:
           EOF
           ROOST_TEST_MODEL_PT=/tmp/roost_test_model.pt \
             ctest --test-dir cpp/build-release --output-on-failure -R nn_unit_tests
+
+      - name: Build and run ONNX Runtime C++ backend (Release, no LibTorch)
+        run: |
+          ORT_VER="1.32.0"
+          ORT_TGZ="/tmp/onnxruntime-linux-x64-${ORT_VER}.tgz"
+          ORT_DIR="/tmp/onnxruntime-${ORT_VER}"
+          curl -fL --retry 3 -o "${ORT_TGZ}" \
+            "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VER}/onnxruntime-linux-x64-${ORT_VER}.tgz"
+          echo "bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503  ${ORT_TGZ}" | sha256sum -c -
+          rm -rf "${ORT_DIR}"
+          mkdir -p "${ORT_DIR}"
+          tar -xzf "${ORT_TGZ}" -C "${ORT_DIR}" --strip-components=1
+          cmake -S cpp -B cpp/build-onnx \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DROOST_SANITIZER=none \
+            -DROOST_ENABLE_ONNXRUNTIME=ON \
+            -DROOST_ONNXRUNTIME_ROOT="${ORT_DIR}" \
+            -DCMAKE_CXX_FLAGS="-DUSE_CPU_ONLY"
+          cmake --build cpp/build-onnx --target roost --target onnx_unit_tests -j"$(nproc)"
+          python - << 'EOF'
+          import net
+          import train_net
+
+          model = net.Net(board_size=9, num_filters=4, num_blocks=1)
+          model.eval()
+          train_net.save_onnx(model, "/tmp/roost_test_model.onnx")
+          EOF
+          ROOST_TEST_MODEL_ONNX=/tmp/roost_test_model.onnx \
+            ctest --test-dir cpp/build-onnx --output-on-failure -R onnx_unit_tests
+          gtp_out="$(printf 'eval_state\nquit\n' | \
+            ./cpp/build-onnx/roost gtp /tmp/roost_test_model.onnx 4 --symmetry average)"
+          printf '%s\n' "${gtp_out}"
+          grep -q '= winrate ' <<< "${gtp_out}"
 
       - name: Run Python test suite (pytest + C++ oracle fuzzer)
         run: python -m pytest -v tests/

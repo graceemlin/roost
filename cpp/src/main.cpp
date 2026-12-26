@@ -26,14 +26,67 @@
 #include "player/Evaluator.h"
 #include "player/MCTSPlayer.h"
 #include "player/MCTS_defs.h"
-#include "player/NNEvaluator.h"
 #include "player/SymmetryEvaluator.h"
+
+#ifdef ROOST_HAS_LIBTORCH
+#include "player/NNEvaluator.h"
+#endif
+
+#ifdef ROOST_HAS_ONNXRUNTIME
+#include "player/OnnxEvaluator.h"
+#endif
+
+#if !defined(ROOST_HAS_LIBTORCH) && !defined(ROOST_HAS_ONNXRUNTIME)
+#error "roost requires ROOST_HAS_LIBTORCH or ROOST_HAS_ONNXRUNTIME"
+#endif
 
 namespace {
 
 namespace fs = std::filesystem;
 
 constexpr int kMaxInt = std::numeric_limits<int>::max();
+
+enum class ModelPrecision {
+  kFloat32,
+  kFloat16,
+};
+
+std::shared_ptr<Evaluator> CreateModelEvaluator(
+    const std::string& model_file, const int max_batch_size,
+    const ModelPrecision precision) {
+  if (model_file.ends_with(".onnx")) {
+#ifdef ROOST_HAS_ONNXRUNTIME
+    const OnnxEvaluator::Precision ort_precision =
+        (precision == ModelPrecision::kFloat16)
+            ? OnnxEvaluator::Precision::kFloat16
+            : OnnxEvaluator::Precision::kFloat32;
+    return std::make_shared<OnnxEvaluator>(
+        model_file, OnnxEvaluator::Options{.max_batch_size = max_batch_size,
+                                           .precision = ort_precision});
+#else
+    (void)max_batch_size;
+    (void)precision;
+    throw std::runtime_error(
+        "ONNX model '" + model_file +
+        "' requires ONNX Runtime; rebuild with -DROOST_ENABLE_ONNXRUNTIME=ON");
+#endif
+  }
+#ifdef ROOST_HAS_LIBTORCH
+  const NNEvaluator::Precision torch_precision =
+      (precision == ModelPrecision::kFloat16)
+          ? NNEvaluator::Precision::kFloat16
+          : NNEvaluator::Precision::kFloat32;
+  return std::make_shared<NNEvaluator>(
+      model_file, NNEvaluator::Options{.max_batch_size = max_batch_size,
+                                       .precision = torch_precision});
+#else
+  (void)max_batch_size;
+  (void)precision;
+  throw std::runtime_error(
+      "TorchScript model '" + model_file +
+      "' requires LibTorch; rebuild with LibTorch or export to .onnx");
+#endif
+}
 
 std::optional<int> ParseStrictInt(const std::string_view text,
                                   const int min_value, const int max_value) {
@@ -156,11 +209,9 @@ MatchConfig BuildSelfPlayConfig(const std::string& save_dir,
 bool GenerateData(const int num_threads, const int games, const int playouts,
                   const std::string& model_file, const std::string& save_dir,
                   const bool randomize_env, const int min_pass_stones,
-                  const NNEvaluator::Precision precision) {
-  std::shared_ptr<Evaluator> eval = std::make_shared<NNEvaluator>(
-      model_file,
-      NNEvaluator::Options{.max_batch_size = std::clamp(num_threads, 1, 32),
-                           .precision = precision});
+                  const ModelPrecision precision) {
+  std::shared_ptr<Evaluator> eval = CreateModelEvaluator(
+      model_file, std::clamp(num_threads, 1, 32), precision);
   auto win_counter = std::make_shared<std::atomic<int>>(0);
   auto game_counter = std::make_shared<std::atomic<int>>(0);
   const auto start = std::chrono::steady_clock::now();
@@ -203,11 +254,9 @@ bool GenerateDataPcr(const int num_threads, const int games, const int small,
                      const int big, const std::string& model_file,
                      const std::string& save_dir, const bool randomize_env,
                      const int min_pass_stones,
-                     const NNEvaluator::Precision precision) {
-  std::shared_ptr<Evaluator> eval = std::make_shared<NNEvaluator>(
-      model_file,
-      NNEvaluator::Options{.max_batch_size = std::clamp(num_threads, 1, 96),
-                           .precision = precision});
+                     const ModelPrecision precision) {
+  std::shared_ptr<Evaluator> eval = CreateModelEvaluator(
+      model_file, std::clamp(num_threads, 1, 96), precision);
   auto win_counter = std::make_shared<std::atomic<int>>(0);
   auto game_counter = std::make_shared<std::atomic<int>>(0);
   const auto start = std::chrono::steady_clock::now();
@@ -249,13 +298,13 @@ bool GenerateDataPcr(const int num_threads, const int games, const int small,
 
 bool ParseSelfPlayFlags(const int argc, char* argv[], const int start_idx,
                         bool* const randomize, int* const min_pass_stones,
-                        NNEvaluator::Precision* const precision) {
+                        ModelPrecision* const precision) {
   for (int i = start_idx; i < argc; ++i) {
     const std::string_view arg = argv[i];
     if (arg == "--no-randomize") {
       *randomize = false;
     } else if (arg == "--fp16") {
-      *precision = NNEvaluator::Precision::kFloat16;
+      *precision = ModelPrecision::kFloat16;
     } else if (arg == "--min-pass-stones") {
       if (i + 1 >= argc) {
         std::cerr << "--min-pass-stones requires an integer argument\n";
@@ -312,20 +361,16 @@ std::optional<int> TestStrength(const std::string& model1_file,
                                 const std::string& model2_file,
                                 const int num_threads, const int games,
                                 const int playouts, const std::string& save_dir,
-                                const NNEvaluator::Precision precision,
+                                const ModelPrecision precision,
                                 const std::uint32_t opening_seed,
                                 const SymmetryEvaluator::Mode symmetry_mode) {
   const int eval_batch_size = ResolveEvalBatchSize(num_threads, symmetry_mode);
   constexpr std::uint32_t kSecondModelSeedMix = 0x9e3779b9U;
   std::shared_ptr<Evaluator> model1_eval = MaybeWrapSymmetry(
-      std::make_shared<NNEvaluator>(
-          model1_file, NNEvaluator::Options{.max_batch_size = eval_batch_size,
-                                            .precision = precision}),
+      CreateModelEvaluator(model1_file, eval_batch_size, precision),
       symmetry_mode, opening_seed);
   std::shared_ptr<Evaluator> model2_eval = MaybeWrapSymmetry(
-      std::make_shared<NNEvaluator>(
-          model2_file, NNEvaluator::Options{.max_batch_size = eval_batch_size,
-                                            .precision = precision}),
+      CreateModelEvaluator(model2_file, eval_batch_size, precision),
       symmetry_mode, opening_seed ^ kSecondModelSeedMix);
   auto win_counter = std::make_shared<std::atomic<int>>(0);
   auto game_counter = std::make_shared<std::atomic<int>>(0);
@@ -378,13 +423,11 @@ std::optional<int> TestStrength(const std::string& model1_file,
 
 void RunGtp(const std::string& model_file, const int playouts,
             const float c_score, const bool score_only,
-            const NNEvaluator::Precision precision, const int num_threads,
+            const ModelPrecision precision, const int num_threads,
             const SymmetryEvaluator::Mode symmetry_mode) {
   const int eval_batch_size = ResolveEvalBatchSize(num_threads, symmetry_mode);
   std::shared_ptr<Evaluator> eval = MaybeWrapSymmetry(
-      std::make_shared<NNEvaluator>(
-          model_file, NNEvaluator::Options{.max_batch_size = eval_batch_size,
-                                           .precision = precision}),
+      CreateModelEvaluator(model_file, eval_batch_size, precision),
       symmetry_mode);
   std::shared_ptr<AbstractPlayer> engine = std::make_shared<MCTSPlayer>(
       eval, playouts, /*eval_mode=*/true, /*use_pcr=*/false, /*pcr_small=*/0,
@@ -420,7 +463,7 @@ int RunMain(const int argc, char* argv[]) {
     }
     bool randomize = true;
     int min_pass_stones = kDefaultSelfPlayMinPassStones;
-    NNEvaluator::Precision precision = NNEvaluator::Precision::kFloat32;
+    ModelPrecision precision = ModelPrecision::kFloat32;
     if (!ParseSelfPlayFlags(argc, argv, 7, &randomize, &min_pass_stones,
                             &precision)) {
       return 1;
@@ -452,7 +495,7 @@ int RunMain(const int argc, char* argv[]) {
     }
     bool randomize = true;
     int min_pass_stones = kDefaultSelfPlayMinPassStones;
-    NNEvaluator::Precision precision = NNEvaluator::Precision::kFloat32;
+    ModelPrecision precision = ModelPrecision::kFloat32;
     if (!ParseSelfPlayFlags(argc, argv, 8, &randomize, &min_pass_stones,
                             &precision)) {
       return 1;
@@ -482,14 +525,14 @@ int RunMain(const int argc, char* argv[]) {
         !num_playouts.has_value()) {
       return 1;
     }
-    NNEvaluator::Precision precision = NNEvaluator::Precision::kFloat32;
+    ModelPrecision precision = ModelPrecision::kFloat32;
     std::uint32_t opening_seed = kDefaultOpeningSeed;
     std::string output_dir = "test_strength";
     SymmetryEvaluator::Mode symmetry_mode = SymmetryEvaluator::Mode::kNone;
     for (int i = 7; i < argc; ++i) {
       const std::string_view arg = argv[i];
       if (arg == "--fp16") {
-        precision = NNEvaluator::Precision::kFloat16;
+        precision = ModelPrecision::kFloat16;
       } else if (arg == "--opening-seed") {
         if (i + 1 >= argc) {
           std::cerr << "--opening-seed requires an integer argument\n";
@@ -541,7 +584,7 @@ int RunMain(const int argc, char* argv[]) {
     }
     float c_score = kDefaultScoreUtilityWeight;
     bool score_only = false;
-    NNEvaluator::Precision precision = NNEvaluator::Precision::kFloat32;
+    ModelPrecision precision = ModelPrecision::kFloat32;
     int num_threads = 1;
     SymmetryEvaluator::Mode symmetry_mode = SymmetryEvaluator::Mode::kNone;
     for (int i = 4; i < argc; ++i) {
@@ -549,7 +592,7 @@ int RunMain(const int argc, char* argv[]) {
       if (arg == "--score-only") {
         score_only = true;
       } else if (arg == "--fp16") {
-        precision = NNEvaluator::Precision::kFloat16;
+        precision = ModelPrecision::kFloat16;
       } else if (arg == "--threads") {
         if (i + 1 >= argc) {
           std::cerr << "--threads requires an integer argument\n";

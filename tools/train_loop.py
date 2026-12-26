@@ -92,6 +92,7 @@ class RunConfig:
     amp: bool = False
     fp16_selfplay: bool = False
     weight_decay: float | None = None
+    with_ownership: bool = False
 
     @property
     def shards_dir(self) -> pathlib.Path:
@@ -257,6 +258,18 @@ def _audit_shard(shard_path: pathlib.Path) -> dict[str, Any]:
         "mean_coupon_p": round(float(np.concatenate(coupon_ps).mean()), 4),
         "mean_score_norm": round(float(np.mean(scores)), 4),
     }
+
+
+# Keep companion .own.npy naming in sync with
+# generate_data.ownership_path_for and tools/kaggle_session.py.
+def _own_path_for(shard_path: pathlib.Path) -> pathlib.Path:
+    """Returns companion ``.own.npy`` path for ``shard_path``."""
+    if shard_path.name.endswith(".npy.tmp"):
+        stem = shard_path.name[: -len(".npy.tmp")]
+        return shard_path.with_name(f"{stem}.own.npy.tmp")
+    if shard_path.suffix == ".npy":
+        return shard_path.with_suffix(".own.npy")
+    return shard_path.with_name(f"{shard_path.name}.own.npy")
 
 
 def checkpoint_arch(pth_path: pathlib.Path) -> tuple[int, int] | None:
@@ -531,6 +544,9 @@ def quarantine_collapsed_shards(cfg: RunConfig, first_bad_gen: int) -> int:
         if match and int(match.group(1)) >= first_bad_gen:
             quarantine_dir.mkdir(parents=True, exist_ok=True)
             shard.rename(quarantine_dir / shard.name)
+            own_path = _own_path_for(shard)
+            if own_path.exists():
+                own_path.rename(quarantine_dir / own_path.name)
             moved += 1
     return moved
 
@@ -743,10 +759,15 @@ def build_replay_window(
         shutil.rmtree(cfg.window_dir)
     cfg.window_dir.mkdir(parents=True, exist_ok=True)
 
-    shards = sorted(cfg.shards_dir.glob("gen_*.npy"))
+    shards = sorted(
+        p
+        for p in cfg.shards_dir.glob("gen_*.npy")
+        if not p.name.endswith(".own.npy")
+    )
     if len(shards) > MAX_KEPT_SHARDS:
         for stale in shards[:-MAX_KEPT_SHARDS]:
             stale.unlink(missing_ok=True)
+            _own_path_for(stale).unlink(missing_ok=True)
         shards = shards[-MAX_KEPT_SHARDS:]
 
     selected = shards[-window_gens:]
@@ -762,6 +783,9 @@ def build_replay_window(
             size = (size + 7) // 8
         total_bytes += size
         (cfg.window_dir / shard.name).symlink_to(shard.resolve())
+        own_path = _own_path_for(shard)
+        if own_path.exists():
+            (cfg.window_dir / own_path.name).symlink_to(own_path.resolve())
     include_prob = (
         1.0
         if total_bytes <= cfg.max_window_bytes
@@ -1330,14 +1354,66 @@ def warm_start_architecture(
     return state
 
 
+def _shard_generation_sgfs(
+    cfg: RunConfig,
+    gen: int,
+    sgf_dir: pathlib.Path,
+    sched: GenSchedule,
+    n_games: int,
+) -> tuple[pathlib.Path, dict[str, Any], float]:
+    """Converts one gen's SGFs to audited shard and optional ownership."""
+    shard_path = cfg.shards_dir / f"gen_{gen:04d}.npy"
+    shard_tmp = cfg.shards_dir / f"gen_{gen:04d}.npy.tmp"
+    own_path = _own_path_for(shard_path)
+    own_tmp = _own_path_for(shard_tmp)
+    cfg.shards_dir.mkdir(parents=True, exist_ok=True)
+    shard_tmp.unlink(missing_ok=True)
+    own_tmp.unlink(missing_ok=True)
+    sh_t0 = time.monotonic()
+    shard_cmd = [
+        sys.executable,
+        str(REPO_ROOT / "generate_data.py"),
+        "read_from_sgf",
+        str(sgf_dir),
+        str(shard_tmp),
+        "--min-playouts",
+        str(sched.min_playouts),
+        "--max-workers",
+        str(cfg.cpu_workers),
+        "--no-augment",
+        "--skip-after-pass",
+    ]
+    if cfg.with_ownership:
+        shard_cmd.append("--with-ownership")
+    subprocess.run(shard_cmd, cwd=str(REPO_ROOT), check=True)
+    if not shard_tmp.exists() or shard_tmp.stat().st_size == 0:
+        shard_tmp.unlink(missing_ok=True)
+        own_tmp.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"Gen {gen:04d} produced an empty shard from {n_games} games."
+        )
+    try:
+        health = _audit_shard(shard_tmp)
+    except ValueError:
+        shard_tmp.unlink(missing_ok=True)
+        own_tmp.unlink(missing_ok=True)
+        raise
+    # Remove stale ownership data before shard replace so an old .own.npy
+    # cannot stay paired with the new shard.
+    own_path.unlink(missing_ok=True)
+    os.replace(shard_tmp, shard_path)
+    if cfg.with_ownership and own_tmp.exists():
+        os.replace(own_tmp, own_path)
+    shutil.rmtree(sgf_dir, ignore_errors=True)
+    return shard_path, health, time.monotonic() - sh_t0
+
+
 def run_generation(cfg: RunConfig, state: dict[str, Any]) -> dict[str, Any]:
     """Runs one full self-play -> shard -> train generation."""
     gen = int(state["completed_gen"]) + 1
     arch_start = int(state.get("arch_start_gen", 0))
     sched = schedule_for_gen(gen, cfg.games_scale, arch_start_gen=arch_start)
     sgf_dir = cfg.sgf_root / f"gen_{gen:04d}"
-    shard_path = cfg.shards_dir / f"gen_{gen:04d}.npy"
-    shard_tmp = cfg.shards_dir / f"gen_{gen:04d}.npy.tmp"
 
     log(
         f"=== Gen {gen:04d} ({cfg.num_blocks}x{cfg.channels}): harvesting "
@@ -1355,40 +1431,9 @@ def run_generation(cfg: RunConfig, state: dict[str, Any]) -> dict[str, Any]:
         f"({sp_rate:.0f} games/hr)"
     )
 
-    # Fresh shard file per generation so restarts never append duplicates.
-    cfg.shards_dir.mkdir(parents=True, exist_ok=True)
-    shard_tmp.unlink(missing_ok=True)
-    sh_t0 = time.monotonic()
-    subprocess.run(
-        [
-            sys.executable,
-            str(REPO_ROOT / "generate_data.py"),
-            "read_from_sgf",
-            str(sgf_dir),
-            str(shard_tmp),
-            "--min-playouts",
-            str(sched.min_playouts),
-            "--max-workers",
-            str(cfg.cpu_workers),
-            "--no-augment",
-            "--skip-after-pass",
-        ],
-        cwd=str(REPO_ROOT),
-        check=True,
+    shard_path, health, sh_secs = _shard_generation_sgfs(
+        cfg, gen, sgf_dir, sched, n_games
     )
-    if not shard_tmp.exists() or shard_tmp.stat().st_size == 0:
-        shard_tmp.unlink(missing_ok=True)
-        raise RuntimeError(
-            f"Gen {gen:04d} produced an empty shard from {n_games} games."
-        )
-    try:
-        health = _audit_shard(shard_tmp)
-    except ValueError:
-        shard_tmp.unlink(missing_ok=True)
-        raise
-    os.replace(shard_tmp, shard_path)
-    sh_secs = time.monotonic() - sh_t0
-    shutil.rmtree(sgf_dir, ignore_errors=True)
 
     legacy_before = int(state.get("unaugmented_since_gen", 0))
     win_count, inc_prob = build_replay_window(
@@ -1601,6 +1646,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help="Optional weight decay for train_net.py (must be >= 0).",
     )
+    parser.add_argument(
+        "--with-ownership",
+        action="store_true",
+        help="Generate companion .own.npy ownership maps from SGFs.",
+    )
     return parser.parse_args(argv)
 
 
@@ -1731,6 +1781,7 @@ def _build_run_config(
         amp=args.amp,
         fp16_selfplay=args.fp16,
         weight_decay=args.weight_decay,
+        with_ownership=args.with_ownership,
     )
     return cfg, init_pth
 

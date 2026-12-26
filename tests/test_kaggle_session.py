@@ -660,3 +660,57 @@ def test_periodic_checkpoint_and_session_honor_keep_shards(
         "gen_0004.npy",
         "gen_0005.npy",
     ]
+
+
+def test_package_and_restore_include_companion_own_shards(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    run_dir = repo / "runs" / "gpu"
+    shards_dir = run_dir / "shards"
+    ckpt_dir = repo / "checkpoints"
+    shards_dir.mkdir(parents=True)
+    ckpt_dir.mkdir(parents=True)
+    monkeypatch.setattr(kaggle_session, "REPO_ROOT", repo)
+    monkeypatch.setattr(kaggle_session, "CKPT_DIR", ckpt_dir)
+
+    pt = ckpt_dir / "gpu_gen0004.pt"
+    pth = ckpt_dir / "gpu_gen0004.pth"
+    pt.write_bytes(b"pt")
+    pth.write_bytes(b"pth")
+    state = {
+        "completed_gen": 4,
+        "total_games": 400,
+        "latest_pt": str(pt),
+        "latest_pth": str(pth),
+    }
+    (run_dir / "state.json").write_text(json.dumps(state), encoding="utf-8")
+    for gen in range(1, 5):
+        (shards_dir / f"gen_{gen:04d}.npy").write_bytes(b"shard")
+        (shards_dir / f"gen_{gen:04d}.own.npy").write_bytes(b"own")
+
+    out_dir = tmp_path / "out"
+    kaggle_session.package(run_dir, "gpu", out_dir, keep_shards=2)
+    tar_path = out_dir / kaggle_session.STATE_TARBALL
+    with tarfile.open(tar_path, "r:gz") as tf:
+        shard_members = sorted(
+            name for name in tf.getnames() if "/shards/" in name
+        )
+    assert shard_members == [
+        "runs/gpu/shards/gen_0003.npy",
+        "runs/gpu/shards/gen_0003.own.npy",
+        "runs/gpu/shards/gen_0004.npy",
+        "runs/gpu/shards/gen_0004.own.npy",
+    ]
+
+    repo2 = tmp_path / "repo2"
+    repo2.mkdir()
+    monkeypatch.setattr(kaggle_session, "REPO_ROOT", repo2)
+    monkeypatch.setattr(kaggle_session, "CKPT_DIR", repo2 / "checkpoints")
+    ok = kaggle_session.restore(
+        tmp_path, repo2 / "runs" / "gpu", state_path=tar_path, reexport_pt=False
+    )
+    assert ok is True
+    assert (
+        repo2 / "runs" / "gpu" / "shards" / "gen_0004.own.npy"
+    ).read_bytes() == b"own"

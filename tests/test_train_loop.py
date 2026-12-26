@@ -3,6 +3,7 @@
 import importlib.util
 import io
 import json
+import os
 import pathlib
 import pickle
 import subprocess
@@ -10,6 +11,8 @@ import sys
 from typing import Any
 
 import pytest
+
+import generate_data
 
 _SPEC = importlib.util.spec_from_file_location(
     "train_loop",
@@ -820,3 +823,170 @@ def test_train_loop_forwards_amp_fp16_and_weight_decay_when_set(
     )
     assert "--fp16" not in sp_cmds[0]
     assert "--fp16" in sp_cmds[1]
+
+
+def test_ownership_shard_window_prune_quarantine_and_generation(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_dir = tmp_path / "run"
+    args = train_loop._parse_args(
+        ["--run-dir", str(run_dir), "--with-ownership"]
+    )
+    cfg, _ = train_loop._build_run_config(args)
+    assert cfg.with_ownership is True
+
+    cfg.shards_dir.mkdir(parents=True)
+    # Create MAX_KEPT_SHARDS + 2 primary shards plus companion .own.npy files.
+    total = train_loop.MAX_KEPT_SHARDS + 2
+    for gen in range(1, total + 1):
+        (cfg.shards_dir / f"gen_{gen:04d}.npy").write_bytes(b"s" * 100)
+        (cfg.shards_dir / f"gen_{gen:04d}.own.npy").write_bytes(b"o" * 50)
+
+    count, _ = train_loop.build_replay_window(cfg, window_gens=3)
+    assert count == 3
+    assert not (cfg.shards_dir / "gen_0001.npy").exists()
+    assert not (cfg.shards_dir / "gen_0001.own.npy").exists()
+    assert not (cfg.shards_dir / "gen_0002.npy").exists()
+    assert not (cfg.shards_dir / "gen_0002.own.npy").exists()
+    win_names = sorted(p.name for p in cfg.window_dir.iterdir())
+    assert win_names == [
+        f"gen_{total - 2:04d}.npy",
+        f"gen_{total - 2:04d}.own.npy",
+        f"gen_{total - 1:04d}.npy",
+        f"gen_{total - 1:04d}.own.npy",
+        f"gen_{total:04d}.npy",
+        f"gen_{total:04d}.own.npy",
+    ]
+
+    moved = train_loop.quarantine_collapsed_shards(cfg, first_bad_gen=total - 1)
+    assert moved == 2
+    q_names = sorted(p.name for p in (cfg.shards_dir / "quarantined").iterdir())
+    assert q_names == [
+        f"gen_{total - 1:04d}.npy",
+        f"gen_{total - 1:04d}.own.npy",
+        f"gen_{total:04d}.npy",
+        f"gen_{total:04d}.own.npy",
+    ]
+
+    seen_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> None:
+        del kwargs
+        seen_cmds.append(cmd)
+        out_tmp = pathlib.Path(cmd[4])
+        out_tmp.write_bytes(b"shard")
+        if "--with-ownership" in cmd:
+            train_loop._own_path_for(out_tmp).write_bytes(b"own")
+
+    monkeypatch.setattr(train_loop.subprocess, "run", _fake_run)
+    monkeypatch.setattr(
+        train_loop,
+        "_audit_shard",
+        lambda _p: {
+            "b_win_rate": 0.5,
+            "b_win_pos_offb": 0.5,
+            "b_win_neg_offb": 0.5,
+            "mean_pass_p": 0.01,
+            "mean_coupon_p": 0.1,
+            "mean_score_norm": 0.0,
+        },
+    )
+    sched = train_loop.GenSchedule(1, 20, 100, 80, 40, 4, 1e-3, 1, 1)
+    sgf_dir = cfg.sgf_root / "gen_0030"
+    sgf_dir.mkdir(parents=True)
+    shard_path, _, _ = train_loop._shard_generation_sgfs(
+        cfg, 30, sgf_dir, sched, n_games=1
+    )
+    assert "--with-ownership" in seen_cmds[0]
+    assert shard_path.exists()
+    assert (cfg.shards_dir / "gen_0030.own.npy").read_bytes() == b"own"
+
+
+def test_shard_generation_sgfs_unlinks_stale_ownership_before_replace(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_dir = tmp_path / "run_stale"
+    sched = train_loop.GenSchedule(1, 20, 100, 80, 40, 4, 1e-3, 1, 1)
+    monkeypatch.setattr(
+        train_loop,
+        "_audit_shard",
+        lambda _p: {
+            "b_win_rate": 0.5,
+            "b_win_pos_offb": 0.5,
+            "b_win_neg_offb": 0.5,
+            "mean_pass_p": 0.01,
+            "mean_coupon_p": 0.1,
+            "mean_score_norm": 0.0,
+        },
+    )
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> None:
+        del kwargs
+        out_tmp = pathlib.Path(cmd[4])
+        out_tmp.write_bytes(b"new-shard")
+        if "--with-ownership" in cmd:
+            train_loop._own_path_for(out_tmp).write_bytes(b"new-own")
+
+    monkeypatch.setattr(train_loop.subprocess, "run", _fake_run)
+
+    # Resharding without --with-ownership removes stale gen_0030.own.npy.
+    plain_cfg = _cfg(run_dir)
+    plain_cfg.shards_dir.mkdir(parents=True)
+    stale_own = plain_cfg.shards_dir / "gen_0030.own.npy"
+    (plain_cfg.shards_dir / "gen_0030.npy").write_bytes(b"old-shard")
+    stale_own.write_bytes(b"stale-own")
+    sgf_dir = plain_cfg.sgf_root / "gen_0030"
+    sgf_dir.mkdir(parents=True)
+    train_loop._shard_generation_sgfs(plain_cfg, 30, sgf_dir, sched, n_games=1)
+    assert (plain_cfg.shards_dir / "gen_0030.npy").read_bytes() == b"new-shard"
+    assert not stale_own.exists()
+
+    # Resharding with --with-ownership unlinks old .own.npy before replacing.
+    own_cfg = train_loop.RunConfig(
+        run_dir=run_dir,
+        ckpt_prefix="t",
+        threads=104,
+        selfplay_procs=1,
+        games_scale=1.0,
+        cpu_workers=1,
+        max_window_bytes=1,
+        with_ownership=True,
+    )
+    stale_own2 = own_cfg.shards_dir / "gen_0031.own.npy"
+    (own_cfg.shards_dir / "gen_0031.npy").write_bytes(b"old-shard")
+    stale_own2.write_bytes(b"stale-own")
+    sgf_dir2 = own_cfg.sgf_root / "gen_0031"
+    sgf_dir2.mkdir(parents=True)
+    real_replace = os.replace
+    own_existed_at_shard_replace: list[bool] = []
+
+    def _spy_replace(src: Any, dst: Any) -> None:
+        if pathlib.Path(dst).name == "gen_0031.npy":
+            own_existed_at_shard_replace.append(stale_own2.exists())
+        real_replace(src, dst)
+
+    monkeypatch.setattr(train_loop.os, "replace", _spy_replace)
+    train_loop._shard_generation_sgfs(own_cfg, 31, sgf_dir2, sched, n_games=1)
+    assert own_existed_at_shard_replace == [False]
+    assert stale_own2.read_bytes() == b"new-own"
+
+
+def test_own_path_naming_in_sync() -> None:
+    repo_root = pathlib.Path(__file__).resolve().parents[1]
+    ks_spec = importlib.util.spec_from_file_location(
+        "kaggle_session_sync_check",
+        repo_root / "tools" / "kaggle_session.py",
+    )
+    assert ks_spec is not None and ks_spec.loader is not None
+    ks_mod = importlib.util.module_from_spec(ks_spec)
+    ks_spec.loader.exec_module(ks_mod)
+
+    samples = (
+        pathlib.Path("gen_0001.npy"),
+        pathlib.Path("/tmp/gen_0001.npy.tmp"),
+        pathlib.Path("custom_shard"),
+    )
+    for sample in samples:
+        expected = generate_data.ownership_path_for(sample)
+        assert train_loop._own_path_for(sample) == expected
+        assert ks_mod._own_path_for(sample) == expected

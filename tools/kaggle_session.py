@@ -46,7 +46,7 @@ DEFAULT_PACKAGE_INTERVAL_MINS = 45.0
 TERM_GRACE_SECS = 5.0
 _MIN_BUDGET_HOURS = 1e-6
 
-_SAFE_SHARD_RE = re.compile(r"gen_[A-Za-z0-9_-]+\.npy")
+_SAFE_SHARD_RE = re.compile(r"gen_[A-Za-z0-9_-]+(?:\.own)?\.npy")
 _SAFE_CKPT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.(?:pt|pth)")
 _GEN_COMPLETE_RE = re.compile(r"Gen \d+ COMPLETE \|")
 _TRAINER_START_RE = re.compile(r"Starting trainer at gen \d+")
@@ -541,6 +541,36 @@ def mirror_latest(
     return copied
 
 
+# Keep companion .own.npy naming in sync with
+# generate_data.ownership_path_for and tools/train_loop.py.
+def _own_path_for(shard_path: pathlib.Path) -> pathlib.Path:
+    """Returns companion ``.own.npy`` path for ``shard_path``."""
+    if shard_path.name.endswith(".npy.tmp"):
+        stem = shard_path.name[: -len(".npy.tmp")]
+        return shard_path.with_name(f"{stem}.own.npy.tmp")
+    if shard_path.suffix == ".npy":
+        return shard_path.with_suffix(".own.npy")
+    return shard_path.with_name(f"{shard_path.name}.own.npy")
+
+
+def _collect_kept_shards(
+    run_dir: pathlib.Path, keep_shards: int
+) -> list[pathlib.Path]:
+    """Returns the newest ``keep_shards`` primary shards and ``.own.npy``."""
+    primary = sorted(
+        p
+        for p in (run_dir / "shards").glob("gen_*.npy")
+        if not p.name.endswith(".own.npy")
+    )[-keep_shards:]
+    collected: list[pathlib.Path] = []
+    for shard in primary:
+        collected.append(shard)
+        own_path = _own_path_for(shard)
+        if own_path.exists():
+            collected.append(own_path)
+    return collected
+
+
 def package(
     run_dir: pathlib.Path,
     prefix: str,
@@ -560,8 +590,7 @@ def package(
     for name in ("metrics.jsonl", "train.log"):
         if (run_dir / name).exists():
             members.append(run_dir / name)
-    shards = sorted((run_dir / "shards").glob("gen_*.npy"))[-keep_shards:]
-    members += shards
+    members += _collect_kept_shards(run_dir, keep_shards)
     for key in ("latest_pt", "latest_pth"):
         raw = state.get(key)
         if not raw:

@@ -890,4 +890,84 @@ TEST(BatchingEvaluatorTest, EvaluateFeaturesAndBatchChunkingWork) {
                std::logic_error);
 }
 
+TEST(BatchingEvaluatorTest, CoalescesPartialBatchWhileForwardInFlight) {
+  constexpr int kMaxBatchSize = 8;
+  constexpr int kNextArrivals = 3;
+  std::atomic<int> call_count{0};
+  std::vector<int> observed_sizes;
+  std::promise<void> first_entered;
+  std::promise<void> allow_first_finish;
+  const std::shared_future<void> release_first =
+      allow_first_finish.get_future().share();
+
+  std::mutex hook_mtx;
+  std::condition_variable hook_cv;
+  int followers_in_next = 0;
+
+  // Use zero timeout so without in-flight coalescing every arrival would detach
+  // immediately as a size-1 batch instead of coalescing into one size-3 batch.
+  BatchingEvaluator eval(
+      [&call_count, &observed_sizes, &first_entered, &release_first](
+          float* input, int batch_size,
+          std::vector<Evaluator::Evaluation>* outputs) {
+        const int idx = call_count.fetch_add(1);
+        observed_sizes.push_back(batch_size);
+        if (idx == 0) {
+          first_entered.set_value();
+          release_first.wait();
+        }
+        FillTaggedOutputs(input, batch_size, outputs);
+      },
+      kMaxBatchSize, std::chrono::milliseconds(0), nullptr,
+      [&hook_mtx, &hook_cv, &followers_in_next](int slot) {
+        EXPECT_GT(slot, 0);
+        {
+          const std::lock_guard<std::mutex> lock(hook_mtx);
+          ++followers_in_next;
+        }
+        hook_cv.notify_all();
+      });
+
+  Evaluator::Evaluation first_res({}, 0.0f);
+  std::thread first_worker(
+      [&eval, &first_res] { first_res = eval.Evaluate(MakeTaggedState(1)); });
+  first_entered.get_future().wait();
+
+  std::vector<Evaluator::Evaluation> next_results(
+      static_cast<std::size_t>(kNextArrivals), Evaluator::Evaluation({}, 0.0f));
+  std::array<std::thread, static_cast<std::size_t>(kNextArrivals)> next_workers;
+  for (int i = 0; i < kNextArrivals; ++i) {
+    next_workers[static_cast<std::size_t>(i)] =
+        std::thread([&eval, &next_results, i] {
+          next_results[static_cast<std::size_t>(i)] =
+              eval.Evaluate(MakeTaggedState(20 + i));
+        });
+  }
+
+  // Wait until the leader (slot 0) and both followers (slots 1, 2) have joined
+  // the single coalesced batch before releasing the in-flight forward pass.
+  {
+    std::unique_lock<std::mutex> lock(hook_mtx);
+    hook_cv.wait(lock, [&followers_in_next] {
+      return followers_in_next == kNextArrivals - 1;
+    });
+  }
+  allow_first_finish.set_value();
+
+  first_worker.join();
+  for (std::thread& worker : next_workers) {
+    worker.join();
+  }
+
+  EXPECT_EQ(call_count.load(), 2);
+  const std::vector<int> expected_sizes = {1, kNextArrivals};
+  EXPECT_EQ(observed_sizes, expected_sizes);
+  EXPECT_TRUE(EvaluationMatchesTag(first_res, 1));
+  for (int i = 0; i < kNextArrivals; ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_TRUE(EvaluationMatchesTag(next_results[static_cast<std::size_t>(i)],
+                                     20 + i));
+  }
+}
+
 }  // namespace

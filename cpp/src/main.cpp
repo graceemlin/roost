@@ -48,8 +48,11 @@ constexpr int kMaxInt = std::numeric_limits<int>::max();
 
 std::shared_ptr<Evaluator> CreateModelEvaluator(
     const std::string& model_file, const int max_batch_size,
-    const Evaluator::Precision precision) {
+    const Evaluator::Precision precision,
+    const std::chrono::nanoseconds batch_timeout =
+        Evaluator::kDefaultBatchTimeout) {
   const Evaluator::Options options{.max_batch_size = max_batch_size,
+                                   .timeout = batch_timeout,
                                    .precision = precision};
   if (model_file.ends_with(".onnx")) {
 #ifdef ROOST_HAS_ONNXRUNTIME
@@ -189,6 +192,9 @@ MatchConfig BuildSelfPlayConfig(const std::string& save_dir,
 
 constexpr int kFixedPlayoutBatchLimit = 32;
 constexpr int kPcrBatchLimit = 96;
+// Self-play runs ~104 threads across few vCPUs; allow a 10ms window so waves
+// fill dense GPU batches instead of flushing tiny partials on scheduler jitter.
+constexpr std::chrono::milliseconds kSelfPlayBatchTimeout{10};
 
 struct SelfPlayOptions {
   int num_threads = 1;
@@ -208,8 +214,8 @@ struct SelfPlayOptions {
 bool RunSelfPlay(const SelfPlayOptions& options) {
   const int batch_size =
       std::clamp(options.num_threads, 1, options.max_batch_limit);
-  std::shared_ptr<Evaluator> eval =
-      CreateModelEvaluator(options.model_file, batch_size, options.precision);
+  std::shared_ptr<Evaluator> eval = CreateModelEvaluator(
+      options.model_file, batch_size, options.precision, kSelfPlayBatchTimeout);
   auto win_counter = std::make_shared<std::atomic<int>>(0);
   auto game_counter = std::make_shared<std::atomic<int>>(0);
   const auto start = std::chrono::steady_clock::now();

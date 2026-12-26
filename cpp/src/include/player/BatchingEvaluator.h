@@ -106,6 +106,7 @@ class BatchingEvaluator : public Evaluator {
       std::copy_n(flat_features.data() +
                       static_cast<std::size_t>(offset) * kFeatureSize,
                   chunk_floats, chunk_input.data());
+      const PendingForwardGuard pending_guard(this);
       {
         const std::lock_guard<std::mutex> forward_lock(forward_mtx_);
         chunk_outputs.clear();
@@ -147,6 +148,7 @@ class BatchingEvaluator : public Evaluator {
 
       if (batch->count == max_batch_size_) {
         DetachBatchLocked(batch);
+        ++forwards_pending_;
         is_runner = true;
         actual_batch_size = batch->count;
       } else if (slot == 0) {
@@ -181,8 +183,17 @@ class BatchingEvaluator : public Evaluator {
                                  [&batch] { return batch->detached; });
           }
         }
+        // Keep collecting arrivals into this partial batch while a forward pass
+        // is in flight: detaching early only queues a small batch behind
+        // forward_mtx_ and fragments subsequent waves.
+        if (!batch->detached && forwards_pending_ > 0) {
+          batch->cv.wait(lock, [this, &batch] {
+            return batch->detached || forwards_pending_ == 0;
+          });
+        }
         if (!batch->detached) {
           DetachBatchLocked(batch);
+          ++forwards_pending_;
           is_runner = true;
           actual_batch_size = batch->count;
         } else {
@@ -219,6 +230,9 @@ class BatchingEvaluator : public Evaluator {
       batch->error = std::move(batch_error);
       batch->completed = true;
       batch->cv.notify_all();
+      if (--forwards_pending_ == 0 && active_batch_ != nullptr) {
+        active_batch_->cv.notify_all();
+      }
     }
 
     if (batch->error.kind != ErrorKind::kNone) {
@@ -308,6 +322,29 @@ class BatchingEvaluator : public Evaluator {
     bool completed = false;
   };
 
+  class PendingForwardGuard {
+   public:
+    explicit PendingForwardGuard(BatchingEvaluator* owner) : owner_(owner) {
+      const std::lock_guard<std::mutex> lock(owner_->queue_mtx_);
+      ++owner_->forwards_pending_;
+    }
+    PendingForwardGuard(const PendingForwardGuard&) = delete;
+    PendingForwardGuard& operator=(const PendingForwardGuard&) = delete;
+    PendingForwardGuard(PendingForwardGuard&&) = delete;
+    PendingForwardGuard& operator=(PendingForwardGuard&&) = delete;
+
+    ~PendingForwardGuard() {
+      const std::lock_guard<std::mutex> lock(owner_->queue_mtx_);
+      if (--owner_->forwards_pending_ == 0 &&
+          owner_->active_batch_ != nullptr) {
+        owner_->active_batch_->cv.notify_all();
+      }
+    }
+
+   private:
+    BatchingEvaluator* owner_ = nullptr;
+  };
+
   class BatchReleaseGuard {
    public:
     explicit BatchReleaseGuard(BatchingEvaluator* owner,
@@ -366,6 +403,7 @@ class BatchingEvaluator : public Evaluator {
   std::mutex forward_mtx_;
   std::shared_ptr<PendingBatch> active_batch_;
   std::vector<std::shared_ptr<PendingBatch>> free_pool_;
+  int forwards_pending_ = 0;
 };
 
 #endif  // ROOST_PLAYER_BATCHINGEVALUATOR_H_

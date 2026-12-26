@@ -138,7 +138,7 @@ python3 tools/train_loop.py --run-dir runs/gpu \
 Key flags: `--games-scale` (games per generation and samples per epoch),
 `--selfplay-procs` (parallel `generate_data_pcr` processes, to keep a GPU fed),
 `--threads` (per process; must exceed `96` to fill batches of 96 without the
-1 ms flush wait; rejected when `<= 96`),
+10 ms flush wait; rejected when `<= 96`),
 `--arch` (`v1` default or `v2`), `--channels` / `--num-blocks` (ResNet
 width/depth, default `48`/`4`; changing them on a resumed run warm-starts the
 new network before continuing self-play, keeping `lr >= 2.5e-4` for 30
@@ -163,10 +163,7 @@ To limit premature-pass collapse, self-play and GTP search apply these defaults:
 
 ### Training on a Rented GPU
 
-Fresh runs initialize a 4×48 network at Gen 0 automatically (pass `--init-pth`
-and `--init-gen` to seed from an existing `.pth` checkpoint instead). On a
-rented Linux GPU machine with a PyTorch **devel** CUDA image (the CUDA toolkit
-/ `nvcc` is needed to build the engine against CUDA LibTorch):
+Fresh runs initialize a 4×48 network at Gen 0 automatically. To bootstrap from the included `+1,827` Elo Gen 135 checkpoint (`seeds/seed_gen0135.pth`, `v1 4×48`, 71,132 games), run `SEED_GEN=135 scripts/rent_setup.sh` or pass `--init-pth seeds/seed_gen0135.pth --init-gen 135` to `tools/train_loop.py`. On a rented Linux GPU machine with a PyTorch **devel** CUDA image (the CUDA toolkit / `nvcc` is needed to build the engine against CUDA LibTorch):
 
 ```bash
 git clone https://github.com/graceemlin/roost && cd roost
@@ -187,14 +184,16 @@ Copy `checkpoints/gpu_latest.pth` back to continue training elsewhere.
 [`kaggle/roost_train.ipynb`](kaggle/roost_train.ipynb) contains the full
 Kaggle import, settings, and commit steps. It runs `tools/kaggle_session.py`,
 which restores the newest `roost_state.tar.gz` under `/kaggle/input`. With no
-input attached, a run starts again from random Gen 0 weights (no `seeds/`
-files exist). Training uses a soft limit (`--hours`, default `10.5`) and a hard
-stop (`--hard-hours`, default `11.3`). The notebook sets `HARD_HOURS = 11.2`
-because clone and build run before the `kaggle_session.py` clock starts. During
-a run, `kaggle_session.py` mirrors `gpu_latest.pt/.pth` after each completed
-generation. It packages state, metrics, recent shards (`--keep-shards`, default
-`24`), and latest weights into `/kaggle/working` periodically
-(`--package-interval-mins`, default `45`), on `SIGTERM`, and on exit.
+input attached, a run starts fresh from random Gen 0 weights (or pass
+`--init-pth seeds/seed_gen0135.pth --init-gen 135` in `TRAIN_ARGS` to start
+from the Gen 135 seed). Training uses a soft limit (`--hours`, default `10.5`)
+and a hard stop (`--hard-hours`, default `11.3`). The notebook sets
+`HARD_HOURS = 11.2` because clone and build run before the `kaggle_session.py`
+clock starts. During a run, `kaggle_session.py` mirrors `gpu_latest.pt/.pth`
+after each completed generation. It packages state, metrics, recent shards
+(`--keep-shards`, default `24`), and latest weights into `/kaggle/working`
+periodically (`--package-interval-mins`, default `45`), on `SIGTERM`, and on
+exit.
 
 ---
 
@@ -296,6 +295,7 @@ Each benchmark position starts legally from an empty 9×9 board. It matches C++ 
 Notes:
 - With discrete coupon step $\delta = 0.5$, bracketing switches with the effective stack swing $2 B(T, \delta, n)$ keeps estimates within $\pm \delta$ (`±0.50`) of continuous $T^*$ across gote and single-sente positions; mast means $m$ and cold walls $L(0), R(0)$ match exact analytical CGT values to `0.00`.
 - Score-only MCTS (with a position-agnostic leaf evaluator) hits exact temperatures through `T* = 2.0` and preserves strict temperature ordering across all five positions, with finite-playout underestimation on the deeper 3-stone capture and sente trees.
+- Probing with the trained Gen 135 checkpoint (`python3 tools/eval_endgame.py --checkpoint seeds/seed_gen0135.pth`) hits exact `T_wall` through 3-stone Atari gote (`0.00 / 1.00 / 2.00 / 4.00`) and `3.50` on Black Sente.
 
 <details>
 
@@ -316,9 +316,9 @@ Notes:
 
 </details>
 
-### Self-Play Training Progression (4×48 ResNet, 10.5 h on Kaggle 2× T4)
+### Self-Play Training Progression (Kaggle 2× T4)
 
-This zero-knowledge run started from random Gen 0 weights with `--games-scale 2 --selfplay-procs 2 --gpus 2`. It played `71,132` PCR self-play games over 135 generations (`B_win` stayed at `58–65%`; `pass_p` stayed near `0.029`). `tools/eval_elo.py --ladder` tested each milestone against the previous milestone across 48 deterministic color-paired 9×9 Environmental Go games. Those games used 24 paired inner-5×5 openings and coupon stacks, `eval_mode=true`, and 50 playouts/move:
+**Session 1 (`v1 4×48` ResNet, 10.5 h):** This zero-knowledge run started from random Gen 0 weights with `--games-scale 2 --selfplay-procs 2 --gpus 2`. It played `71,132` PCR self-play games over 135 generations (`B_win` stayed at `58–65%`; `pass_p` stayed near `0.029`). `tools/eval_elo.py --ladder` tested each milestone against the previous milestone across 48 deterministic color-paired 9×9 Environmental Go games (24 paired inner-5×5 openings and coupon stacks, `eval_mode=true`, 50 playouts/move):
 
 | Checkpoint | Self-Play Games | Val Loss | W-D-L vs Prev (50p) | Score | Step Elo (95% CI) | Cumulative Elo |
 |---|---:|---:|:---:|---:|---:|---:|
@@ -330,7 +330,19 @@ This zero-knowledge run started from random Gen 0 weights with `--games-scale 2 
 | Gen 135 | `71,132` | `2.904` | `24-1-23` | `51.0%` | `+7` (`[-90, +104]`) | `+1,827` |
 
 - **Direct baseline check:** Gen 135 vs Gen 0 scored `48-0-0` (`100.0%`, `>+439` single-match 95% lower bound).
+- **Seed checkpoint:** Gen 135 (`v1 4×48`, 192K parameters) is stored in `seeds/seed_gen0135.pth`.
 - **Learned opening temperature:** On an empty 9×9 board (`komi = 7.5`), Gen 135's raw policy prefers Tengen (`E5`: `89.6%` at `T = 10.0`, `66.3%` at `T = 11.0`) and switches sharply to `COUPON` (`90.1%` at `T = 12.0`, `97.9%` at `T = 13.0`), recovering an opening temperature near $T^* \approx 11.3$ purely from self-play.
+
+**Session 2 (`v2 6×64` NetV2 upgrade, Gens 135–142):** Resumed from Gen 135 with `--channels 64 --num-blocks 6 --arch v2 --with-ownership --amp --fp16` (466K parameters). It shard-warm-started `v2` in `197.8 s` on 16 kept shards and ran 7 generations (`+4,200` games, `75,332` total; `B_win` `55–67%`, `pass_p` `0.038–0.047`):
+
+| Checkpoint | Arch | Self-Play Games | Val Loss | W-D-L vs Gen 135 (`v1`) | Score | Elo vs Gen 135 (`v1`) (95% CI) | Cumulative Elo |
+|---|---|---:|---:|:---:|---:|---:|---:|
+| Gen 135 (`v1`) | `v1 4×48` | `71,132` | `2.904` | — | — | `0` (anchor) | `+1,827` |
+| Gen 135 warm-start | `v2 6×64` | `71,132` | `3.255` | `4-0-44` | `8.3%` | `-417` (`[-587, -246]`) | `+1,410` |
+| Gen 142 | `v2 6×64` | `75,332` | `3.285` | `6-0-42` | `12.5%` | `-338` (`[-482, -194]`) | `+1,489` |
+
+- **Post-warm-start recovery (`+137` Elo in 7 gens):** Directly against `Gen 135 warm-start (v2)`, `Gen 142 (v2)` scored `33-0-15` (`68.8%`, `+137` `[+33, +241]`). Session 2 finished only 7 generations because 1 ms batch timeouts fragmented 104-thread self-play to `~400 games/hr` (fixed via in-flight batch coalescing and a 10 ms self-play timeout for Session 3).
+- **Opening temperature (`Gen 142 v2`):** Raw policy already plays `E5` (`80.9%` at `T = 10.0`, `66.9%` at `T = 11.0`) and flips to `COUPON` (`46.3%` at `T = 11.5`, `75.6%` at `T = 12.0`, `93.6%` at `T = 13.0`), recovering $T^* \approx 11.4$.
 - **Reproduce on your own checkpoints:**
   ```bash
   python3 tools/eval_elo.py --ladder --markdown \

@@ -25,7 +25,6 @@ import macros
 
 try:
     import torch
-    from torch.utils import data as torch_data
 
     try:
         from torch.utils import tensorboard
@@ -35,7 +34,6 @@ try:
     import net
 except ImportError:
     torch = None  # type: ignore[assignment]
-    torch_data = None  # type: ignore[assignment]
     tensorboard = None  # type: ignore[assignment]
     net = None  # type: ignore[assignment]
 
@@ -542,38 +540,6 @@ def load_numpy_shards(
     return train_examples, ShardExamples.from_chunks(val_chunks, val_own_chunks)
 
 
-class GameDataset:
-    """In-memory Dataset of ``(state, policy, win, remaining_score)`` tuples."""
-
-    def __init__(self, examples: Sequence[ExampleTuple]) -> None:
-        self.examples = examples
-        self._tensors: tuple[Any, Any, Any, Any] | None = None
-
-    def __len__(self) -> int:
-        return len(self.examples)
-
-    def __getitem__(self, idx: int) -> tuple[Any, Any, Any, Any]:
-        if torch is None:
-            raise ImportError("PyTorch is required to index GameDataset.")
-        if isinstance(self.examples, ShardExamples):
-            if self._tensors is None:
-                self._tensors = (
-                    torch.from_numpy(self.examples.states),
-                    torch.from_numpy(self.examples.policies),
-                    torch.from_numpy(self.examples.wins),
-                    torch.from_numpy(self.examples.scores),
-                )
-            states_t, policies_t, wins_t, scores_t = self._tensors
-            return states_t[idx], policies_t[idx], wins_t[idx], scores_t[idx]
-        state, policy, win_val, score_val = self.examples[idx]
-        return (
-            torch.from_numpy(np.ascontiguousarray(state, dtype=np.float32)),
-            torch.from_numpy(np.ascontiguousarray(policy, dtype=np.float32)),
-            torch.tensor(win_val, dtype=torch.float32),
-            torch.tensor(score_val, dtype=torch.float32),
-        )
-
-
 class TensorBatchLoader:
     """Vectorized batch slicer over ``ShardExamples`` with CUDA residency."""
 
@@ -858,58 +824,6 @@ def _run_train_epoch(
         )
     total_loss = float(loss_sum.item()) if loss_sum is not None else 0.0
     return round(total_loss / max(steps, 1), 5)
-
-
-def make_datasets(
-    dataset_dir: str,
-    batch_size: int = DEFAULT_BATCH_SIZE,
-    train_split: float = DEFAULT_TRAIN_TEST_SPLIT,
-    sample_include_prob: float = DEFAULT_SAMPLE_INCLUDE_PROB,
-    seed: int | None = None,
-    legacy_before_gen: int = 0,
-) -> tuple[Any, Any]:
-    """Loads 4-tuple training shards from ``dataset_dir`` into DataLoaders.
-
-    Args:
-        dataset_dir: Directory containing saved NumPy game shards.
-        batch_size: Mini-batch size.
-        train_split: Fraction of game records assigned to training.
-        sample_include_prob: Subsampling probability per state.
-        seed: Optional RNG seed for deterministic train/val split.
-        legacy_before_gen: Deduplicate 8x ``gen_NNNN.npy`` shards before gen.
-
-    Returns:
-        Tuple of ``(train_loader, val_loader)``.
-
-    Raises:
-        ImportError: If PyTorch is not installed.
-        ValueError: If no training examples were loaded.
-    """
-    if torch_data is None:
-        raise ImportError("PyTorch is required to build DataLoaders.")
-    train_examples, val_examples = load_numpy_shards(
-        dataset_dir=dataset_dir,
-        train_split=train_split,
-        sample_include_prob=sample_include_prob,
-        seed=seed,
-        legacy_before_gen=legacy_before_gen,
-    )
-    if not train_examples:
-        raise ValueError(
-            f"No training examples loaded from {dataset_dir!r} "
-            f"(train_split={train_split})."
-        )
-    trainset: Any = torch_data.DataLoader(
-        cast(Any, GameDataset(train_examples)),
-        shuffle=True,
-        batch_size=batch_size,
-    )
-    valset: Any = torch_data.DataLoader(
-        cast(Any, GameDataset(val_examples)),
-        shuffle=False,
-        batch_size=batch_size,
-    )
-    return trainset, valset
 
 
 def save_trace(

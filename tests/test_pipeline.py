@@ -490,23 +490,9 @@ def test_train_net_exports_after_training_and_handles_empty_val(
             pathlib.Path(path).write_text("pth", encoding="utf-8")
 
     monkeypatch.setattr(_FakeTorch, "bool", bool, raising=False)
-
-    def _fake_data_loader(
-        dataset: Any, shuffle: bool, batch_size: int
-    ) -> list[Any]:
-        del batch_size
-        if shuffle and len(dataset) == 0:
-            raise ValueError("num_samples should be positive")
-        return list(dataset.examples)
-
     monkeypatch.setattr(train_net, "torch", _FakeTorch)
-    monkeypatch.setattr(
-        train_net,
-        "torch_data",
-        types.SimpleNamespace(DataLoader=_fake_data_loader),
-    )
 
-    # 1. Empty val_examples (train_split=1.0) must not crash make_datasets.
+    # 1. Empty val_examples (train_split=1.0) leaves val_examples empty.
     shard_dir = tmp_path / "one_game"
     shard_dir.mkdir()
     with open(shard_dir / "g.npy", "wb") as fout:
@@ -514,15 +500,11 @@ def test_train_net_exports_after_training_and_handles_empty_val(
         np.save(fout, np.zeros((2, 83), dtype=np.float32))
         np.save(fout, np.ones((2,), dtype=np.float32))
         np.save(fout, np.zeros((2,), dtype=np.float32))
-    train_loader, val_loader = train_net.make_datasets(
-        str(shard_dir), batch_size=2, train_split=1.0, seed=7
+    train_examples, val_examples = train_net.load_numpy_shards(
+        str(shard_dir), train_split=1.0, seed=7
     )
-    assert len(train_loader) == 2
-    assert len(val_loader) == 0
-
-    # Empty train_examples (train_split=0.0) raises explicit ValueError.
-    with pytest.raises(ValueError, match="No training examples"):
-        train_net.make_datasets(str(shard_dir), train_split=0.0, seed=7)
+    assert len(train_examples) == 2
+    assert len(val_examples) == 0
 
     # 2. train(..., epochs=1) must run optimizer.step() BEFORE exporting.
     model = _FakeModel()
@@ -1170,123 +1152,39 @@ def test_shard_examples_negative_slice_and_bounds_indexing(
         )
 
 
-def test_game_dataset_torch_free_init_and_fake_torch(
+def test_start_train_rejects_empty_train_split(
     tmp_path: pathlib.Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verifies GameDataset.__init__ stays Torch-free with fake or no torch."""
-    shard_dir = tmp_path / "ds_fake"
+    """Checks start_train rejects empty train splits and 0% subsampling."""
+    shard_dir = tmp_path / "empty_train"
     shard_dir.mkdir()
     _write_tagged_shard(shard_dir / "g.npy", [3])
-    shard_ex, _ = train_net.load_numpy_shards(
-        str(shard_dir), train_split=1.0, seed=1
+
+    fake_torch = types.SimpleNamespace(
+        manual_seed=lambda _seed: None,
+        cuda=types.SimpleNamespace(is_available=lambda: False),
+        device=lambda name: types.SimpleNamespace(type=name),
     )
+    monkeypatch.setattr(train_net, "torch", fake_torch)
+    monkeypatch.setattr(train_net, "net", object())
 
-    monkeypatch.setattr(train_net, "torch", None)
-    ds_no_torch = train_net.GameDataset(shard_ex)
-    assert len(ds_no_torch) == 3
-    with pytest.raises(ImportError, match="PyTorch"):
-        _ = ds_no_torch[0]
-
-    class _MinimalFakeTorch:
-        """Minimal namespace lacking tensor constructors."""
-
-    def _fake_data_loader(
-        dataset: Any, shuffle: bool, batch_size: int
-    ) -> list[Any]:
-        del shuffle, batch_size
-        return list(dataset.examples)
-
-    monkeypatch.setattr(train_net, "torch", _MinimalFakeTorch)
-    monkeypatch.setattr(
-        train_net,
-        "torch_data",
-        types.SimpleNamespace(DataLoader=_fake_data_loader),
-    )
-    train_loader, val_loader = train_net.make_datasets(
-        str(shard_dir), batch_size=2, train_split=1.0, seed=1
-    )
-    assert len(train_loader) == 3
-    assert len(val_loader) == 0
-    with pytest.raises(ValueError, match="No training examples"):
-        train_net.make_datasets(str(shard_dir), sample_include_prob=0.0, seed=1)
-
-
-def test_game_dataset_lazy_tensor_views_and_list_fallback(
-    tmp_path: pathlib.Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Verifies lazy cached tensor views for ShardExamples and list fallback."""
-    real_torch = train_net.torch
-    shard_dir = tmp_path / "ds_views"
-    shard_dir.mkdir()
-    _write_tagged_shard(shard_dir / "g.npy", [3])
-    shard_ex, _ = train_net.load_numpy_shards(
-        str(shard_dir), train_split=1.0, seed=1
-    )
-    list_ex = list(shard_ex)
-
-    counts = {"from_numpy": 0, "tensor": 0}
-
-    class _CountingFakeTorch:
-        """Torch double tracking from_numpy and tensor allocations."""
-
-        float32 = np.float32
-
-        @staticmethod
-        def from_numpy(arr: Any) -> Any:
-            counts["from_numpy"] += 1
-            return arr
-
-        @staticmethod
-        def tensor(val: float, dtype: Any = None) -> Any:
-            counts["tensor"] += 1
-            return np.asarray(val, dtype=dtype)
-
-    monkeypatch.setattr(train_net, "torch", _CountingFakeTorch)
-    ds_shard = train_net.GameDataset(shard_ex)
-    assert counts == {"from_numpy": 0, "tensor": 0}
-
-    st0, pol0, win0, sc0 = ds_shard[0]
-    assert counts == {"from_numpy": 4, "tensor": 0}
-    assert np.shares_memory(st0, shard_ex.states)
-    assert np.shares_memory(pol0, shard_ex.policies)
-    assert float(win0) == pytest.approx(0.0)
-    assert float(sc0) == pytest.approx(0.25)
-
-    st2, pol2, win2, sc2 = ds_shard[-1]
-    assert counts == {"from_numpy": 4, "tensor": 0}
-    assert float(st2[0, 0, 0]) == pytest.approx(2.0)
-    assert float(pol2[0]) == pytest.approx(2.0)
-    assert float(win2) == pytest.approx(2.0)
-    assert float(sc2) == pytest.approx(2.25)
-
-    counts["from_numpy"] = 0
-    counts["tensor"] = 0
-    ds_list = train_net.GameDataset(list_ex)
-    lst0, lpol0, lwin0, lsc0 = ds_list[0]
-    assert counts == {"from_numpy": 2, "tensor": 2}
-    assert float(lst0[0, 0, 0]) == pytest.approx(0.0)
-    assert float(lpol0[0]) == pytest.approx(0.0)
-    assert float(lwin0) == pytest.approx(0.0)
-    assert float(lsc0) == pytest.approx(0.25)
-
-    if real_torch is not None:
-        monkeypatch.setattr(train_net, "torch", real_torch)
-        ds_real = train_net.GameDataset(shard_ex)
-        rt_s, rt_p, rt_w, rt_sc = ds_real[1]
-        assert rt_s.shape == (
-            macros.INPUT_CHANNELS,
-            macros.BOARD_SIZE,
-            macros.BOARD_SIZE,
+    for train_split, include_prob, seed in (
+        (0.0, 1.0, 7),
+        (0.85, 0.0, 1),
+    ):
+        cfg = train_net.TrainConfig(
+            data_dir=str(shard_dir),
+            save_name=str(tmp_path / "out_"),
+            train_split=train_split,
+            sample_include_prob=include_prob,
+            seed=seed,
+            epochs=1,
+            samples_per_epoch=1,
+            log_dir=None,
         )
-        assert rt_p.shape == (macros.NUM_ACTIONS,)
-        assert rt_w.shape == ()
-        assert rt_sc.shape == ()
-        assert rt_s.dtype == real_torch.float32
-        assert rt_p.dtype == real_torch.float32
-        assert float(rt_w.item()) == pytest.approx(1.0)
-        assert float(rt_sc.item()) == pytest.approx(1.25)
+        with pytest.raises(ValueError, match="No training examples"):
+            train_net.start_train(cfg)
 
 
 def test_build_optimizer_skips_weight_decay_on_1d_params() -> None:

@@ -1,6 +1,8 @@
 """Tests for ONNX model export and eager/TorchScript/ORT parity."""
 
+import importlib.util
 import pathlib
+import sys
 from typing import Any
 
 import numpy as np
@@ -8,6 +10,15 @@ import pytest
 
 import macros
 import train_net
+
+_EXPORT_SPEC = importlib.util.spec_from_file_location(
+    "export_onnx",
+    pathlib.Path(__file__).resolve().parents[1] / "tools" / "export_onnx.py",
+)
+assert _EXPORT_SPEC is not None and _EXPORT_SPEC.loader is not None
+export_onnx = importlib.util.module_from_spec(_EXPORT_SPEC)
+sys.modules["export_onnx"] = export_onnx
+_EXPORT_SPEC.loader.exec_module(export_onnx)
 
 
 def _make_randomized_net(
@@ -183,3 +194,67 @@ def test_start_train_fails_fast_when_onnx_missing(
     )
     with pytest.raises(ImportError, match="onnx"):
         train_net.start_train(config)
+
+
+def test_export_onnx_cli_infers_arch_and_matches_ort(
+    tmp_path: pathlib.Path,
+) -> None:
+    torch_mod = pytest.importorskip("torch")
+    net_mod = pytest.importorskip("net")
+    onnx = pytest.importorskip("onnx")
+    ort = pytest.importorskip("onnxruntime")
+
+    with pytest.raises(ValueError, match=r"conv_block\.conv1\.weight"):
+        export_onnx.infer_arch_from_state_dict({})
+    with pytest.raises(FileNotFoundError):
+        export_onnx.export_checkpoint(tmp_path / "missing.pth")
+
+    model = _make_randomized_net(
+        torch_mod, net_mod, num_filters=12, num_blocks=3
+    )
+    model.eval()
+    assert export_onnx.infer_arch_from_state_dict(model.state_dict()) == (12, 3)
+    pth_path = tmp_path / "ckpt_b3c12.pth"
+    torch_mod.save(model.state_dict(), pth_path)
+
+    export_onnx.main(["--pth", str(pth_path)])
+    default_out = tmp_path / "ckpt_b3c12.onnx"
+    assert default_out.exists()
+    onnx.checker.check_model(onnx.load(str(default_out)))
+
+    session = ort.InferenceSession(
+        str(default_out), providers=["CPUExecutionProvider"]
+    )
+    rng = np.random.default_rng(202)
+    for batch_size in (1, 5):
+        x_np = rng.standard_normal(
+            (
+                batch_size,
+                macros.INPUT_CHANNELS,
+                macros.BOARD_SIZE,
+                macros.BOARD_SIZE,
+            )
+        ).astype(np.float32)
+        with torch_mod.no_grad():
+            eager_out = [t.numpy() for t in model(torch_mod.from_numpy(x_np))]
+        ort_out = session.run(None, {"state": x_np})
+        assert len(ort_out) == 3
+        for eager_arr, ort_arr in zip(eager_out, ort_out, strict=True):
+            np.testing.assert_allclose(ort_arr, eager_arr, rtol=1e-4, atol=1e-4)
+
+    custom_out = tmp_path / "custom" / "explicit.onnx"
+    export_onnx.main(
+        [
+            "--pth",
+            str(pth_path),
+            "--out",
+            str(custom_out),
+            "--channels",
+            "12",
+            "--num-blocks",
+            "3",
+            "--opset",
+            "17",
+        ]
+    )
+    assert custom_out.exists()

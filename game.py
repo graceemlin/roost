@@ -6,6 +6,7 @@ import math
 import random
 import struct
 import time
+from typing import Any
 
 import display
 import macros
@@ -410,13 +411,8 @@ class Game:
         """Returns True iff PASS is legal under Environmental Go rules."""
         return not (self.remaining_coupons > 0 and self.top_coupon > 0.0)
 
-    def score(self) -> float:
-        """Scores the position using Tromp-Taylor area plus coupon points.
-
-        Returns:
-            Signed score from Black's perspective:
-            ``area_diff + coupon_score_diff - komi``.
-        """
+    def _compute_reachability(self) -> None:
+        """Computes Black and White Tromp-Taylor reachability masks."""
         self._white_reachable = [
             [False for _ in range(self.board_size)]
             for _ in range(self.board_size)
@@ -431,19 +427,52 @@ class Game:
                     self._dfs_score(x, y, macros.WHITE)
                 elif self.board[x][y] == macros.BLACK:
                     self._dfs_score(x, y, macros.BLACK)
-        area_diff = 0
+
+    def ownership_grid(self) -> list[list[int]]:
+        """Returns Tromp-Taylor point ownership as a nested integer grid.
+
+        Returns:
+            ``board_size x board_size`` list with ``+1`` for Black stones or
+            territory, ``-1`` for White stones or territory, and ``0`` for
+            dame, seki, or an empty board.
+        """
+        self._compute_reachability()
+        grid: list[list[int]] = []
         for x in range(self.board_size):
+            row: list[int] = []
             for y in range(self.board_size):
-                if (
-                    self._white_reachable[x][y]
-                    and not self._black_reachable[x][y]
-                ):
-                    area_diff -= 1
-                elif (
-                    self._black_reachable[x][y]
-                    and not self._white_reachable[x][y]
-                ):
-                    area_diff += 1
+                black = self._black_reachable[x][y]
+                white = self._white_reachable[x][y]
+                if black and not white:
+                    row.append(1)
+                elif white and not black:
+                    row.append(-1)
+                else:
+                    row.append(0)
+            grid.append(row)
+        return grid
+
+    def ownership(self) -> Any:
+        """Returns Tromp-Taylor per-point ownership as an ``int8`` array.
+
+        Returns:
+            NumPy ``int8`` array of shape ``(board_size, board_size)`` with
+            ``+1`` for Black, ``-1`` for White, and ``0`` for dame or empty
+            boards.
+        """
+        import numpy as np  # noqa: PLC0415
+
+        return np.array(self.ownership_grid(), dtype=np.int8)
+
+    def score(self) -> float:
+        """Scores the position using Tromp-Taylor area plus coupon points.
+
+        Returns:
+            Signed score from Black's perspective:
+            ``area_diff + coupon_score_diff - komi``.
+        """
+        grid = self.ownership_grid()
+        area_diff = sum(cell for row in grid for cell in row)
         return _to_f32(
             _to_f32(float(area_diff) + self.coupon_score_diff) - self.komi
         )
@@ -571,6 +600,11 @@ class Game:
             self.done = True
             self._set_winner_from_score()
             self.ko_point = (-1, -1)
+
+
+def board_ownership(state: Game) -> Any:
+    """Returns Tromp-Taylor ownership ``int8`` array for ``state``."""
+    return state.ownership()
 
 
 def main() -> None:

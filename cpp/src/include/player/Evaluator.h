@@ -3,12 +3,17 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
 
 #include "game/GameState.h"
 #include "game/game_defs.h"
+
+inline constexpr std::size_t kFeatureSize =
+    static_cast<std::size_t>(game::kInputChannels) *
+    static_cast<std::size_t>(game::kNumBoardPoints);
 
 // Encodes a non-terminal GameState into a row-major float32 buffer of shape
 // [kInputChannels, kBoardSize, kBoardSize] (9 x 9 x 9 = 729 floats).
@@ -95,6 +100,29 @@ class Evaluator {
 
   virtual ~Evaluator() = default;
   virtual Evaluation Evaluate(const game::GameState& state) = 0;
+
+  virtual Evaluation EvaluateFeatures(
+      std::span<const float, kFeatureSize> /*features*/) {
+    throw std::logic_error("EvaluateFeatures is not supported");
+  }
+
+  virtual std::vector<Evaluation> EvaluateFeaturesBatch(
+      std::span<const float> flat_features, int count) {
+    if (count < 0 || flat_features.size() !=
+                         static_cast<std::size_t>(count) * kFeatureSize) {
+      throw std::invalid_argument(
+          "EvaluateFeaturesBatch feature buffer size mismatch");
+    }
+    std::vector<Evaluation> results;
+    results.reserve(static_cast<std::size_t>(count));
+    for (int i = 0; i < count; ++i) {
+      const float* const slot =
+          flat_features.data() + static_cast<std::size_t>(i) * kFeatureSize;
+      results.push_back(EvaluateFeatures(
+          std::span<const float, kFeatureSize>(slot, kFeatureSize)));
+    }
+    return results;
+  }
 };
 
 #endif  // ROOST_PLAYER_EVALUATOR_H_

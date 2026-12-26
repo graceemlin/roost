@@ -836,4 +836,58 @@ TEST(BatchingEvaluatorTest, HighConcurrencyBufferPoolReuseStressTest) {
   EXPECT_LE(seen_buffers.size(), static_cast<std::size_t>(kNumThreads));
 }
 
+TEST(BatchingEvaluatorTest, EvaluateFeaturesAndBatchChunkingWork) {
+  std::vector<int> observed_sizes;
+  BatchingEvaluator eval(
+      [&observed_sizes](float* input, int batch_size,
+                        std::vector<Evaluator::Evaluation>* outputs) {
+        observed_sizes.push_back(batch_size);
+        FillTaggedOutputs(input, batch_size, outputs);
+      },
+      /*max_batch_size=*/3, std::chrono::milliseconds(0));
+
+  std::array<float, kFeatureSize> single_features{};
+  EncodeFeatures(MakeTaggedState(17), single_features.data());
+  const Evaluator::Evaluation single_res =
+      eval.EvaluateFeatures(single_features);
+  EXPECT_TRUE(EvaluationMatchesTag(single_res, 17));
+  ASSERT_EQ(observed_sizes.size(), 1U);
+  EXPECT_EQ(observed_sizes[0], 1);
+
+  observed_sizes.clear();
+  constexpr int kBatchCount = 5;
+  std::vector<float> flat_features(
+      static_cast<std::size_t>(kBatchCount) * kFeatureSize, 0.0f);
+  for (int i = 0; i < kBatchCount; ++i) {
+    EncodeFeatures(
+        MakeTaggedState(10 + i),
+        flat_features.data() + static_cast<std::size_t>(i) * kFeatureSize);
+  }
+  const std::vector<Evaluator::Evaluation> batch_res =
+      eval.EvaluateFeaturesBatch(flat_features, kBatchCount);
+  ASSERT_EQ(batch_res.size(), static_cast<std::size_t>(kBatchCount));
+  const std::vector<int> expected_chunks = {3, 2};
+  EXPECT_EQ(observed_sizes, expected_chunks);
+  for (int i = 0; i < kBatchCount; ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_TRUE(
+        EvaluationMatchesTag(batch_res[static_cast<std::size_t>(i)], 10 + i));
+  }
+
+  EXPECT_TRUE(eval.EvaluateFeaturesBatch({}, 0).empty());
+  EXPECT_THROW((void)eval.EvaluateFeaturesBatch(flat_features, 4),
+               std::invalid_argument);
+  EXPECT_THROW((void)eval.EvaluateFeaturesBatch({}, -1), std::invalid_argument);
+
+  class MinimalEvaluator : public Evaluator {
+   public:
+    Evaluation Evaluate(const game::GameState& /*state*/) override {
+      return {{}, 0.0f, 0.0f};
+    }
+  };
+  MinimalEvaluator minimal;
+  EXPECT_THROW((void)minimal.EvaluateFeatures(single_features),
+               std::logic_error);
+}
+
 }  // namespace

@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -63,6 +64,16 @@ class NNEvaluator : public Evaluator {
 
   Evaluation Evaluate(const game::GameState& state) override {
     return batcher_.Evaluate(state);
+  }
+
+  Evaluation EvaluateFeatures(
+      std::span<const float, kFeatureSize> features) override {
+    return batcher_.EvaluateFeatures(features);
+  }
+
+  std::vector<Evaluation> EvaluateFeaturesBatch(
+      std::span<const float> flat_features, int count) override {
+    return batcher_.EvaluateFeaturesBatch(flat_features, count);
   }
 
  private:

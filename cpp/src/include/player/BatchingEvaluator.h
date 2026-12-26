@@ -10,6 +10,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -78,9 +79,53 @@ class BatchingEvaluator : public Evaluator {
       return {{}, terminal_value, remaining_score};
     }
 
-    std::array<float, kFeatureFloats> encoded{};
+    std::array<float, kFeatureSize> encoded{};
     EncodeFeatures(state, encoded.data());
+    return EvaluateFeatures(encoded);
+  }
 
+  std::vector<Evaluation> EvaluateFeaturesBatch(
+      std::span<const float> flat_features, int count) override {
+    if (count < 0 || flat_features.size() !=
+                         static_cast<std::size_t>(count) * kFeatureSize) {
+      throw std::invalid_argument(
+          "BatchingEvaluator feature buffer size mismatch");
+    }
+    std::vector<Evaluation> results;
+    if (count == 0) {
+      return results;
+    }
+    results.reserve(static_cast<std::size_t>(count));
+    std::vector<float> chunk_input;
+    std::vector<Evaluation> chunk_outputs;
+    for (int offset = 0; offset < count; offset += max_batch_size_) {
+      const int chunk = std::min(max_batch_size_, count - offset);
+      const std::size_t chunk_floats =
+          static_cast<std::size_t>(chunk) * kFeatureSize;
+      chunk_input.resize(chunk_floats);
+      std::copy_n(flat_features.data() +
+                      static_cast<std::size_t>(offset) * kFeatureSize,
+                  chunk_floats, chunk_input.data());
+      {
+        const std::lock_guard<std::mutex> forward_lock(forward_mtx_);
+        chunk_outputs.clear();
+        forward_fn_(chunk_input.data(), chunk, &chunk_outputs);
+      }
+      if (chunk_outputs.size() != static_cast<std::size_t>(chunk)) {
+        throw std::runtime_error("BatchingEvaluator forward_fn returned " +
+                                 std::to_string(chunk_outputs.size()) +
+                                 " evaluations for batch size " +
+                                 std::to_string(chunk));
+      }
+      for (Evaluation& eval : chunk_outputs) {
+        results.push_back(std::move(eval));
+      }
+    }
+    return results;
+  }
+
+  Evaluation EvaluateFeatures(
+      std::span<const float, kFeatureSize> features) override {
     std::shared_ptr<PendingBatch> batch;
     int slot = 0;
     const BatchReleaseGuard release_guard(this, &batch);
@@ -95,9 +140,9 @@ class BatchingEvaluator : public Evaluator {
       }
       batch = active_batch_;
       slot = batch->count;
-      std::copy_n(encoded.data(), kFeatureFloats,
-                  batch->input.data() +
-                      static_cast<std::size_t>(slot) * kFeatureFloats);
+      std::copy_n(
+          features.data(), kFeatureSize,
+          batch->input.data() + static_cast<std::size_t>(slot) * kFeatureSize);
       ++batch->count;
 
       if (batch->count == max_batch_size_) {

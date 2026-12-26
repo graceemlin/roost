@@ -95,15 +95,9 @@ jobs:
 
       - name: Build and run ONNX Runtime C++ backend (Release, no LibTorch)
         run: |
-          ORT_VER="1.32.0"
-          ORT_TGZ="/tmp/onnxruntime-linux-x64-${ORT_VER}.tgz"
+          ORT_VER="$(scripts/install_onnxruntime.sh --print-version)"
           ORT_DIR="/tmp/onnxruntime-${ORT_VER}"
-          curl -fL --retry 3 -o "${ORT_TGZ}" \
-            "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VER}/onnxruntime-linux-x64-${ORT_VER}.tgz"
-          echo "bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503  ${ORT_TGZ}" | sha256sum -c -
-          rm -rf "${ORT_DIR}"
-          mkdir -p "${ORT_DIR}"
-          tar -xzf "${ORT_TGZ}" -C "${ORT_DIR}" --strip-components=1
+          scripts/install_onnxruntime.sh cpu "${ORT_DIR}"
           cmake -S cpp -B cpp/build-onnx \
             -DCMAKE_BUILD_TYPE=Release \
             -DROOST_SANITIZER=none \

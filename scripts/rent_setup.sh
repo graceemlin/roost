@@ -123,7 +123,7 @@ if [[ "${USE_CUDA}" -eq 0 ]]; then
 fi
 CMAKE_BACKEND_ARGS=()
 if [[ "${ROOST_ONNXRUNTIME}" -eq 1 ]]; then
-  ORT_VER="1.32.0"
+  ORT_VER="$("${REPO_DIR}/scripts/install_onnxruntime.sh" --print-version)"
   ORT_DIR="cpp/.deps/onnxruntime-${ORT_VER}"
   if [[ "${USE_CUDA}" -eq 1 ]]; then
     TORCH_CUDA_VER="$("${PY}" -c 'import torch; print(torch.version.cuda or "")')"
@@ -133,27 +133,10 @@ if [[ "${ROOST_ONNXRUNTIME}" -eq 1 ]]; then
       exit 1
     fi
     ORT_VARIANT="cuda12"
-    ORT_URL="https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VER}/onnxruntime-linux-x64-gpu_cuda12-${ORT_VER}.tgz"
-    ORT_SHA256="78d4893569fb3a9ed61cb860a89241133c33e09b08d25043a1b6e72bd918099b"
   else
     ORT_VARIANT="cpu"
-    ORT_URL="https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VER}/onnxruntime-linux-x64-${ORT_VER}.tgz"
-    ORT_SHA256="bb169b7e374731730d2ae406fb39de7be4b315f413a9132efe896261c31bb503"
   fi
-  if [[ ! -f "${ORT_DIR}/include/onnxruntime_cxx_api.h" ]] ||
-     [[ "$(cat "${ORT_DIR}/.ort_variant" 2>/dev/null || true)" != "${ORT_VARIANT}" ]]; then
-    log "Downloading ONNX Runtime ${ORT_VER} (${ORT_VARIANT})..."
-    mkdir -p cpp/.deps
-    ORT_TGZ="cpp/.deps/onnxruntime-${ORT_VER}-${ORT_VARIANT}.tgz"
-    rm -rf "${ORT_DIR}" "${ORT_DIR}.tmp" "${ORT_TGZ}"
-    curl -fL --retry 3 -o "${ORT_TGZ}" "${ORT_URL}"
-    echo "${ORT_SHA256}  ${ORT_TGZ}" | sha256sum -c -
-    mkdir -p "${ORT_DIR}.tmp"
-    tar -xzf "${ORT_TGZ}" -C "${ORT_DIR}.tmp" --strip-components=1
-    echo "${ORT_VARIANT}" > "${ORT_DIR}.tmp/.ort_variant"
-    rm -f "${ORT_TGZ}"
-    mv "${ORT_DIR}.tmp" "${ORT_DIR}"
-  fi
+  "${REPO_DIR}/scripts/install_onnxruntime.sh" "${ORT_VARIANT}" "${ORT_DIR}"
   CMAKE_BACKEND_ARGS=(
     -DROOST_ENABLE_ONNXRUNTIME=ON
     -DROOST_ONNXRUNTIME_ROOT="${REPO_DIR}/${ORT_DIR}"

@@ -206,34 +206,52 @@ MatchConfig BuildSelfPlayConfig(const std::string& save_dir,
   return cfg;
 }
 
-bool GenerateData(const int num_threads, const int games, const int playouts,
-                  const std::string& model_file, const std::string& save_dir,
-                  const bool randomize_env, const int min_pass_stones,
-                  const ModelPrecision precision) {
-  std::shared_ptr<Evaluator> eval = CreateModelEvaluator(
-      model_file, std::clamp(num_threads, 1, 32), precision);
+constexpr int kFixedPlayoutBatchLimit = 32;
+constexpr int kPcrBatchLimit = 96;
+
+struct SelfPlayOptions {
+  int num_threads = 1;
+  int games = 0;
+  int playouts = -1;
+  bool use_pcr = false;
+  int pcr_small = 0;
+  int pcr_big = 0;
+  int max_batch_limit = kFixedPlayoutBatchLimit;
+  std::string model_file;
+  std::string save_dir;
+  bool randomize_env = true;
+  int min_pass_stones = kDefaultSelfPlayMinPassStones;
+  ModelPrecision precision = ModelPrecision::kFloat32;
+};
+
+bool RunSelfPlay(const SelfPlayOptions& options) {
+  const int batch_size =
+      std::clamp(options.num_threads, 1, options.max_batch_limit);
+  std::shared_ptr<Evaluator> eval =
+      CreateModelEvaluator(options.model_file, batch_size, options.precision);
   auto win_counter = std::make_shared<std::atomic<int>>(0);
   auto game_counter = std::make_shared<std::atomic<int>>(0);
   const auto start = std::chrono::steady_clock::now();
-  const MatchConfig match_cfg = BuildSelfPlayConfig(save_dir, randomize_env);
-  fs::create_directories(save_dir);
+  const MatchConfig match_cfg =
+      BuildSelfPlayConfig(options.save_dir, options.randomize_env);
+  fs::create_directories(options.save_dir);
 
-  auto task = [eval, num_threads, games, playouts, match_cfg, min_pass_stones,
-               win_counter, game_counter,
-               start](const int tid, const std::atomic<bool>& stop_requested) {
-    std::shared_ptr<AbstractPlayer> black = std::make_shared<MCTSPlayer>(
-        eval, playouts, /*eval_mode=*/false, /*use_pcr=*/false, /*pcr_small=*/0,
-        /*pcr_big=*/0, kDefaultScoreUtilityWeight, /*score_only=*/false,
-        min_pass_stones, kDefaultDynamicScoreUtilityWeight);
-    std::shared_ptr<AbstractPlayer> white = std::make_shared<MCTSPlayer>(
-        eval, playouts, /*eval_mode=*/false, /*use_pcr=*/false, /*pcr_small=*/0,
-        /*pcr_big=*/0, kDefaultScoreUtilityWeight, /*score_only=*/false,
-        min_pass_stones, kDefaultDynamicScoreUtilityWeight);
+  auto task = [eval, options, match_cfg, win_counter, game_counter, start](
+                  const int tid, const std::atomic<bool>& stop_requested) {
+    const auto make_player = [&]() {
+      return std::make_shared<MCTSPlayer>(
+          eval, options.playouts, /*eval_mode=*/false, options.use_pcr,
+          options.pcr_small, options.pcr_big, kDefaultScoreUtilityWeight,
+          /*score_only=*/false, options.min_pass_stones,
+          kDefaultDynamicScoreUtilityWeight);
+    };
+    std::shared_ptr<AbstractPlayer> black = make_player();
+    std::shared_ptr<AbstractPlayer> white = make_player();
     Match m(black, white, match_cfg);
 
     for (int i = tid;
-         i < games && !stop_requested.load(std::memory_order_relaxed);
-         i += num_threads) {
+         i < options.games && !stop_requested.load(std::memory_order_relaxed);
+         i += options.num_threads) {
       const float res = m.run(i);
       const int done_games = game_counter->fetch_add(1) + 1;
       if (res > 0.0f) {
@@ -241,59 +259,20 @@ bool GenerateData(const int num_threads, const int games, const int playouts,
       }
       const auto end = std::chrono::steady_clock::now();
       const std::chrono::duration<double> elapsed_seconds = end - start;
-      std::cout << black->get_eval_time() + white->get_eval_time() << " Game "
-                << i << ": " << res << "; " << win_counter->load() << "/"
-                << done_games << "; " << (elapsed_seconds.count() / done_games)
-                << std::endl;
-    }
-  };
-  return RunWorkers(num_threads, task);
-}
-
-bool GenerateDataPcr(const int num_threads, const int games, const int small,
-                     const int big, const std::string& model_file,
-                     const std::string& save_dir, const bool randomize_env,
-                     const int min_pass_stones,
-                     const ModelPrecision precision) {
-  std::shared_ptr<Evaluator> eval = CreateModelEvaluator(
-      model_file, std::clamp(num_threads, 1, 96), precision);
-  auto win_counter = std::make_shared<std::atomic<int>>(0);
-  auto game_counter = std::make_shared<std::atomic<int>>(0);
-  const auto start = std::chrono::steady_clock::now();
-  const MatchConfig match_cfg = BuildSelfPlayConfig(save_dir, randomize_env);
-  fs::create_directories(save_dir);
-
-  auto task = [eval, num_threads, games, small, big, match_cfg, min_pass_stones,
-               win_counter, game_counter,
-               start](const int tid, const std::atomic<bool>& stop_requested) {
-    std::shared_ptr<AbstractPlayer> black = std::make_shared<MCTSPlayer>(
-        eval, -1, /*eval_mode=*/false, /*use_pcr=*/true, small, big,
-        kDefaultScoreUtilityWeight, /*score_only=*/false, min_pass_stones,
-        kDefaultDynamicScoreUtilityWeight);
-    std::shared_ptr<AbstractPlayer> white = std::make_shared<MCTSPlayer>(
-        eval, -1, /*eval_mode=*/false, /*use_pcr=*/true, small, big,
-        kDefaultScoreUtilityWeight, /*score_only=*/false, min_pass_stones,
-        kDefaultDynamicScoreUtilityWeight);
-    Match m(black, white, match_cfg);
-
-    for (int i = tid;
-         i < games && !stop_requested.load(std::memory_order_relaxed);
-         i += num_threads) {
-      const float res = m.run(i);
-      const int done_games = game_counter->fetch_add(1) + 1;
-      if (res > 0.0f) {
-        win_counter->fetch_add(1);
+      const double eval_time = black->get_eval_time() + white->get_eval_time();
+      if (options.use_pcr) {
+        std::cout << eval_time << " " << elapsed_seconds.count() << "\n"
+                  << "Game " << i << ": " << res << "; " << win_counter->load()
+                  << "/" << done_games << "; "
+                  << (elapsed_seconds.count() / done_games) << std::endl;
+      } else {
+        std::cout << eval_time << " Game " << i << ": " << res << "; "
+                  << win_counter->load() << "/" << done_games << "; "
+                  << (elapsed_seconds.count() / done_games) << std::endl;
       }
-      const auto end = std::chrono::steady_clock::now();
-      const std::chrono::duration<double> elapsed_seconds = end - start;
-      std::cout << black->get_eval_time() + white->get_eval_time() << " "
-                << elapsed_seconds.count() << "\n"
-                << "Game " << i << ": " << res << "; " << win_counter->load()
-                << "/" << done_games << "; "
-                << (elapsed_seconds.count() / done_games) << std::endl;
     }
   };
-  return RunWorkers(num_threads, task);
+  return RunWorkers(options.num_threads, task);
 }
 
 bool ParseSelfPlayFlags(const int argc, char* argv[], const int start_idx,
@@ -468,8 +447,18 @@ int RunMain(const int argc, char* argv[]) {
                             &precision)) {
       return 1;
     }
-    return GenerateData(*num_threads, *num_games, *playouts, argv[2], argv[6],
-                        randomize, min_pass_stones, precision)
+    return RunSelfPlay(SelfPlayOptions{
+               .num_threads = *num_threads,
+               .games = *num_games,
+               .playouts = *playouts,
+               .use_pcr = false,
+               .max_batch_limit = kFixedPlayoutBatchLimit,
+               .model_file = argv[2],
+               .save_dir = argv[6],
+               .randomize_env = randomize,
+               .min_pass_stones = min_pass_stones,
+               .precision = precision,
+           })
                ? 0
                : 1;
   }
@@ -500,9 +489,20 @@ int RunMain(const int argc, char* argv[]) {
                             &precision)) {
       return 1;
     }
-    return GenerateDataPcr(*num_threads, *num_games, *pcr_small, *pcr_big,
-                           argv[2], argv[7], randomize, min_pass_stones,
-                           precision)
+    return RunSelfPlay(SelfPlayOptions{
+               .num_threads = *num_threads,
+               .games = *num_games,
+               .playouts = -1,
+               .use_pcr = true,
+               .pcr_small = *pcr_small,
+               .pcr_big = *pcr_big,
+               .max_batch_limit = kPcrBatchLimit,
+               .model_file = argv[2],
+               .save_dir = argv[7],
+               .randomize_env = randomize,
+               .min_pass_stones = min_pass_stones,
+               .precision = precision,
+           })
                ? 0
                : 1;
   }

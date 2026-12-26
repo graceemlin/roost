@@ -2,6 +2,7 @@
 #define ROOST_PLAYER_EVALUATOR_H_
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <span>
 #include <stdexcept>
@@ -80,6 +81,20 @@ inline void EncodeFeatures(const game::GameState& state, float* out) {
 
 class Evaluator {
  public:
+  enum class Precision {
+    kFloat32,
+    kFloat16,
+  };
+
+  static constexpr int kDefaultMaxBatchSize = 16;
+  static constexpr std::chrono::milliseconds kDefaultBatchTimeout{1};
+
+  struct Options {
+    int max_batch_size = kDefaultMaxBatchSize;
+    std::chrono::nanoseconds timeout = kDefaultBatchTimeout;
+    Precision precision = Precision::kFloat32;
+  };
+
   struct Evaluation {
     Evaluation(std::vector<float> policy_in, float value_in,
                float score_mean_in = 0.0f)

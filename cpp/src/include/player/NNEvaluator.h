@@ -24,20 +24,6 @@
 // Safe for concurrent Evaluate calls.
 class NNEvaluator : public Evaluator {
  public:
-  enum class Precision {
-    kFloat32,
-    kFloat16,
-  };
-
-  static constexpr int kDefaultMaxBatchSize = 16;
-  static constexpr std::chrono::milliseconds kDefaultBatchTimeout{1};
-
-  struct Options {
-    int max_batch_size = kDefaultMaxBatchSize;
-    std::chrono::nanoseconds timeout = kDefaultBatchTimeout;
-    Precision precision = Precision::kFloat32;
-  };
-
   explicit NNEvaluator(const std::string& input_file)
       : NNEvaluator(input_file, Options{}) {}
 

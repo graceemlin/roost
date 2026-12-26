@@ -46,42 +46,23 @@ namespace fs = std::filesystem;
 
 constexpr int kMaxInt = std::numeric_limits<int>::max();
 
-enum class ModelPrecision {
-  kFloat32,
-  kFloat16,
-};
-
 std::shared_ptr<Evaluator> CreateModelEvaluator(
     const std::string& model_file, const int max_batch_size,
-    const ModelPrecision precision) {
+    const Evaluator::Precision precision) {
+  const Evaluator::Options options{.max_batch_size = max_batch_size,
+                                   .precision = precision};
   if (model_file.ends_with(".onnx")) {
 #ifdef ROOST_HAS_ONNXRUNTIME
-    const OnnxEvaluator::Precision ort_precision =
-        (precision == ModelPrecision::kFloat16)
-            ? OnnxEvaluator::Precision::kFloat16
-            : OnnxEvaluator::Precision::kFloat32;
-    return std::make_shared<OnnxEvaluator>(
-        model_file, OnnxEvaluator::Options{.max_batch_size = max_batch_size,
-                                           .precision = ort_precision});
+    return std::make_shared<OnnxEvaluator>(model_file, options);
 #else
-    (void)max_batch_size;
-    (void)precision;
     throw std::runtime_error(
         "ONNX model '" + model_file +
         "' requires ONNX Runtime; rebuild with -DROOST_ENABLE_ONNXRUNTIME=ON");
 #endif
   }
 #ifdef ROOST_HAS_LIBTORCH
-  const NNEvaluator::Precision torch_precision =
-      (precision == ModelPrecision::kFloat16)
-          ? NNEvaluator::Precision::kFloat16
-          : NNEvaluator::Precision::kFloat32;
-  return std::make_shared<NNEvaluator>(
-      model_file, NNEvaluator::Options{.max_batch_size = max_batch_size,
-                                       .precision = torch_precision});
+  return std::make_shared<NNEvaluator>(model_file, options);
 #else
-  (void)max_batch_size;
-  (void)precision;
   throw std::runtime_error(
       "TorchScript model '" + model_file +
       "' requires LibTorch; rebuild with LibTorch or export to .onnx");
@@ -221,7 +202,7 @@ struct SelfPlayOptions {
   std::string save_dir;
   bool randomize_env = true;
   int min_pass_stones = kDefaultSelfPlayMinPassStones;
-  ModelPrecision precision = ModelPrecision::kFloat32;
+  Evaluator::Precision precision = Evaluator::Precision::kFloat32;
 };
 
 bool RunSelfPlay(const SelfPlayOptions& options) {
@@ -277,13 +258,13 @@ bool RunSelfPlay(const SelfPlayOptions& options) {
 
 bool ParseSelfPlayFlags(const int argc, char* argv[], const int start_idx,
                         bool* const randomize, int* const min_pass_stones,
-                        ModelPrecision* const precision) {
+                        Evaluator::Precision* const precision) {
   for (int i = start_idx; i < argc; ++i) {
     const std::string_view arg = argv[i];
     if (arg == "--no-randomize") {
       *randomize = false;
     } else if (arg == "--fp16") {
-      *precision = ModelPrecision::kFloat16;
+      *precision = Evaluator::Precision::kFloat16;
     } else if (arg == "--min-pass-stones") {
       if (i + 1 >= argc) {
         std::cerr << "--min-pass-stones requires an integer argument\n";
@@ -340,7 +321,7 @@ std::optional<int> TestStrength(const std::string& model1_file,
                                 const std::string& model2_file,
                                 const int num_threads, const int games,
                                 const int playouts, const std::string& save_dir,
-                                const ModelPrecision precision,
+                                const Evaluator::Precision precision,
                                 const std::uint32_t opening_seed,
                                 const SymmetryEvaluator::Mode symmetry_mode) {
   const int eval_batch_size = ResolveEvalBatchSize(num_threads, symmetry_mode);
@@ -402,7 +383,7 @@ std::optional<int> TestStrength(const std::string& model1_file,
 
 void RunGtp(const std::string& model_file, const int playouts,
             const float c_score, const bool score_only,
-            const ModelPrecision precision, const int num_threads,
+            const Evaluator::Precision precision, const int num_threads,
             const SymmetryEvaluator::Mode symmetry_mode) {
   const int eval_batch_size = ResolveEvalBatchSize(num_threads, symmetry_mode);
   std::shared_ptr<Evaluator> eval = MaybeWrapSymmetry(
@@ -442,7 +423,7 @@ int RunMain(const int argc, char* argv[]) {
     }
     bool randomize = true;
     int min_pass_stones = kDefaultSelfPlayMinPassStones;
-    ModelPrecision precision = ModelPrecision::kFloat32;
+    Evaluator::Precision precision = Evaluator::Precision::kFloat32;
     if (!ParseSelfPlayFlags(argc, argv, 7, &randomize, &min_pass_stones,
                             &precision)) {
       return 1;
@@ -484,7 +465,7 @@ int RunMain(const int argc, char* argv[]) {
     }
     bool randomize = true;
     int min_pass_stones = kDefaultSelfPlayMinPassStones;
-    ModelPrecision precision = ModelPrecision::kFloat32;
+    Evaluator::Precision precision = Evaluator::Precision::kFloat32;
     if (!ParseSelfPlayFlags(argc, argv, 8, &randomize, &min_pass_stones,
                             &precision)) {
       return 1;
@@ -525,14 +506,14 @@ int RunMain(const int argc, char* argv[]) {
         !num_playouts.has_value()) {
       return 1;
     }
-    ModelPrecision precision = ModelPrecision::kFloat32;
+    Evaluator::Precision precision = Evaluator::Precision::kFloat32;
     std::uint32_t opening_seed = kDefaultOpeningSeed;
     std::string output_dir = "test_strength";
     SymmetryEvaluator::Mode symmetry_mode = SymmetryEvaluator::Mode::kNone;
     for (int i = 7; i < argc; ++i) {
       const std::string_view arg = argv[i];
       if (arg == "--fp16") {
-        precision = ModelPrecision::kFloat16;
+        precision = Evaluator::Precision::kFloat16;
       } else if (arg == "--opening-seed") {
         if (i + 1 >= argc) {
           std::cerr << "--opening-seed requires an integer argument\n";
@@ -584,7 +565,7 @@ int RunMain(const int argc, char* argv[]) {
     }
     float c_score = kDefaultScoreUtilityWeight;
     bool score_only = false;
-    ModelPrecision precision = ModelPrecision::kFloat32;
+    Evaluator::Precision precision = Evaluator::Precision::kFloat32;
     int num_threads = 1;
     SymmetryEvaluator::Mode symmetry_mode = SymmetryEvaluator::Mode::kNone;
     for (int i = 4; i < argc; ++i) {
@@ -592,7 +573,7 @@ int RunMain(const int argc, char* argv[]) {
       if (arg == "--score-only") {
         score_only = true;
       } else if (arg == "--fp16") {
-        precision = ModelPrecision::kFloat16;
+        precision = Evaluator::Precision::kFloat16;
       } else if (arg == "--threads") {
         if (i + 1 >= argc) {
           std::cerr << "--threads requires an integer argument\n";

@@ -3185,4 +3185,22 @@ TEST(GameTest, AtomicSgfWriteProducesTargetAndLeavesNoTempFile) {
   std::filesystem::remove_all(tmp_dir);
 }
 
+TEST(GameTest, ZobristRejectsInvalidSizesAndUsesSixtyFourBitEntropy) {
+  EXPECT_THROW((void)Zobrist(-1), std::invalid_argument);
+  auto small_zobrist = std::make_shared<Zobrist>(10);
+  EXPECT_THROW((void)game::GameState(7.5f, small_zobrist),
+               std::invalid_argument);
+  const Zobrist full_zobrist(game::kNumBoardPoints * 2 + 1);
+  if constexpr (sizeof(std::size_t) >= 8) {
+    bool saw_high_bits = false;
+    for (std::size_t i = 0; i < full_zobrist.size(); ++i) {
+      if ((full_zobrist.get_value(i) >> 32U) != 0U) {
+        saw_high_bits = true;
+        break;
+      }
+    }
+    EXPECT_TRUE(saw_high_bits);
+  }
+}
+
 }  // namespace

@@ -3,11 +3,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
-Zobrist::Zobrist(int features) {
+Zobrist::Zobrist(const int features) {
+  if (features < 0) {
+    throw std::invalid_argument("Zobrist feature count must be >= 0");
+  }
   std::random_device rd;
-  std::mt19937 gen(rd());
+  std::seed_seq seed{rd(), rd(), rd(), rd()};
+  std::mt19937_64 gen(seed);
   std::uniform_int_distribution<std::size_t> distribution(1, SIZE_MAX);
   values_.reserve(static_cast<std::size_t>(features));
   for (int i = 0; i < features; ++i) {

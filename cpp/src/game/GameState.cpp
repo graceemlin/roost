@@ -121,7 +121,9 @@ GameState::GameState(float komi, CouponConfig coupon_config,
   }
 
   if (zobrist != nullptr) {
-    assert(zobrist->size() >= kZobristSize);
+    if (zobrist->size() < kZobristSize) {
+      throw std::invalid_argument("Custom Zobrist table is too small");
+    }
     custom_zobrist_ = zobrist;
   }
   uf_parent_.fill(-1);

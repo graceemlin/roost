@@ -81,9 +81,10 @@ def test_infer_gen_arch_suffix_even_games_threads_and_stderr(
     def _ok_run(
         cmd: list[str], **kwargs: Any
     ) -> subprocess.CompletedProcess[str]:
+        del kwargs
         seen_cmds.append(cmd)
-        sgf_dir = pathlib.Path(kwargs["cwd"]) / "test_strength"
-        sgf_dir.mkdir()
+        assert "--output-dir" in cmd
+        sgf_dir = pathlib.Path(cmd[cmd.index("--output-dir") + 1])
         (sgf_dir / "0.sgf").write_text("(;RE[B+1.5])", encoding="utf-8")
         (sgf_dir / "1.sgf").write_text("(;RE[W+1.5])", encoding="utf-8")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -91,7 +92,7 @@ def test_infer_gen_arch_suffix_even_games_threads_and_stderr(
     monkeypatch.setattr(eval_elo.subprocess, "run", _ok_run)
     wdl = eval_elo.run_match(cand, base, games=2, threads=4, playouts=10)
     assert wdl == (2, 0, 0)
-    assert len(seen_cmds[0]) == 7
+    assert len(seen_cmds[0]) == 9
 
     def _fail_run(
         cmd: list[str], **unused_kwargs: Any
@@ -147,9 +148,9 @@ def test_opening_seed_forwarding_omission_and_validation(
     def _ok_run(
         cmd: list[str], **kwargs: Any
     ) -> subprocess.CompletedProcess[str]:
+        del kwargs
         seen_cmds.append(cmd)
-        sgf_dir = pathlib.Path(kwargs["cwd"]) / "test_strength"
-        sgf_dir.mkdir()
+        sgf_dir = pathlib.Path(cmd[cmd.index("--output-dir") + 1])
         (sgf_dir / "0.sgf").write_text("(;RE[B+1.5])", encoding="utf-8")
         (sgf_dir / "1.sgf").write_text("(;RE[W+1.5])", encoding="utf-8")
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
@@ -160,7 +161,7 @@ def test_opening_seed_forwarding_omission_and_validation(
         cand, base, games=2, threads=2, playouts=10, opening_seed=None
     )
     assert "--opening-seed" not in seen_cmds[-1]
-    assert len(seen_cmds[-1]) == 7
+    assert len(seen_cmds[-1]) == 9
 
     for seed in (0, 2026, (1 << 32) - 1):
         eval_elo.run_match(

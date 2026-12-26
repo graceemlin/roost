@@ -166,6 +166,8 @@ def run_match(
             str(games),
             str(threads),
             str(playouts),
+            "--output-dir",
+            str(tmp_path),
         ]
         if opening_seed is not None:
             cmd.extend(["--opening-seed", str(opening_seed)])
@@ -184,7 +186,7 @@ def run_match(
             raise subprocess.CalledProcessError(
                 res.returncode, cmd, stderr=res.stderr
             )
-        return parse_match_sgfs(tmp_path / "test_strength")
+        return parse_match_sgfs(tmp_path)
 
 
 def build_row(

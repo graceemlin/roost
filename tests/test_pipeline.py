@@ -525,7 +525,7 @@ def test_train_net_exports_after_training_and_handles_empty_val(
     )
     assert saved_weights == [1.0]
     assert script_calls == [1.0]
-    assert clip_norms == [1.0]
+    assert clip_norms == [train_net.DEFAULT_MAX_GRAD_NORM]
     assert pathlib.Path(f"{save_prefix}0.pth").exists()
     assert pathlib.Path(f"{save_prefix}0.pt").exists()
 
@@ -1221,3 +1221,152 @@ def test_build_optimizer_skips_weight_decay_on_1d_params() -> None:
 
     with pytest.raises(ValueError, match="weight_decay"):
         train_net.build_optimizer(model, lr=1e-3, weight_decay=-1e-4)
+
+
+def test_max_grad_norm_cli_validation_and_disable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Checks max_grad_norm default, CLI parsing, validation, and 0 disable."""
+    default_clip = train_net.DEFAULT_MAX_GRAD_NORM
+    assert default_clip == pytest.approx(50.0)
+
+    parser = train_net.build_arg_parser()
+    default_args = parser.parse_args(
+        ["--data-dir", "/tmp/d", "--save-name", "/tmp/m"]
+    )
+    assert default_args.max_grad_norm == pytest.approx(
+        train_net.DEFAULT_MAX_GRAD_NORM
+    )
+    custom_args = parser.parse_args(
+        [
+            "--data-dir",
+            "/tmp/d",
+            "--save-name",
+            "/tmp/m",
+            "--max-grad-norm",
+            "0",
+        ]
+    )
+    assert custom_args.max_grad_norm == pytest.approx(0.0)
+
+    for bad in (-1.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="max_grad_norm"):
+            train_net.train(
+                trainset=[],
+                valset=[],
+                model=object(),
+                loss_fn=object(),
+                optimizer=object(),
+                save_name="/tmp/m",
+                logger=None,
+                epochs=0,
+                max_grad_norm=bad,
+            )
+        with pytest.raises(ValueError, match="max_grad_norm"):
+            train_net.start_train(
+                train_net.TrainConfig(
+                    data_dir="/tmp/d",
+                    save_name="/tmp/m",
+                    max_grad_norm=bad,
+                )
+            )
+        with pytest.raises(SystemExit, match="max_grad_norm"):
+            train_net.main(
+                [
+                    "--data-dir",
+                    "/tmp/d",
+                    "--save-name",
+                    "/tmp/m",
+                    f"--max-grad-norm={bad}",
+                ]
+            )
+
+    events: list[tuple[str, float | None]] = []
+
+    class _LossDouble:
+        def backward(self) -> None:
+            events.append(("backward", None))
+
+    class _ModelDouble:
+        def parameters(self) -> list[object]:
+            return []
+
+    class _OptDouble:
+        def step(self) -> None:
+            events.append(("opt_step", None))
+
+    class _ScalerDouble:
+        def scale(self, loss: _LossDouble) -> _LossDouble:
+            events.append(("scale", None))
+            return loss
+
+        def unscale_(self, unused_opt: object) -> None:
+            del unused_opt
+            events.append(("unscale", None))
+
+        def step(self, unused_opt: object) -> None:
+            del unused_opt
+            events.append(("scaler_step", None))
+
+        def update(self) -> None:
+            events.append(("scaler_update", None))
+
+    def _fake_clip(unused_params: object, max_norm: float) -> None:
+        del unused_params
+        events.append(("clip", float(max_norm)))
+
+    fake_torch = types.SimpleNamespace(
+        nn=types.SimpleNamespace(
+            utils=types.SimpleNamespace(clip_grad_norm_=_fake_clip)
+        )
+    )
+    monkeypatch.setattr(train_net, "torch", fake_torch)
+
+    # Positive max_grad_norm clips gradients (after unscale_ under GradScaler).
+    train_net._optimizer_step(
+        _LossDouble(), _ModelDouble(), _OptDouble(), None, max_grad_norm=12.5
+    )
+    assert events == [
+        ("backward", None),
+        ("clip", 12.5),
+        ("opt_step", None),
+    ]
+
+    events.clear()
+    train_net._optimizer_step(
+        _LossDouble(),
+        _ModelDouble(),
+        _OptDouble(),
+        _ScalerDouble(),
+        max_grad_norm=12.5,
+    )
+    assert events == [
+        ("scale", None),
+        ("backward", None),
+        ("unscale", None),
+        ("clip", 12.5),
+        ("scaler_step", None),
+        ("scaler_update", None),
+    ]
+
+    # max_grad_norm == 0.0 skips clipping in both plain and AMP paths.
+    events.clear()
+    train_net._optimizer_step(
+        _LossDouble(), _ModelDouble(), _OptDouble(), None, max_grad_norm=0.0
+    )
+    assert events == [("backward", None), ("opt_step", None)]
+
+    events.clear()
+    train_net._optimizer_step(
+        _LossDouble(),
+        _ModelDouble(),
+        _OptDouble(),
+        _ScalerDouble(),
+        max_grad_norm=0.0,
+    )
+    assert events == [
+        ("scale", None),
+        ("backward", None),
+        ("scaler_step", None),
+        ("scaler_update", None),
+    ]

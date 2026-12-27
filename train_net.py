@@ -54,7 +54,8 @@ DEFAULT_LAMBDA_OWNERSHIP: float = 0.15
 DEFAULT_ARCH: str = "v1"
 DEFAULT_CHANNELS: int = 64
 DEFAULT_NUM_BLOCKS: int = 5
-DEFAULT_MAX_GRAD_NORM: float = 1.0
+# Typical 9x9 ResNet mini-batch gradient L2 norms are 4-15; cap only spikes.
+DEFAULT_MAX_GRAD_NORM: float = 50.0
 DEFAULT_ONNX_OPSET: int = 17
 # Keep fallback VALID_ARCHES in sync with net.py and tools/train_loop.py.
 VALID_ARCHES: tuple[str, ...] = (
@@ -184,6 +185,7 @@ class TrainConfig:
     legacy_before_gen: int = 0
     amp: bool = False
     export_onnx: bool = False
+    max_grad_norm: float = DEFAULT_MAX_GRAD_NORM
 
 
 def _progress(items: Iterable[Any]) -> Iterable[Any]:
@@ -735,22 +737,24 @@ def _prepare_train_batch(
 
 
 def _optimizer_step(
-    loss: Any, model: Any, optimizer: Any, scaler: Any | None
+    loss: Any,
+    model: Any,
+    optimizer: Any,
+    scaler: Any | None,
+    max_grad_norm: float = DEFAULT_MAX_GRAD_NORM,
 ) -> None:
-    """Runs backward, gradient clipping, and one optimizer step."""
+    """Runs backward, optional gradient clipping, and one optimizer step."""
     if scaler is not None:
         scaler.scale(loss).backward()
-        scaler.unscale_(optimizer)
-        torch.nn.utils.clip_grad_norm_(
-            model.parameters(), DEFAULT_MAX_GRAD_NORM
-        )
+        if max_grad_norm > 0.0:
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
         scaler.step(optimizer)
         scaler.update()
     else:
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(
-            model.parameters(), DEFAULT_MAX_GRAD_NORM
-        )
+        if max_grad_norm > 0.0:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_grad_norm)
         optimizer.step()
 
 
@@ -766,6 +770,7 @@ def _run_train_epoch(
     aug_tables: tuple[Any, Any] | None,
     amp_dtype: Any | None,
     scaler: Any | None,
+    max_grad_norm: float = DEFAULT_MAX_GRAD_NORM,
 ) -> float:
     """Runs one training epoch and returns mean training loss."""
     model.train()
@@ -814,7 +819,9 @@ def _run_train_epoch(
         bad_loss = bad_loss | (~torch.isfinite(loss.detach()).all())
         loss_sum = _accumulate_tensor(loss_sum, loss)
         steps += 1
-        _optimizer_step(loss, model, optimizer, scaler)
+        _optimizer_step(
+            loss, model, optimizer, scaler, max_grad_norm=max_grad_norm
+        )
     if bool(bad_loss):
         raise ValueError(f"Non-finite training loss at epoch {epoch}.")
     if steps < samples_per_epoch:
@@ -1059,6 +1066,7 @@ def train(
     augment: bool = False,
     amp: bool = False,
     export_onnx: bool = False,
+    max_grad_norm: float = DEFAULT_MAX_GRAD_NORM,
 ) -> None:
     """Runs the main dual-head training and validation epoch loop.
 
@@ -1079,7 +1087,13 @@ def train(
         augment: Whether to apply random D4 dihedral transforms per batch.
         amp: Whether to enable CUDA mixed precision.
         export_onnx: Whether to also export the best checkpoint to ONNX.
+        max_grad_norm: Max global gradient L2 norm (``0.0`` disables clipping).
+
+    Raises:
+        ImportError: If PyTorch is missing.
+        ValueError: If ``max_grad_norm`` is negative or non-finite.
     """
+    _validate_max_grad_norm(max_grad_norm)
     if torch is None:
         raise ImportError("PyTorch is required for training.")
     target_device = device if device is not None else _get_device()
@@ -1101,6 +1115,7 @@ def train(
             aug_tables=aug_tables,
             amp_dtype=amp_dtype,
             scaler=scaler,
+            max_grad_norm=max_grad_norm,
         )
         print(f"train epoch {epoch}: total={avg_loss}")
         _log_scalar(logger, "Train/TotalLoss", avg_loss, epoch)
@@ -1190,6 +1205,15 @@ def _validate_lambda_ownership(lambda_ownership: float) -> float:
     return lambda_ownership
 
 
+def _validate_max_grad_norm(max_grad_norm: float) -> float:
+    """Checks that ``max_grad_norm`` is finite and non-negative."""
+    if not math.isfinite(max_grad_norm) or max_grad_norm < 0.0:
+        raise ValueError(
+            f"max_grad_norm must be finite and >= 0.0, got {max_grad_norm}."
+        )
+    return max_grad_norm
+
+
 def start_train(config: TrainConfig) -> None:
     """Loads datasets, initializes ``net.Net``, and runs training.
 
@@ -1201,9 +1225,11 @@ def start_train(config: TrainConfig) -> None:
             ``config.export_onnx``.
         FileNotFoundError: If ``config.checkpoint`` is specified but missing.
         ValueError: If training or requested validation examples are empty, or
-            if ``config.lambda_ownership`` is negative or non-finite.
+            if ``config.lambda_ownership`` or ``config.max_grad_norm`` is
+            negative or non-finite.
     """
     _validate_lambda_ownership(config.lambda_ownership)
+    _validate_max_grad_norm(config.max_grad_norm)
     if torch is None or net is None:
         raise ImportError("PyTorch is required to run training.")
     if config.export_onnx and importlib.util.find_spec("onnx") is None:
@@ -1286,6 +1312,7 @@ def start_train(config: TrainConfig) -> None:
             augment=config.augment,
             amp=config.amp,
             export_onnx=config.export_onnx,
+            max_grad_norm=config.max_grad_norm,
         )
     finally:
         if logger is not None:
@@ -1367,6 +1394,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Export the best checkpoint to ONNX alongside .pt and .pth.",
     )
+    parser.add_argument(
+        "--max-grad-norm",
+        type=float,
+        default=DEFAULT_MAX_GRAD_NORM,
+        help="Max global gradient L2 norm (0 disables clipping).",
+    )
     return parser
 
 
@@ -1375,6 +1408,7 @@ def main(argv: list[str] | None = None) -> None:
     args = build_arg_parser().parse_args(argv)
     try:
         _validate_lambda_ownership(args.lambda_ownership)
+        _validate_max_grad_norm(args.max_grad_norm)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     config = TrainConfig(
@@ -1399,6 +1433,7 @@ def main(argv: list[str] | None = None) -> None:
         legacy_before_gen=args.legacy_before_gen,
         amp=args.amp,
         export_onnx=args.export_onnx,
+        max_grad_norm=args.max_grad_norm,
     )
     start_train(config)
 

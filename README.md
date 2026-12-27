@@ -119,7 +119,7 @@ pytest -v tests/
      --batch-size 256 \
      --lambda-score 0.5
    ```
-   Pass `--checkpoint checkpoints/envgo_0.pth` to resume from an existing checkpoint. Optional flags include `--arch v2` (KataGo-style `NetV2` with global pooling, D4-equivariant policy head, and training-only ownership head), `--amp`, `--weight-decay`, and `--export-onnx`. Convert any saved `.pth` checkpoint to `.onnx` with `python3 tools/export_onnx.py --pth checkpoints/envgo_0.pth`.
+   Pass `--checkpoint checkpoints/envgo_0.pth` to resume from an existing checkpoint. Optional flags include `--arch v2` (KataGo-style `NetV2` with global pooling, D4-equivariant policy head, and training-only ownership head), `--amp`, `--weight-decay`, `--max-grad-norm` (default `50.0`, `0` disables clipping), and `--export-onnx`. Convert any saved `.pth` checkpoint to `.onnx` with `python3 tools/export_onnx.py --pth checkpoints/envgo_0.pth`.
 
 ### Continuous Self-Play Training Loop (`tools/train_loop.py`)
 
@@ -184,9 +184,11 @@ Copy `checkpoints/gpu_latest.pth` back to continue training elsewhere.
 [`kaggle/roost_train.ipynb`](kaggle/roost_train.ipynb) contains the full
 Kaggle import, settings, and commit steps. It runs `tools/kaggle_session.py`,
 which restores the newest `roost_state.tar.gz` under `/kaggle/input`. With no
-input attached, a run starts fresh from random Gen 0 weights (or pass
-`--init-pth seeds/seed_gen0135.pth --init-gen 135` in `TRAIN_ARGS` to start
-from the Gen 135 seed). Training uses a soft limit (`--hours`, default `10.5`)
+input attached, a run starts fresh from random Gen 0 weights. To start
+from the included Gen 135 seed (`v1 4×48`), pass
+`--init-pth seeds/seed_gen0135.pth --init-gen 135` in `TRAIN_ARGS` and omit
+`--channels 64 --num-blocks 6 --arch v2 --with-ownership`. Training uses a soft
+limit (`--hours`, default `10.5`)
 and a hard stop (`--hard-hours`, default `11.3`). The notebook sets
 `HARD_HOURS = 11.2` because clone and build run before the `kaggle_session.py`
 clock starts. During a run, `kaggle_session.py` mirrors `gpu_latest.pt/.pth`
@@ -333,16 +335,20 @@ Notes:
 - **Seed checkpoint:** Gen 135 (`v1 4×48`, 192K parameters) is stored in `seeds/seed_gen0135.pth`.
 - **Learned opening temperature:** On an empty 9×9 board (`komi = 7.5`), Gen 135's raw policy prefers Tengen (`E5`: `89.6%` at `T = 10.0`, `66.3%` at `T = 11.0`) and switches sharply to `COUPON` (`90.1%` at `T = 12.0`, `97.9%` at `T = 13.0`), recovering an opening temperature near $T^* \approx 11.3$ purely from self-play.
 
-**Session 2 (`v2 6×64` NetV2 upgrade, Gens 135–142):** Resumed from Gen 135 with `--channels 64 --num-blocks 6 --arch v2 --with-ownership --amp --fp16` (466K parameters). It shard-warm-started `v2` in `197.8 s` on 16 kept shards and ran 7 generations (`+4,200` games, `75,332` total; `B_win` `55–67%`, `pass_p` `0.038–0.047`):
+**Sessions 2–3 (`v2 6×64` NetV2 upgrade, Gens 135–217):** Resumed from Gen 135 with `--channels 64 --num-blocks 6 --arch v2 --with-ownership --amp --fp16` (466K parameters). Session 2 shard-warm-started `v2` in `197.8 s` on 16 kept shards and ran 7 generations (`+4,200` games, `75,332` total; `~400 games/hr` before the batch-coalescing fix). After in-flight batch coalescing and a `10 ms` self-play timeout, Session 3 averaged `4,967 games/hr` (`4,121–5,641 games/hr`) and added `75` generations (`+45,000` games, `120,332` total; `B_win` `53.3–64.7%`, `pass_p` `0.034–0.044`):
 
 | Checkpoint | Arch | Self-Play Games | Val Loss | W-D-L vs Gen 135 (`v1`) | Score | Elo vs Gen 135 (`v1`) (95% CI) | Cumulative Elo |
 |---|---|---:|---:|:---:|---:|---:|---:|
 | Gen 135 (`v1`) | `v1 4×48` | `71,132` | `2.904` | — | — | `0` (anchor) | `+1,827` |
 | Gen 135 warm-start | `v2 6×64` | `71,132` | `3.255` | `4-0-44` | `8.3%` | `-417` (`[-587, -246]`) | `+1,410` |
-| Gen 142 | `v2 6×64` | `75,332` | `3.285` | `6-0-42` | `12.5%` | `-338` (`[-482, -194]`) | `+1,489` |
+| Gen 142 (Session 2) | `v2 6×64` | `75,332` | `3.285` | `6-0-42` | `12.5%` | `-338` (`[-482, -194]`) | `+1,489` |
+| Gen 165 (Session 3) | `v2 6×64` | `89,132` | `3.328` | `10-0-38` | `20.8%` | `-232` (`[-351, -113]`) | `+1,595` |
+| Gen 190 (Session 3) | `v2 6×64` | `104,132` | `3.138` | `14-0-34` | `29.2%` | `-154` (`[-261, -48]`) | `+1,673` |
+| Gen 217 (Session 3) | `v2 6×64` | `120,332` | `3.079` | `10-0-38` | `20.8%` | `-232` (`[-351, -113]`) | `+1,595` |
 
-- **Post-warm-start recovery (`+137` Elo in 7 gens):** Directly against `Gen 135 warm-start (v2)`, `Gen 142 (v2)` scored `33-0-15` (`68.8%`, `+137` `[+33, +241]`). Session 2 finished only 7 generations because 1 ms batch timeouts fragmented 104-thread self-play to `~400 games/hr` (fixed via in-flight batch coalescing and a 10 ms self-play timeout for Session 3).
-- **Opening temperature (`Gen 142 v2`):** Raw policy already plays `E5` (`80.9%` at `T = 10.0`, `66.9%` at `T = 11.0`) and flips to `COUPON` (`46.3%` at `T = 11.5`, `75.6%` at `T = 12.0`, `93.6%` at `T = 13.0`), recovering $T^* \approx 11.4$.
+- **Direct `v2` progress (`+137` then `+255` Elo):** Against `Gen 135 warm-start (v2)`, `Gen 142 (v2)` scored `33-0-15` (`68.8%`, `+137` `[+33, +241]`). Against `Gen 142 (v2)`, `Gen 217 (v2)` scored `39-0-9` (`81.2%`, `+255` `[+131, +378]`).
+- **Plateau root cause and fix:** Sessions 2 and 3 ran with `DEFAULT_MAX_GRAD_NORM = 1.0`, which scaled every normal mini-batch (global L2 norm `4–9`) down by `4×–9×` while keeping `weight_decay = 1e-4` unscaled. Progress stalled in the `-154` to `-232` Elo band after `lr` dropped to `1e-4` at Gen 166. `train_net.py` now defaults to `--max-grad-norm 50.0` so normal updates run unscaled in Session 4. Because `Gen 135 (v1)` stays ahead for now, `seeds/seed_gen0135.pth` remains the repository seed.
+- **Opening temperature and endgame probes (`Gen 217 v2`):** On an empty 9×9 board (`komi = 7.5`), raw policy prefers `E5` (`49.3%` at `T = 8.0`; `34.3%` vs `COUPON` `29.9%` at `T = 8.5`) and switches to `COUPON` (`54.4%` at `T = 9.0`, `86.0%` at `T = 10.0`), sharpening the learned opening temperature to $T^* \approx 8.6$ (from `~11.4` at Gen 142). Probing `Gen 217 (v2)` with `tools/eval_endgame.py` gives strictly monotonic temperatures (`0.50 / 1.00 / 2.00 / 3.00 / 6.50`).
 - **Reproduce on your own checkpoints:**
   ```bash
   python3 tools/eval_elo.py --ladder --markdown \

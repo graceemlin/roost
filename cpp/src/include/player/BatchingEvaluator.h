@@ -130,6 +130,7 @@ class BatchingEvaluator : public Evaluator {
     std::shared_ptr<PendingBatch> batch;
     int slot = 0;
     const BatchReleaseGuard release_guard(this, &batch);
+    AdoptedForwardGuard runner_guard(this);
 
     bool is_runner = false;
     int actual_batch_size = 0;
@@ -149,6 +150,7 @@ class BatchingEvaluator : public Evaluator {
       if (batch->count == max_batch_size_) {
         DetachBatchLocked(batch);
         ++forwards_pending_;
+        runner_guard.Adopt(batch.get());
         is_runner = true;
         actual_batch_size = batch->count;
       } else if (slot == 0) {
@@ -194,6 +196,7 @@ class BatchingEvaluator : public Evaluator {
         if (!batch->detached) {
           DetachBatchLocked(batch);
           ++forwards_pending_;
+          runner_guard.Adopt(batch.get());
           is_runner = true;
           actual_batch_size = batch->count;
         } else {
@@ -230,9 +233,8 @@ class BatchingEvaluator : public Evaluator {
       batch->error = std::move(batch_error);
       batch->completed = true;
       batch->cv.notify_all();
-      if (--forwards_pending_ == 0 && active_batch_ != nullptr) {
-        active_batch_->cv.notify_all();
-      }
+      DecrementPendingForwardLocked();
+      runner_guard.Release();
     }
 
     if (batch->error.kind != ErrorKind::kNone) {
@@ -243,6 +245,8 @@ class BatchingEvaluator : public Evaluator {
 
  private:
   static constexpr std::size_t kMaxPooledBatches = 8;
+  static constexpr const char* kFallbackErrorMessage =
+      "BatchingEvaluator forward callback failed";
 
   enum class ErrorKind {
     kNone,
@@ -259,41 +263,54 @@ class BatchingEvaluator : public Evaluator {
     std::string message;
   };
 
+  static CapturedError MakeCapturedError(const ErrorKind kind,
+                                         const char* const what) noexcept {
+    try {
+      return {kind, what != nullptr ? std::string(what) : std::string()};
+    } catch (...) {
+      return {kind, {}};
+    }
+  }
+
   // Copies exception type and message so each waiting thread throws its own
   // exception object instead of sharing one std::exception_ptr across threads.
-  static CapturedError CaptureCurrentException() {
+  // Leaves message empty if allocation fails; ThrowCapturedError supplies a
+  // fixed fallback message.
+  static CapturedError CaptureCurrentException() noexcept {
     try {
       throw;
     } catch (const std::invalid_argument& err) {
-      return {ErrorKind::kInvalidArgument, err.what()};
+      return MakeCapturedError(ErrorKind::kInvalidArgument, err.what());
     } catch (const std::out_of_range& err) {
-      return {ErrorKind::kOutOfRange, err.what()};
+      return MakeCapturedError(ErrorKind::kOutOfRange, err.what());
     } catch (const std::logic_error& err) {
-      return {ErrorKind::kLogicError, err.what()};
+      return MakeCapturedError(ErrorKind::kLogicError, err.what());
     } catch (const std::runtime_error& err) {
-      return {ErrorKind::kRuntimeError, err.what()};
+      return MakeCapturedError(ErrorKind::kRuntimeError, err.what());
     } catch (const std::exception& err) {
-      return {ErrorKind::kOtherStdException, err.what()};
+      return MakeCapturedError(ErrorKind::kOtherStdException, err.what());
     } catch (...) {
-      return {ErrorKind::kUnknown, "BatchingEvaluator forward callback failed"};
+      return {ErrorKind::kUnknown, {}};
     }
   }
 
   [[noreturn]] static void ThrowCapturedError(const CapturedError& error) {
+    const char* const message =
+        error.message.empty() ? kFallbackErrorMessage : error.message.c_str();
     switch (error.kind) {
       case ErrorKind::kInvalidArgument:
-        throw std::invalid_argument(error.message);
+        throw std::invalid_argument(message);
       case ErrorKind::kOutOfRange:
-        throw std::out_of_range(error.message);
+        throw std::out_of_range(message);
       case ErrorKind::kLogicError:
-        throw std::logic_error(error.message);
+        throw std::logic_error(message);
       case ErrorKind::kRuntimeError:
       case ErrorKind::kOtherStdException:
       case ErrorKind::kUnknown:
       case ErrorKind::kNone:
-        throw std::runtime_error(error.message);
+        throw std::runtime_error(message);
     }
-    throw std::runtime_error(error.message);
+    throw std::runtime_error(message);
   }
 
   struct PendingBatch {
@@ -335,14 +352,43 @@ class BatchingEvaluator : public Evaluator {
 
     ~PendingForwardGuard() {
       const std::lock_guard<std::mutex> lock(owner_->queue_mtx_);
-      if (--owner_->forwards_pending_ == 0 &&
-          owner_->active_batch_ != nullptr) {
-        owner_->active_batch_->cv.notify_all();
-      }
+      owner_->DecrementPendingForwardLocked();
     }
 
    private:
     BatchingEvaluator* owner_ = nullptr;
+  };
+
+  // Adopts an already-incremented forwards_pending_ count without locking on
+  // construction, and completes the batch with kUnknown on early unwind. Call
+  // Adopt() as the last step under queue_mtx_; the destructor locks queue_mtx_.
+  class AdoptedForwardGuard {
+   public:
+    explicit AdoptedForwardGuard(BatchingEvaluator* owner) noexcept
+        : owner_(owner) {}
+    AdoptedForwardGuard(const AdoptedForwardGuard&) = delete;
+    AdoptedForwardGuard& operator=(const AdoptedForwardGuard&) = delete;
+    AdoptedForwardGuard(AdoptedForwardGuard&&) = delete;
+    AdoptedForwardGuard& operator=(AdoptedForwardGuard&&) = delete;
+
+    void Adopt(PendingBatch* batch) noexcept { batch_ = batch; }
+
+    void Release() noexcept { batch_ = nullptr; }
+
+    ~AdoptedForwardGuard() {
+      if (owner_ == nullptr || batch_ == nullptr) {
+        return;
+      }
+      const std::lock_guard<std::mutex> lock(owner_->queue_mtx_);
+      batch_->error = {ErrorKind::kUnknown, {}};
+      batch_->completed = true;
+      batch_->cv.notify_all();
+      owner_->DecrementPendingForwardLocked();
+    }
+
+   private:
+    BatchingEvaluator* owner_ = nullptr;
+    PendingBatch* batch_ = nullptr;
   };
 
   class BatchReleaseGuard {
@@ -386,10 +432,17 @@ class BatchingEvaluator : public Evaluator {
   }
 
   // Caller must hold queue_mtx_.
-  void DetachBatchLocked(const std::shared_ptr<PendingBatch>& batch) {
+  void DetachBatchLocked(const std::shared_ptr<PendingBatch>& batch) noexcept {
     batch->detached = true;
     if (active_batch_ == batch) {
       active_batch_.reset();
+    }
+  }
+
+  // Caller must hold queue_mtx_.
+  void DecrementPendingForwardLocked() noexcept {
+    if (--forwards_pending_ == 0 && active_batch_ != nullptr) {
+      active_batch_->cv.notify_all();
     }
   }
 
@@ -399,6 +452,10 @@ class BatchingEvaluator : public Evaluator {
   WaitFn wait_fn_;
   FollowerWaitHook follower_wait_hook_;
 
+  // queue_mtx_ and forward_mtx_ never nest. For a batch that a caller has,
+  // batch->detached is false only when active_batch_ == batch (pooled batches
+  // reset detached to false). A partial EvaluateFeatures batch waits with no
+  // bound while EvaluateFeaturesBatch calls overlap continuously.
   std::mutex queue_mtx_;
   std::mutex forward_mtx_;
   std::shared_ptr<PendingBatch> active_batch_;

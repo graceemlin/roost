@@ -825,6 +825,65 @@ def test_train_loop_forwards_amp_fp16_and_weight_decay_when_set(
     assert "--fp16" in sp_cmds[1]
 
 
+def test_train_loop_forwards_and_validates_max_grad_norm(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_dir = tmp_path / "run"
+    default_args = train_loop._parse_args(["--run-dir", str(run_dir)])
+    default_cfg, _ = train_loop._build_run_config(default_args)
+    assert default_cfg.max_grad_norm is None
+
+    opt_args = train_loop._parse_args(
+        ["--run-dir", str(run_dir), "--max-grad-norm", "12.5"]
+    )
+    opt_cfg, _ = train_loop._build_run_config(opt_args)
+    assert opt_cfg.max_grad_norm == pytest.approx(12.5)
+
+    zero_cfg, _ = train_loop._build_run_config(
+        train_loop._parse_args(
+            ["--run-dir", str(run_dir), "--max-grad-norm", "0"]
+        )
+    )
+    assert zero_cfg.max_grad_norm == pytest.approx(0.0)
+
+    for bad_gn in ("-1.0", "nan", "inf"):
+        bad_args = train_loop._parse_args(
+            ["--run-dir", str(run_dir), f"--max-grad-norm={bad_gn}"]
+        )
+        with pytest.raises(SystemExit):
+            train_loop._build_run_config(bad_args)
+
+    train_cmds: list[list[str]] = []
+
+    def _fake_stream(
+        cmd: list[str], env: dict[str, str], log_path: pathlib.Path
+    ) -> tuple[list[str], float]:
+        del env, log_path
+        train_cmds.append(cmd)
+        prefix = pathlib.Path(cmd[cmd.index("--save-name") + 1])
+        pathlib.Path(f"{prefix}0.pt").write_bytes(b"pt")
+        pathlib.Path(f"{prefix}0.pth").write_bytes(b"pth")
+        return ["val epoch 0: total=1.0 policy=0.5 win=0.3 score=0.2\n"], 0.1
+
+    monkeypatch.setattr(train_loop, "_stream_command_to_log", _fake_stream)
+    for cfg in (default_cfg, opt_cfg, zero_cfg):
+        train_loop._run_train_net(
+            cfg=cfg,
+            prefix=cfg.tmp_ckpt_dir / "g1_e",
+            prev_pth=None,
+            epochs=1,
+            lr=1e-4,
+            samples_per_epoch=1,
+            include_prob=1.0,
+            seed=1,
+        )
+    assert "--max-grad-norm" not in train_cmds[0]
+    gn_idx = train_cmds[1].index("--max-grad-norm")
+    assert float(train_cmds[1][gn_idx + 1]) == pytest.approx(12.5)
+    z_idx = train_cmds[2].index("--max-grad-norm")
+    assert float(train_cmds[2][z_idx + 1]) == pytest.approx(0.0)
+
+
 def test_ownership_shard_window_prune_quarantine_and_generation(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

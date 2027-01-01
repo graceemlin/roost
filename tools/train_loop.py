@@ -96,6 +96,7 @@ class RunConfig:
     amp: bool = False
     fp16_selfplay: bool = False
     weight_decay: float | None = None
+    max_grad_norm: float | None = None
     with_ownership: bool = False
 
     @property
@@ -992,6 +993,8 @@ def _run_train_net(
         cmd.append("--amp")
     if cfg.weight_decay is not None:
         cmd.extend(["--weight-decay", f"{cfg.weight_decay:g}"])
+    if cfg.max_grad_norm is not None:
+        cmd.extend(["--max-grad-norm", f"{cfg.max_grad_norm:g}"])
 
     output_lines, elapsed = _stream_command_to_log(cmd, env, log_path)
     best_epoch, best_metrics = _parse_val_metrics(output_lines)
@@ -1779,6 +1782,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Optional weight decay for train_net.py (must be >= 0).",
     )
     parser.add_argument(
+        "--max-grad-norm",
+        type=float,
+        default=None,
+        help="Optional gradient L2 norm cap for train_net.py (0 disables).",
+    )
+    parser.add_argument(
         "--with-ownership",
         action="store_true",
         help="Generate companion .own.npy ownership maps from SGFs.",
@@ -1881,6 +1890,10 @@ def _build_run_config(
         not math.isfinite(args.weight_decay) or args.weight_decay < 0.0
     ):
         raise SystemExit("--weight-decay must be finite and >= 0.")
+    if args.max_grad_norm is not None and (
+        not math.isfinite(args.max_grad_norm) or args.max_grad_norm < 0.0
+    ):
+        raise SystemExit("--max-grad-norm must be finite and >= 0.")
     run_dir = pathlib.Path(args.run_dir)
     if not run_dir.is_absolute():
         run_dir = REPO_ROOT / run_dir
@@ -1910,6 +1923,7 @@ def _build_run_config(
         amp=args.amp,
         fp16_selfplay=args.fp16,
         weight_decay=args.weight_decay,
+        max_grad_norm=args.max_grad_norm,
         with_ownership=args.with_ownership,
     )
     if cfg.with_ownership and cfg.arch == ARCH:

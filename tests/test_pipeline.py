@@ -1555,3 +1555,48 @@ def test_lambda_score_validation_rejects_negative_and_non_finite(
                     f"--lambda-score={bad}",
                 ]
             )
+
+
+def test_read_from_sgf_passes_positive_chunksize(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Checks ProcessPoolExecutor.map gets chunksize >= 1 and scales up."""
+    chunksizes: list[int] = []
+
+    class _FakePool:
+        def __init__(self, max_workers: int | None = None) -> None:
+            del max_workers
+
+        def __enter__(self) -> "_FakePool":
+            return self
+
+        def __exit__(self, *unused_exc: object) -> None:
+            del unused_exc
+
+        def map(
+            self,
+            unused_fn: object,
+            tasks: Sequence[object],
+            chunksize: int = 1,
+        ) -> list[Any]:
+            del unused_fn, tasks
+            chunksizes.append(chunksize)
+            return []
+
+    monkeypatch.setattr(
+        generate_data.concurrent.futures, "ProcessPoolExecutor", _FakePool
+    )
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
+    generate_data.read_from_sgf(
+        str(empty_dir), str(tmp_path / "empty.npy"), max_workers=2
+    )
+    many_dir = tmp_path / "many"
+    many_dir.mkdir()
+    for idx in range(40):
+        (many_dir / f"{idx}.sgf").write_text("(;GM[1])\n", encoding="utf-8")
+    generate_data.read_from_sgf(
+        str(many_dir), str(tmp_path / "many.npy"), max_workers=2
+    )
+    assert chunksizes[0] == 1
+    assert chunksizes[1] > 1

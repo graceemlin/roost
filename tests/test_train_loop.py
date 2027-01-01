@@ -1414,3 +1414,43 @@ def test_build_replay_window_sorts_shards_by_integer_generation(
     count, _ = train_loop.build_replay_window(cfg, window_gens=1)
     assert count == 1
     assert [p.name for p in cfg.window_dir.iterdir()] == ["gen_10000.npy"]
+
+
+def test_wait_for_selfplay_caches_complete_sgfs(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sgf_dir = tmp_path / "sgf" / "p0"
+    sgf_dir.mkdir(parents=True)
+    done_sgf = sgf_dir / "g0.sgf"
+    done_sgf.write_text("(;GM[1]SZ[9];B[aa];W[]RE[B+1])\n", encoding="utf-8")
+    part_sgf = sgf_dir / "g1.sgf"
+    part_sgf.write_text("(;GM[1]SZ[9]", encoding="utf-8")
+
+    checked: list[str] = []
+    real_check = train_loop._is_complete_sgf
+
+    def _spy_check(path: pathlib.Path) -> bool:
+        checked.append(path.name)
+        return real_check(path)
+
+    polls = [0]
+
+    class _Proc:
+        returncode = 0
+
+        def poll(self) -> int | None:
+            polls[0] += 1
+            if polls[0] == 3:
+                part_sgf.write_text(
+                    "(;GM[1]SZ[9];B[bb];W[]RE[B+1])\n", encoding="utf-8"
+                )
+            return 0 if polls[0] >= 5 else None
+
+    monkeypatch.setattr(train_loop, "_is_complete_sgf", _spy_check)
+    monkeypatch.setattr(train_loop.time, "sleep", lambda _s: None)
+    proc: Any = _Proc()
+    train_loop._wait_for_selfplay(
+        [proc], [tmp_path / "p0.log"], tmp_path / "sgf", 2, 0.0
+    )
+    assert checked.count("g0.sgf") == 1
+    assert checked.count("g1.sgf") == 2

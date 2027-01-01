@@ -607,11 +607,15 @@ def read_from_sgf(
             )
             for path in sgf_paths
         ]
+        workers = max_workers or os.cpu_count() or 1
+        chunksize = max(1, len(tasks) // max(1, workers * 4))
         executor = stack.enter_context(
             concurrent.futures.ProcessPoolExecutor(max_workers=max_workers)
         )
         return _write_shard_records(
-            fout, own_fout, _progress(executor.map(_save_worker, tasks))
+            fout,
+            own_fout,
+            _progress(executor.map(_save_worker, tasks, chunksize=chunksize)),
         )
 
 

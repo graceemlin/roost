@@ -196,11 +196,19 @@ def _is_complete_sgf(path: pathlib.Path) -> bool:
         return False
 
 
-def _count_complete_sgfs(sgf_dir: pathlib.Path) -> int:
+def _count_complete_sgfs(
+    sgf_dir: pathlib.Path,
+    known_complete: set[pathlib.Path] | None = None,
+) -> int:
     """Counts completed SGF files anywhere under ``sgf_dir``."""
     if not sgf_dir.exists():
         return 0
-    return sum(1 for p in sgf_dir.rglob("*.sgf") if _is_complete_sgf(p))
+    if known_complete is None:
+        return sum(1 for p in sgf_dir.rglob("*.sgf") if _is_complete_sgf(p))
+    for path in sgf_dir.rglob("*.sgf"):
+        if path not in known_complete and _is_complete_sgf(path):
+            known_complete.add(path)
+    return len(known_complete)
 
 
 _atomic_copy = common.atomic_copy
@@ -667,6 +675,7 @@ def _wait_for_selfplay(
 ) -> None:
     """Polls self-play workers until all exit and reports progress."""
     last_log_count = 0
+    known_complete: set[pathlib.Path] = set()
     while True:
         failed = [
             (k, p.returncode)
@@ -676,14 +685,14 @@ def _wait_for_selfplay(
         if failed:
             for k, _ in failed:
                 _log_file_tail(f"generate_data_pcr p{k}", log_paths[k])
-            count = _count_complete_sgfs(sgf_dir)
+            count = _count_complete_sgfs(sgf_dir, known_complete)
             raise RuntimeError(
                 f"generate_data_pcr failed (rc={failed}) with "
                 f"{count}/{target_games} games."
             )
         if all(p.poll() is not None for p in procs):
             return
-        count = _count_complete_sgfs(sgf_dir)
+        count = _count_complete_sgfs(sgf_dir, known_complete)
         if count - last_log_count >= _PROGRESS_LOG_EVERY:
             elapsed = time.monotonic() - t0
             rate = count / max(elapsed / 3600.0, 1e-6)

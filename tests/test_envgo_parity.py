@@ -296,9 +296,8 @@ def test_game_from_other_complete_attributes_and_zero_aliasing() -> None:
     # Initial state with most_recent_action=None also clones cleanly.
     initial_clone = game.Game.from_other(orig)
     assert set(initial_clone.__dict__) == set(orig.__dict__)
-    assert len(orig.__dict__) == 24
+    assert len(orig.__dict__) == 23
     assert initial_clone.most_recent_action is None
-    assert initial_clone.prev_game_state.most_recent_action is None
 
     # Advance state so board, prev_board, ko_point, coupons, and actions differ.
     for action in (
@@ -313,7 +312,6 @@ def test_game_from_other_complete_attributes_and_zero_aliasing() -> None:
         orig.move(action)
     assert orig.ko_point == (0, 1)
     assert orig.most_recent_action is not None
-    assert orig.prev_game_state.most_recent_action is not None
 
     # Populate scratch buffers and simulate a GUI-backed source instance.
     orig.score()
@@ -323,7 +321,7 @@ def test_game_from_other_complete_attributes_and_zero_aliasing() -> None:
 
     clone = game.Game.from_other(orig)
     assert set(clone.__dict__) == set(orig.__dict__)
-    assert len(clone.__dict__) == 24
+    assert len(clone.__dict__) == 23
     assert clone.gui is False
     assert clone.viewer is None
 
@@ -344,24 +342,17 @@ def test_game_from_other_complete_attributes_and_zero_aliasing() -> None:
         "ko_point",
         "board",
         "prev_board",
-        "prev_game_state",
     ):
         assert getattr(clone, attr) == getattr(orig, attr)
-    assert clone.prev_game_state is not orig.prev_game_state
-    for clone_act, orig_act in (
-        (clone.most_recent_action, orig.most_recent_action),
-        (
-            clone.prev_game_state.most_recent_action,
-            orig.prev_game_state.most_recent_action,
-        ),
-    ):
-        assert clone_act is not None
-        assert orig_act is not None
-        assert clone_act is not orig_act
-        assert clone_act.get_info() == orig_act.get_info()
-        orig_x = orig_act.x
-        clone_act.x = 7
-        assert orig_act.x == orig_x
+    clone_act = clone.most_recent_action
+    orig_act = orig.most_recent_action
+    assert clone_act is not None
+    assert orig_act is not None
+    assert clone_act is not orig_act
+    assert clone_act.get_info() == orig_act.get_info()
+    orig_x = orig_act.x
+    clone_act.x = 7
+    assert orig_act.x == orig_x
 
     # Scratch containers are fresh, empty/False, and unaliased per row.
     assert clone._liberties == 0
@@ -384,7 +375,6 @@ def test_game_from_other_complete_attributes_and_zero_aliasing() -> None:
     for clone_b, orig_b in (
         (clone.board, orig.board),
         (clone.prev_board, orig.prev_board),
-        (clone.prev_game_state.board, orig.prev_game_state.board),
     ):
         snap = [row[:] for row in orig_b]
         clone_b[4][4] = macros.WHITE

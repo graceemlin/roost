@@ -1,6 +1,5 @@
 """Python reference Environmental Go game engine mirroring C++ GameState."""
 
-import copy
 import dataclasses
 import math
 import random
@@ -211,9 +210,6 @@ class Game:
         self.passes = 0
         self.ko_point: tuple[int, int] = (-1, -1)
         self.most_recent_action: Action | None = None
-        self.prev_game_state = GameState(
-            copy.deepcopy(self.prev_board), self.turn, None
-        )
         self.gui = gui
         self.viewer: display.GameViewer | None = None
         if self.gui:
@@ -257,12 +253,6 @@ class Game:
         clone.passes = other.passes
         clone.ko_point = other.ko_point
         clone.most_recent_action = _clone_action(other.most_recent_action)
-        prev_state = other.prev_game_state
-        clone.prev_game_state = GameState(
-            [row[:] for row in prev_state.board],
-            prev_state.turn,
-            _clone_action(prev_state.most_recent_action),
-        )
         clone.gui = False
         clone.viewer = None
         clone._liberties = 0
@@ -553,9 +543,6 @@ class Game:
             return
 
         self.prev_board = [row[:] for row in self.board]
-        self.prev_game_state = GameState(
-            [row[:] for row in self.prev_board], color, self.most_recent_action
-        )
         self.most_recent_action = action
 
         if action_type == macros.PASS:

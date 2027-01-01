@@ -1,7 +1,6 @@
 """Abstract and baseline player implementations for Python Roost."""
 
 import abc
-import random
 
 import game
 import macros
@@ -24,14 +23,6 @@ class Player(abc.ABC):
         Returns:
             Selected legal Action.
         """
-
-
-class RandomPlayer(Player):
-    """Player that selects uniformly among legal actions."""
-
-    def get_move(self, state: game.Game) -> game.Action:
-        """Returns a random legal action."""
-        return random.choice(state.get_legal_moves())
 
 
 class InputPlayer(Player):

@@ -67,8 +67,7 @@ Evaluator::Evaluation ExpectedEvaluationForTag(int tag) {
 void FillTaggedOutputs(const float* input, int batch_size,
                        std::vector<Evaluator::Evaluation>* outputs) {
   for (int s = 0; s < batch_size; ++s) {
-    const float* slot_ptr =
-        input + static_cast<std::size_t>(s) * BatchingEvaluator::kFeatureFloats;
+    const float* slot_ptr = input + static_cast<std::size_t>(s) * kFeatureSize;
     const std::optional<int> tag = DecodeTagFromSlot(slot_ptr);
     if (!tag.has_value()) {
       throw std::runtime_error("Unexpected feature encoding in batch slot");

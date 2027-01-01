@@ -27,7 +27,6 @@
 namespace {
 
 constexpr float kDefaultGtpKomi = 7.5f;
-constexpr float kScoreDrawEps = 1e-4f;
 
 const std::vector<std::string>& SupportedCommands() {
   static const std::vector<std::string> kCommands = {
@@ -88,7 +87,7 @@ std::string FormatGtpScore(const game::GameState& state, bool resigned) {
     return state.winner() == game::Color::kBlack ? "B+R" : "W+R";
   }
   const float score = state.score();
-  if (std::abs(score) <= kScoreDrawEps) {
+  if (std::abs(score) <= game::kScoreWinEps) {
     return "0";
   }
   if (score > 0.0f) {

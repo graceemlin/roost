@@ -48,13 +48,10 @@ void PrintStateJson(const game::GameState& state) {
 }
 
 void PrintFeaturesJson(const game::GameState& state) {
-  constexpr std::size_t kTotalFloats =
-      static_cast<std::size_t>(game::kInputChannels) *
-      static_cast<std::size_t>(game::kNumBoardPoints);
-  std::array<float, kTotalFloats> buf{};
+  std::array<float, kFeatureSize> buf{};
   EncodeFeatures(state, buf.data());
   std::cout << std::setprecision(9) << "{\"features\":[";
-  for (std::size_t i = 0; i < kTotalFloats; ++i) {
+  for (std::size_t i = 0; i < kFeatureSize; ++i) {
     if (i > 0) {
       std::cout << ',';
     }

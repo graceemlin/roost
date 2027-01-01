@@ -5,7 +5,6 @@
 #include <torch/script.h>
 #include <torch/torch.h>
 
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
@@ -91,12 +90,7 @@ class NNEvaluator : public Evaluator {
                                                const torch::Device device,
                                                const bool use_fp16,
                                                const Options options) {
-    if (options.max_batch_size <= 0) {
-      throw std::invalid_argument("NNEvaluator max_batch_size must be > 0");
-    }
-    if (options.timeout < std::chrono::nanoseconds::zero()) {
-      throw std::invalid_argument("NNEvaluator timeout must be >= 0");
-    }
+    ValidateOptions(options, "NNEvaluator");
     try {
       std::cerr << "loading model " << input_file << '\n';
       torch::jit::script::Module loaded = torch::jit::load(input_file, device);

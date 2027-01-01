@@ -7,7 +7,6 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -75,12 +74,7 @@ class OnnxEvaluator : public Evaluator {
   static Ort::Session CreateSession(const std::string& input_file,
                                     const Options options,
                                     bool* const using_cuda) {
-    if (options.max_batch_size <= 0) {
-      throw std::invalid_argument("OnnxEvaluator max_batch_size must be > 0");
-    }
-    if (options.timeout < std::chrono::nanoseconds::zero()) {
-      throw std::invalid_argument("OnnxEvaluator timeout must be >= 0");
-    }
+    ValidateOptions(options, "OnnxEvaluator");
     if (options.precision == Precision::kFloat16) {
       std::cerr << "Warning: --fp16 requested for OnnxEvaluator; ONNX Runtime "
                    "uses the precision stored in the .onnx model with float32 "

@@ -12,7 +12,6 @@ inline constexpr float kMctsCfpu = 0.2f;
 inline constexpr float kMctsRootCfpu = 0.1f;
 inline constexpr float kPcrProbability = 0.25f;
 inline constexpr int kTemp0MoveNumTrain = 20;
-inline constexpr int kTemp0MoveNumVal = 16;
 inline constexpr float kDefaultScoreUtilityWeight = 0.15f;
 inline constexpr float kScoreUtilityScale = 20.0f;
 // KataGo-style dynamic score utility: tanh((score - center) / scale) where the

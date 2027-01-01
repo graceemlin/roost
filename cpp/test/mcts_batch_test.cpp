@@ -183,8 +183,7 @@ TEST(MctsVirtualLossTest,
         if (observed_sizes.size() == 2U) {
           for (int s = 0; s < batch_size; ++s) {
             const float* const slot =
-                input +
-                static_cast<std::size_t>(s) * BatchingEvaluator::kFeatureFloats;
+                input + static_cast<std::size_t>(s) * kFeatureSize;
             const std::optional<int> stone = DecodeSingleBlackStone(slot);
             if (stone.has_value()) {
               first_wave_stones.insert(*stone);

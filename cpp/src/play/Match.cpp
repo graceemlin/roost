@@ -27,7 +27,6 @@
 
 namespace {
 
-constexpr float kScoreDrawEps = 1e-4f;
 constexpr float kSgfPrecisionScale = 10000.0f;
 
 float SnapForSgf(float value) {
@@ -62,7 +61,7 @@ std::string FormatSgfResult(const game::GameState& state, bool resigned) {
   }
   const float score = state.score();
   if (state.winner() == game::Color::kEmpty ||
-      std::abs(score) <= kScoreDrawEps) {
+      std::abs(score) <= game::kScoreWinEps) {
     return "RE[0]";
   }
   if (state.winner() == game::Color::kBlack) {

@@ -34,10 +34,6 @@ class BatchingEvaluator : public Evaluator {
   // right before a follower (slot > 0) waits for batch completion.
   using FollowerWaitHook = std::function<void(int)>;
 
-  static constexpr std::size_t kFeatureFloats =
-      static_cast<std::size_t>(game::kInputChannels) *
-      static_cast<std::size_t>(game::kNumBoardPoints);
-
   explicit BatchingEvaluator(
       ForwardFn forward_fn, int max_batch_size,
       std::chrono::nanoseconds timeout = std::chrono::milliseconds(1),
@@ -50,13 +46,8 @@ class BatchingEvaluator : public Evaluator {
     if (!forward_fn_) {
       throw std::invalid_argument("BatchingEvaluator forward_fn must be set");
     }
-    if (max_batch_size_ <= 0) {
-      throw std::invalid_argument(
-          "BatchingEvaluator max_batch_size must be > 0");
-    }
-    if (timeout_ < std::chrono::nanoseconds::zero()) {
-      throw std::invalid_argument("BatchingEvaluator timeout must be >= 0");
-    }
+    ValidateOptions({.max_batch_size = max_batch_size_, .timeout = timeout_},
+                    "BatchingEvaluator");
     free_pool_.reserve(kMaxPooledBatches);
   }
 
@@ -109,14 +100,7 @@ class BatchingEvaluator : public Evaluator {
       const PendingForwardGuard pending_guard(this);
       {
         const std::lock_guard<std::mutex> forward_lock(forward_mtx_);
-        chunk_outputs.clear();
-        forward_fn_(chunk_input.data(), chunk, &chunk_outputs);
-      }
-      if (chunk_outputs.size() != static_cast<std::size_t>(chunk)) {
-        throw std::runtime_error("BatchingEvaluator forward_fn returned " +
-                                 std::to_string(chunk_outputs.size()) +
-                                 " evaluations for batch size " +
-                                 std::to_string(chunk));
+        RunForwardLocked(chunk_input.data(), chunk, &chunk_outputs);
       }
       for (Evaluation& eval : chunk_outputs) {
         results.push_back(std::move(eval));
@@ -215,15 +199,8 @@ class BatchingEvaluator : public Evaluator {
       {
         const std::lock_guard<std::mutex> forward_lock(forward_mtx_);
         try {
-          batch->outputs.clear();
-          forward_fn_(batch->input.data(), actual_batch_size, &batch->outputs);
-          if (batch->outputs.size() !=
-              static_cast<std::size_t>(actual_batch_size)) {
-            throw std::runtime_error("BatchingEvaluator forward_fn returned " +
-                                     std::to_string(batch->outputs.size()) +
-                                     " evaluations for batch size " +
-                                     std::to_string(actual_batch_size));
-          }
+          RunForwardLocked(batch->input.data(), actual_batch_size,
+                           &batch->outputs);
         } catch (...) {
           batch_error = CaptureCurrentException();
         }
@@ -315,8 +292,7 @@ class BatchingEvaluator : public Evaluator {
 
   struct PendingBatch {
     explicit PendingBatch(int max_batch_size)
-        : input(static_cast<std::size_t>(max_batch_size) * kFeatureFloats,
-                0.0f) {
+        : input(static_cast<std::size_t>(max_batch_size) * kFeatureSize, 0.0f) {
       outputs.reserve(static_cast<std::size_t>(max_batch_size));
     }
 
@@ -420,6 +396,19 @@ class BatchingEvaluator : public Evaluator {
     BatchingEvaluator* owner_ = nullptr;
     std::shared_ptr<PendingBatch>* batch_ptr_ = nullptr;
   };
+
+  // Caller must hold forward_mtx_.
+  void RunForwardLocked(float* const input, const int batch_size,
+                        std::vector<Evaluation>* const outputs) const {
+    outputs->clear();
+    forward_fn_(input, batch_size, outputs);
+    if (outputs->size() != static_cast<std::size_t>(batch_size)) {
+      throw std::runtime_error("BatchingEvaluator forward_fn returned " +
+                               std::to_string(outputs->size()) +
+                               " evaluations for batch size " +
+                               std::to_string(batch_size));
+    }
+  }
 
   // Caller must hold queue_mtx_.
   std::shared_ptr<PendingBatch> AcquireBatchLocked() {

@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <span>
 #include <stdexcept>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -38,9 +40,7 @@ inline void EncodeFeatures(const game::GameState& state, float* out) {
   }
 
   constexpr std::size_t kArea = static_cast<std::size_t>(game::kNumBoardPoints);
-  constexpr std::size_t kTotalFloats =
-      static_cast<std::size_t>(game::kInputChannels) * kArea;
-  std::fill_n(out, kTotalFloats, 0.0f);
+  std::fill_n(out, kFeatureSize, 0.0f);
 
   const game::Color cur = state.get_turn();
   const game::Color opp = game::opposite(cur);
@@ -94,6 +94,17 @@ class Evaluator {
     std::chrono::nanoseconds timeout = kDefaultBatchTimeout;
     Precision precision = Precision::kFloat32;
   };
+
+  static void ValidateOptions(const Options options,
+                              const std::string_view owner) {
+    if (options.max_batch_size <= 0) {
+      throw std::invalid_argument(std::string(owner) +
+                                  " max_batch_size must be > 0");
+    }
+    if (options.timeout < std::chrono::nanoseconds::zero()) {
+      throw std::invalid_argument(std::string(owner) + " timeout must be >= 0");
+    }
+  }
 
   struct Evaluation {
     Evaluation(std::vector<float> policy_in, float value_in,

@@ -57,10 +57,7 @@ DEFAULT_NUM_BLOCKS: int = 5
 # Typical 9x9 ResNet mini-batch gradient L2 norms are 4-15; cap only spikes.
 DEFAULT_MAX_GRAD_NORM: float = 50.0
 DEFAULT_ONNX_OPSET: int = 17
-# Keep fallback VALID_ARCHES in sync with net.py and tools/train_loop.py.
-VALID_ARCHES: tuple[str, ...] = (
-    net.VALID_ARCHES if net is not None else ("v1", "v2")
-)
+VALID_ARCHES: tuple[str, ...] = macros.VALID_ARCHES
 _NUM_DIHEDRAL_SYMMETRIES: int = 8
 _MAX_GPU_RESIDENT_BYTES: int = 2 * 1024 * 1024 * 1024
 _SHARD_GEN_RE = re.compile(r"gen_(\d+)\.npy")
@@ -544,7 +541,7 @@ def load_numpy_shards(
     for path in _progress(shard_paths):
         shard_name = os.path.basename(path)
         is_legacy = _is_legacy_shard(shard_name, legacy_before_gen)
-        own_path = generate_data.ownership_path_for(path)
+        own_path = macros.ownership_path_for(path)
         record_idx = 0
         with contextlib.ExitStack() as stack:
             fin = stack.enter_context(open(path, "rb"))

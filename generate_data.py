@@ -6,7 +6,6 @@ import concurrent.futures
 import contextlib
 import math
 import os
-import pathlib
 import random
 import re
 from typing import Any
@@ -43,17 +42,7 @@ def _progress(items: Iterable[Any]) -> Iterable[Any]:
     return cast(Iterable[Any], tqdm.tqdm(items))
 
 
-# Keep companion .own.npy naming in sync with tools/train_loop.py and
-# tools/kaggle_session.py.
-def ownership_path_for(shard_path: str | os.PathLike[str]) -> pathlib.Path:
-    """Returns the companion ``.own.npy`` path for ``shard_path``."""
-    path = pathlib.Path(shard_path)
-    if path.name.endswith(".npy.tmp"):
-        stem = path.name[: -len(".npy.tmp")]
-        return path.with_name(f"{stem}.own.npy.tmp")
-    if path.suffix == ".npy":
-        return path.with_suffix(".own.npy")
-    return path.with_name(f"{path.name}.own.npy")
+ownership_path_for = macros.ownership_path_for
 
 
 def _empty_dataset() -> tuple[Any, Any, Any, Any]:

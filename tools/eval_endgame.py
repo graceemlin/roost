@@ -435,19 +435,9 @@ def load_checkpoint_model(checkpoint_path: pathlib.Path) -> Any:
     """Loads a ``.pth`` checkpoint with ``weights_only=True`` and arch info."""
     if not checkpoint_path.exists():
         raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
-    import torch  # noqa: PLC0415
-
     import net  # noqa: PLC0415
 
-    state_dict = torch.load(
-        checkpoint_path, map_location="cpu", weights_only=True
-    )
-    if not isinstance(state_dict, dict):
-        raise ValueError(f"Expected a state-dict mapping in {checkpoint_path}.")
-    arch, channels, num_blocks = net.infer_arch_spec(state_dict)
-    model = net.build_net(arch, macros.BOARD_SIZE, channels, num_blocks)
-    model.load_state_dict(state_dict)
-    model.eval()
+    model, _ = net.load_checkpoint(checkpoint_path)
     return model
 
 

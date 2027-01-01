@@ -8,7 +8,6 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-import macros  # noqa: E402
 import train_net  # noqa: E402
 
 
@@ -56,30 +55,9 @@ def export_checkpoint(
 
     import net  # noqa: PLC0415
 
-    state_dict = torch.load(pth_path, map_location="cpu", weights_only=True)
-    if not isinstance(state_dict, dict):
-        raise ValueError(
-            f"Expected a state-dict mapping in {pth_path}, "
-            f"got {type(state_dict).__name__}."
-        )
-
-    if arch is None or channels is None or num_blocks is None:
-        inferred_arch, inferred_channels, inferred_blocks = net.infer_arch_spec(
-            state_dict
-        )
-        resolved_arch = inferred_arch if arch is None else arch
-        resolved_channels = inferred_channels if channels is None else channels
-        resolved_blocks = inferred_blocks if num_blocks is None else num_blocks
-    else:
-        resolved_arch = arch
-        resolved_channels = channels
-        resolved_blocks = num_blocks
-
-    model = net.build_net(
-        resolved_arch, macros.BOARD_SIZE, resolved_channels, resolved_blocks
+    model, _ = net.load_checkpoint(
+        pth_path, arch=arch, channels=channels, num_blocks=num_blocks
     )
-    model.load_state_dict(state_dict)
-    model.eval()
 
     target_path = (
         out_path if out_path is not None else pth_path.with_suffix(".onnx")

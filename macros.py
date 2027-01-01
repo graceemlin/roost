@@ -1,5 +1,8 @@
 """Shared constants for the Python Roost Go engine and training scripts."""
 
+import os
+import pathlib
+
 # Definitions allow BLACK == -WHITE and vice versa.
 BLACK: int = 1
 WHITE: int = -1
@@ -28,3 +31,15 @@ INPUT_CHANNELS: int = 9
 COUPON_SCALE: float = 15.0
 SCORE_SCALE: float = 20.0
 SCORE_CLIP_LIMIT: float = 3.0
+VALID_ARCHES: tuple[str, ...] = ("v1", "v2")
+
+
+def ownership_path_for(shard_path: str | os.PathLike[str]) -> pathlib.Path:
+    """Returns the companion ``.own.npy`` path for ``shard_path``."""
+    path = pathlib.Path(shard_path)
+    if path.name.endswith(".npy.tmp"):
+        stem = path.name[: -len(".npy.tmp")]
+        return path.with_name(f"{stem}.own.npy.tmp")
+    if path.suffix == ".npy":
+        return path.with_suffix(".own.npy")
+    return path.with_name(f"{path.name}.own.npy")

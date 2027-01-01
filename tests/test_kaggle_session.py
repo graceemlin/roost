@@ -1124,11 +1124,7 @@ def test_reexport_pt_from_pth_cleans_temp_file_on_failure(
     pt_path.write_bytes(b"old-pt")
 
     class _Model:
-        def load_state_dict(self, _sd: object) -> None:
-            pass
-
-        def eval(self) -> None:
-            pass
+        pass
 
     class _FailScripted:
         def save(self, path: str) -> None:
@@ -1136,11 +1132,9 @@ def test_reexport_pt_from_pth_cleans_temp_file_on_failure(
             raise RuntimeError("save boom")
 
     fake_torch: Any = types.ModuleType("torch")
-    fake_torch.load = lambda *_a, **_kw: {"w": 1}
     fake_torch.jit = types.SimpleNamespace(script=lambda _m: _FailScripted())
     fake_net: Any = types.ModuleType("net")
-    fake_net.infer_arch_spec = lambda _sd: ("v1", 8, 2)
-    fake_net.build_net = lambda *_a: _Model()
+    fake_net.load_checkpoint = lambda _p: (_Model(), ("v1", 8, 2))
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
     monkeypatch.setitem(sys.modules, "net", fake_net)
 

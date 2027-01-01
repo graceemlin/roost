@@ -40,12 +40,17 @@ from typing import Any
 import numpy as np
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+import macros  # noqa: E402
+from tools import common  # noqa: E402
+
 CKPT_DIR = REPO_ROOT / "checkpoints"
 ROOST_BIN = REPO_ROOT / "cpp" / "build-release" / "roost"
 
 ARCH = "v1"
-# Keep VALID_ARCHES in sync with net.py and train_net.py.
-VALID_ARCHES: tuple[str, ...] = ("v1", "v2")
+VALID_ARCHES: tuple[str, ...] = macros.VALID_ARCHES
 CHANNELS = 48
 NUM_BLOCKS = 4
 BATCH_SIZE = 256
@@ -197,16 +202,7 @@ def _count_complete_sgfs(sgf_dir: pathlib.Path) -> int:
     return sum(1 for p in sgf_dir.rglob("*.sgf") if _is_complete_sgf(p))
 
 
-def _atomic_copy(src: pathlib.Path, dst: pathlib.Path) -> None:
-    """Atomically copies ``src`` to ``dst`` via temp file + os.replace."""
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(dst.name + ".tmp")
-    try:
-        shutil.copy2(src, tmp)
-        os.replace(tmp, dst)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+_atomic_copy = common.atomic_copy
 
 
 def _audit_shard(shard_path: pathlib.Path) -> dict[str, Any]:
@@ -281,24 +277,13 @@ def _arch_tag(arch: str, num_blocks: int, channels: int) -> str:
     return f"{arch}_b{num_blocks}c{channels}"
 
 
-# Keep companion .own.npy naming in sync with
-# generate_data.ownership_path_for and tools/kaggle_session.py.
-def _own_path_for(shard_path: pathlib.Path) -> pathlib.Path:
-    """Returns companion ``.own.npy`` path for ``shard_path``."""
-    if shard_path.name.endswith(".npy.tmp"):
-        stem = shard_path.name[: -len(".npy.tmp")]
-        return shard_path.with_name(f"{stem}.own.npy.tmp")
-    if shard_path.suffix == ".npy":
-        return shard_path.with_suffix(".own.npy")
-    return shard_path.with_name(f"{shard_path.name}.own.npy")
+_own_path_for = macros.ownership_path_for
 
 
 def checkpoint_arch_spec(pth_path: pathlib.Path) -> tuple[str, int, int] | None:
     """Infers ``(arch, channels, num_blocks)`` from a ``.pth`` state dict."""
     if not pth_path.exists():
         return None
-    if str(REPO_ROOT) not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT))
     try:
         import torch  # noqa: PLC0415
 
@@ -312,25 +297,7 @@ def checkpoint_arch_spec(pth_path: pathlib.Path) -> tuple[str, int, int] | None:
         return None
 
 
-def _save_checkpoint_pair(
-    torch_mod: Any,
-    model: Any,
-    out_pth: pathlib.Path,
-    out_pt: pathlib.Path,
-) -> None:
-    """Saves a model state dict and TorchScript pair atomically."""
-    out_pth.parent.mkdir(parents=True, exist_ok=True)
-    out_pt.parent.mkdir(parents=True, exist_ok=True)
-    tmp_pth = out_pth.with_name(out_pth.name + ".tmp")
-    tmp_pt = out_pt.with_name(out_pt.name + ".tmp")
-    try:
-        torch_mod.save(model.state_dict(), tmp_pth)
-        torch_mod.jit.script(model).save(str(tmp_pt))
-        os.replace(tmp_pth, out_pth)
-        os.replace(tmp_pt, out_pt)
-    finally:
-        tmp_pth.unlink(missing_ok=True)
-        tmp_pt.unlink(missing_ok=True)
+_save_checkpoint_pair = common.save_checkpoint_pair
 
 
 def _validate_seed_arch_spec(
@@ -373,11 +340,8 @@ def export_seed_checkpoint(
         num_blocks: Number of residual blocks.
         arch: Model architecture version (``"v1"`` or ``"v2"``).
     """
-    if str(REPO_ROOT) not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT))
     import torch  # noqa: PLC0415
 
-    import macros  # noqa: PLC0415
     import net  # noqa: PLC0415
 
     state_dict = torch.load(init_pth, map_location="cpu", weights_only=True)
@@ -407,11 +371,8 @@ def init_fresh_checkpoint(
         num_blocks: Number of residual blocks.
         arch: Model architecture version (``"v1"`` or ``"v2"``).
     """
-    if str(REPO_ROOT) not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT))
     import torch  # noqa: PLC0415
 
-    import macros  # noqa: PLC0415
     import net  # noqa: PLC0415
 
     torch.manual_seed(seed)
@@ -810,10 +771,7 @@ def harvest_selfplay(
     return kept, time.monotonic() - t0
 
 
-def _shard_gen(path: pathlib.Path) -> int | None:
-    """Extracts integer generation from a ``gen_NNNN.npy`` shard filename."""
-    match = re.fullmatch(r"gen_(\d+)\.npy", path.name)
-    return int(match.group(1)) if match else None
+_shard_gen = common.shard_gen
 
 
 def build_replay_window(
@@ -1185,11 +1143,8 @@ def expand_checkpoint_net2net(
         raise ValueError(
             "Net2Net expansion requires non-decreasing channels and blocks."
         )
-    if str(REPO_ROOT) not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT))
     import torch  # noqa: PLC0415
 
-    import macros  # noqa: PLC0415
     import net  # noqa: PLC0415
 
     old_sd = torch.load(old_pth, map_location="cpu", weights_only=True)

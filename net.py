@@ -1,6 +1,7 @@
 """PyTorch dual-head ResNet and AlphaZero+score loss for Environmental Go."""
 
 from collections.abc import Mapping
+import os
 import re
 from typing import Any
 
@@ -10,8 +11,7 @@ from torch.nn import functional as nn_functional
 
 import macros
 
-# Keep VALID_ARCHES in sync with train_net.py and tools/train_loop.py.
-VALID_ARCHES: tuple[str, ...] = ("v1", "v2")
+VALID_ARCHES: tuple[str, ...] = macros.VALID_ARCHES
 _RES_BLOCK_RE = re.compile(r"res_blocks\.\d+\.conv1\.weight")
 
 
@@ -432,6 +432,59 @@ def infer_arch_spec(state_dict: Mapping[str, Any]) -> tuple[str, int, int]:
         )
     arch = "v2" if "out_block.p_board_conv.weight" in state_dict else "v1"
     return arch, num_filters, num_blocks
+
+
+def load_checkpoint(
+    pth_path: str | os.PathLike[str],
+    *,
+    arch: str | None = None,
+    channels: int | None = None,
+    num_blocks: int | None = None,
+    board_size: int = macros.BOARD_SIZE,
+    map_location: Any = "cpu",
+) -> tuple[nn.Module, tuple[str, int, int]]:
+    """Loads a weights-only ``.pth`` checkpoint into an eval-mode model.
+
+    Args:
+        pth_path: Path to a saved state-dict checkpoint.
+        arch: Optional architecture override (inferred when omitted).
+        channels: Optional filter width override (inferred when omitted).
+        num_blocks: Optional residual block count override (inferred when
+            omitted).
+        board_size: Square board side length passed to ``build_net``.
+        map_location: Device mapping passed to ``torch.load``.
+
+    Returns:
+        Tuple ``(model, (arch, channels, num_blocks))``.
+
+    Raises:
+        ValueError: If the checkpoint is not a mapping or fails spec checks.
+    """
+    state_dict = torch.load(
+        pth_path, map_location=map_location, weights_only=True
+    )
+    if not isinstance(state_dict, dict):
+        raise ValueError(
+            f"Expected a state-dict mapping in {pth_path}, "
+            f"got {type(state_dict).__name__}."
+        )
+    if arch is None or channels is None or num_blocks is None:
+        inferred_arch, inferred_channels, inferred_blocks = infer_arch_spec(
+            state_dict
+        )
+        resolved_arch = inferred_arch if arch is None else arch
+        resolved_channels = inferred_channels if channels is None else channels
+        resolved_blocks = inferred_blocks if num_blocks is None else num_blocks
+    else:
+        resolved_arch = arch
+        resolved_channels = channels
+        resolved_blocks = num_blocks
+    model = build_net(
+        resolved_arch, board_size, resolved_channels, resolved_blocks
+    )
+    model.load_state_dict(state_dict)
+    model.eval()
+    return model, (resolved_arch, resolved_channels, resolved_blocks)
 
 
 class AlphaLoss(nn.Module):

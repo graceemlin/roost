@@ -31,7 +31,6 @@ import json
 import os
 import pathlib
 import re
-import shutil
 import signal
 import subprocess
 import sys
@@ -41,6 +40,12 @@ import time
 from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+import macros  # noqa: E402
+from tools import common  # noqa: E402
+
 CKPT_DIR = REPO_ROOT / "checkpoints"
 STATE_TARBALL = "roost_state.tar.gz"
 # Replay shards kept in the tarball (matches MAX_KEPT_SHARDS).
@@ -134,18 +139,11 @@ def _reexport_pt_from_pth(
     pth_path: pathlib.Path, pt_path: pathlib.Path
 ) -> None:
     """Re-exports a TorchScript ``.pt`` from a weights-only ``.pth`` file."""
-    if str(REPO_ROOT) not in sys.path:
-        sys.path.insert(0, str(REPO_ROOT))
     import torch  # noqa: PLC0415
 
-    import macros  # noqa: PLC0415
     import net  # noqa: PLC0415
 
-    state_dict = torch.load(pth_path, map_location="cpu", weights_only=True)
-    arch, channels, num_blocks = net.infer_arch_spec(state_dict)
-    model = net.build_net(arch, macros.BOARD_SIZE, channels, num_blocks)
-    model.load_state_dict(state_dict)
-    model.eval()
+    model, _ = net.load_checkpoint(pth_path)
     pt_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_pt = pt_path.with_name(pt_path.name + ".tmp")
     try:
@@ -299,16 +297,7 @@ def _remaining_budget(
     return rem if rem > _MIN_BUDGET_HOURS else None
 
 
-def _atomic_copy(src: pathlib.Path, dst: pathlib.Path) -> None:
-    """Copies a file atomically via a sibling temporary file."""
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(dst.name + ".tmp")
-    try:
-        shutil.copy2(src, tmp)
-        tmp.replace(dst)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+_atomic_copy = common.atomic_copy
 
 
 def _resolve_ckpt(raw_path: str) -> pathlib.Path:
@@ -563,16 +552,7 @@ def mirror_latest(
     return copied
 
 
-# Keep companion .own.npy naming in sync with
-# generate_data.ownership_path_for and tools/train_loop.py.
-def _own_path_for(shard_path: pathlib.Path) -> pathlib.Path:
-    """Returns companion ``.own.npy`` path for ``shard_path``."""
-    if shard_path.name.endswith(".npy.tmp"):
-        stem = shard_path.name[: -len(".npy.tmp")]
-        return shard_path.with_name(f"{stem}.own.npy.tmp")
-    if shard_path.suffix == ".npy":
-        return shard_path.with_suffix(".own.npy")
-    return shard_path.with_name(f"{shard_path.name}.own.npy")
+_own_path_for = macros.ownership_path_for
 
 
 def _collect_kept_shards(

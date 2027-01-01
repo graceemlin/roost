@@ -53,12 +53,12 @@ python3 tools/eval_endgame.py --check --require-oracle --markdown
 
 ## Included Seeds and Headline Results
 
-Two pretrained checkpoints trained from scratch on Kaggle 2× T4 GPUs are included in [`seeds/`](seeds/):
+Two pretrained checkpoints trained from scratch on Kaggle 2× T4 GPUs live in [`seeds/`](seeds/) (see [Included Seed Checkpoints](docs/training.md#included-seed-checkpoints) for launch commands):
 
-| Seed | Arch | Self-Play Games | Elo (`v1 Gen 0` = 0) | Quick Launch |
-|---|---|---:|---:|---|
-| [`seeds/seed_gen0062.pth`](seeds/seed_gen0062.pth) | `v2 6×64` (466K) | `28,240` (6.1 h) | `+1,794` | `SEED_GEN=62 scripts/rent_setup.sh -- --with-ownership --amp --fp16` |
-| [`seeds/seed_gen0135.pth`](seeds/seed_gen0135.pth) | `v1 4×48` (192K) | `71,132` (10.5 h) | `+1,827` | `SEED_GEN=135 scripts/rent_setup.sh` |
+| Seed | Arch | Self-Play Games | Elo (`v1 Gen 0` = 0) |
+|---|---|---:|---:|
+| [`seeds/seed_gen0062.pth`](seeds/seed_gen0062.pth) | `v2 6×64` (466K) | `28,240` (6.1 h) | `+1,794` |
+| [`seeds/seed_gen0135.pth`](seeds/seed_gen0135.pth) | `v1 4×48` (192K) | `71,132` (10.5 h) | `+1,827` |
 
 * **Sample efficiency & throughput:** Fresh `NetV2 6×64` (with ownership targets, AMP, and FP16 self-play) averaged `5,516 games/hr` on 2× T4 and matched the `71,132`-game `v1 4×48` checkpoint within statistical noise (`43-1-52`, `-33` `[-102, +37]` across 96 paired games) in `2.5×` fewer games.
 * **Exact CGT verification:** All 5 canonical 9×9 endgame positions pass bit-for-bit C++ `roost_oracle` parity and exact analytical CGT walls and mast means to `0.00` (run in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)).

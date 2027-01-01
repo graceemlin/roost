@@ -36,7 +36,7 @@ This guide covers the manual 3-step training pipeline, the automated [`tools/tra
      --lambda-score 0.5
    ```
 
-   Pass `--checkpoint checkpoints/envgo_0.pth` to resume. Key optional flags: `--arch v2` (KataGo-style `NetV2` with global pooling, D4-equivariant policy head, and training-only ownership head), `--amp`, `--weight-decay`, `--max-grad-norm` (default `50.0`; `0` disables clipping), and `--export-onnx`. Convert any saved `.pth` checkpoint to `.onnx` with `python3 tools/export_onnx.py --pth checkpoints/envgo_0.pth`.
+   Defaults are `--arch v1 --channels 64 --num-blocks 5`. Pass `--checkpoint checkpoints/envgo_0.pth` to resume. Key optional flags: `--arch v2` (KataGo-style `NetV2` with global pooling, D4-equivariant policy head, and training-only ownership head), `--amp`, `--weight-decay`, `--max-grad-norm` (default `50.0`; `0` disables clipping), and `--export-onnx`. For `.pth` to `.onnx` conversion, see [Optional ONNX Runtime Backend](building_and_gtp.md#optional-onnx-runtime-backend).
 
 ---
 
@@ -57,7 +57,7 @@ python3 tools/train_loop.py --run-dir runs/gpu \
 | `--selfplay-procs` | Parallel `generate_data_pcr` processes to keep GPUs busy |
 | `--threads` | Self-play threads per process (must exceed `96` to fill batches of 96 without the 10 ms flush wait; rejected when `<= 96`) |
 | `--arch`, `--channels`, `--num-blocks` | Network spec (default `v1`, `48`, `4`); changing them on a resumed run warm-starts the new model and keeps `lr >= 2.5e-4` for 30 generations |
-| `--amp`, `--fp16`, `--weight-decay`, `--with-ownership` | Mixed-precision training, FP16 GPU self-play, L2 weight decay, and companion `.own.npy` ownership targets |
+| `--amp`, `--fp16`, `--weight-decay`, `--max-grad-norm`, `--with-ownership` | Mixed-precision training, FP16 GPU self-play, L2 weight decay, optional gradient L2 norm cap, and companion `.own.npy` ownership targets |
 | `--max-gens`, `--max-hours` | Stop budgets (`0` runs indefinitely) |
 | `--no-promote-envgo` | Skip updating `checkpoints/envgo_0.*` (useful for side runs) |
 

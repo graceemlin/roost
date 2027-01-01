@@ -42,10 +42,10 @@ C++ (`EncodeFeatures` in [`cpp/src/include/player/Evaluator.h`](../cpp/src/inclu
 
 Roost supports two residual network architectures in [`net.py`](../net.py):
 
-* **`Net` (`--arch v1`):** Standard dual-head ResNet (default `4×48`, 192K parameters).
+* **`Net` (`--arch v1`):** Standard dual-head ResNet (`tools/train_loop.py` defaults to `4×48`, 192K parameters; `train_net.py` defaults to `5×64`).
 * **`NetV2` (`--arch v2`):** KataGo-style ResNet with global pooling bias blocks, a D4-equivariant policy head, D4-invariant value and score heads, and a training-only ownership head (e.g. `6×64`, 466K parameters).
 
-Both architectures export as a 3-tuple via `torch.jit.script` (`.pt`) or ONNX (`tools/export_onnx.py`):
+Both architectures export as a 3-tuple using `torch.jit.script` (`.pt`) or ONNX (`tools/export_onnx.py`):
 
 * `policy_logits`: `[batch, 83]`
 * `win_value`: `[batch, 1]` (`tanh` in `[-1, 1]`, Black perspective)

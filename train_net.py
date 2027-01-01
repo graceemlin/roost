@@ -1012,7 +1012,11 @@ def _eval_val_batch(
     amp_dtype: Any | None,
     lambda_score: float,
 ) -> tuple[Any, Any, Any, Any]:
-    """Evaluates one validation mini-batch and returns component losses."""
+    """Evaluates one validation 4- or 5-tuple batch and returns losses.
+
+    Ignores optional ownership targets so ``val_total`` keeps ``v1`` and
+    ``v2`` runs directly comparable.
+    """
     state, policy_target, win_target, score_target = batch[:4]
     state = state.to(target_device)
     policy_target = policy_target.to(target_device)
@@ -1045,8 +1049,11 @@ def val(
 ) -> float:
     """Evaluates validation dual-head loss and optionally exports a checkpoint.
 
+    Accepts 4- or 5-tuple batches and omits ownership loss from ``val_total``
+    so ``v1`` and ``v2`` runs stay directly comparable.
+
     Args:
-        valset: Validation DataLoader yielding 4-tuples.
+        valset: Validation DataLoader yielding 4- or 5-tuples.
         model: Dual-head neural network returning
             ``(policy_logits, win_value, score_mean)``.
         loss_fn: ``AlphaLoss`` module.
@@ -1133,8 +1140,9 @@ def train(
     epoch, and writes ``.onnx`` when ``export_onnx`` is True.
 
     Args:
-        trainset: Training iterable yielding 4-tuples.
-        valset: Validation iterable yielding 4-tuples.
+        trainset: Training iterable yielding 4- or 5-tuples.
+        valset: Validation iterable yielding 4- or 5-tuples (``val()`` omits
+            ownership from ``val_total``).
         model: Dual-head neural network module to optimize.
         loss_fn: Combined policy/win/score loss module.
         optimizer: Optimizer updating model parameters.

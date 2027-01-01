@@ -12,7 +12,7 @@ Run the endgame verification suite with:
 python3 tools/eval_endgame.py --check --require-oracle --markdown
 ```
 
-Pass `--checkpoint <model.pth>` to [`tools/eval_endgame.py`](../tools/eval_endgame.py) to probe with a saved `.pth` network instead of the default heuristic. `roost test_strength` also accepts `--output-dir <dir>` and `--symmetry <none|random|average>`; [`tools/eval_elo.py`](../tools/eval_elo.py) passes `--output-dir` automatically to isolate temporary match SGFs.
+Pass `--checkpoint <model.pth>` to [`tools/eval_endgame.py`](../tools/eval_endgame.py) to probe with a saved `.pth` network instead of the default heuristic.
 
 Each benchmark position starts legally from an empty 9×9 board and matches C++ `roost_oracle` bit-for-bit on board, legal actions, exact score, and all 729 NN input floats. `probe_temp.sweep_thermograph` probes each position at step `0.5` with an exact memoized minimax solver on `game.Game` and with deterministic score-only MCTS (`PythonMctsProbeClient`, 160 playouts, generic area + stack-baseline leaf heuristic, no position-specific priors):
 
@@ -115,6 +115,8 @@ python3 tools/eval_elo.py --ladder --markdown \
     checkpoints/gpu_gen0050.pt checkpoints/gpu_gen0090.pt checkpoints/gpu_gen0135.pt \
   --metrics runs/gpu/metrics.jsonl --games 48 --threads 48 --playouts 50
 ```
+
+`roost test_strength` also accepts `--output-dir <dir>` and `--symmetry <none|random|average>`; [`tools/eval_elo.py`](../tools/eval_elo.py) passes `--output-dir` automatically to isolate temporary match SGFs.
 
 ---
 

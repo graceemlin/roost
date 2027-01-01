@@ -18,7 +18,7 @@ ctest --test-dir cpp/build-debug -R core_unit_tests --output-on-failure
 
 ### Full C++ Engine Build (With LibTorch)
 
-When LibTorch is installed, pass `-DCMAKE_PREFIX_PATH` to build the `roost` self-play/GTP executable and `nn_unit_tests`. For CPU-only LibTorch builds, also pass `-DCMAKE_CXX_FLAGS=-DUSE_CPU_ONLY` because `NNEvaluator.h` defaults to CUDA:
+When LibTorch is installed, pass `-DCMAKE_PREFIX_PATH` to build the `roost` self-play/GTP executable and `nn_unit_tests`. For CPU-only LibTorch builds, also pass `-DCMAKE_CXX_FLAGS=-DUSE_CPU_ONLY` because `NNEvaluator.h` prefers CUDA at run time:
 
 ```bash
 cmake -S cpp -B cpp/build-release -DCMAKE_BUILD_TYPE=Release \

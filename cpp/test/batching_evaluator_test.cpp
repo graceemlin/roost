@@ -27,6 +27,7 @@
 namespace {
 
 constexpr std::size_t kArea = static_cast<std::size_t>(game::kNumBoardPoints);
+constexpr std::chrono::seconds kWaitTimeout(30);
 
 // Builds a non-terminal state with one Black stone at point_idx (White to
 // move), so channel 1 has a unique 1.0f marker at point_idx.
@@ -101,6 +102,55 @@ testing::AssertionResult EvaluationMatchesTag(const Evaluator::Evaluation& eval,
   }
   return testing::AssertionSuccess();
 }
+
+class ScopedThread {
+ public:
+  ScopedThread() = default;
+  ScopedThread(const ScopedThread&) = delete;
+  ScopedThread& operator=(const ScopedThread&) = delete;
+  ScopedThread(ScopedThread&&) = delete;
+  ScopedThread& operator=(ScopedThread&&) = delete;
+  ~ScopedThread() { Join(); }
+
+  void Reset(std::thread thread) {
+    Join();
+    thread_ = std::move(thread);
+  }
+
+  void Join() {
+    if (thread_.joinable()) {
+      thread_.join();
+    }
+  }
+
+ private:
+  std::thread thread_;
+};
+
+class ScopedSignal {
+ public:
+  explicit ScopedSignal(std::promise<void>* promise) noexcept
+      : promise_(promise) {}
+  ScopedSignal(const ScopedSignal&) = delete;
+  ScopedSignal& operator=(const ScopedSignal&) = delete;
+  ScopedSignal(ScopedSignal&&) = delete;
+  ScopedSignal& operator=(ScopedSignal&&) = delete;
+  ~ScopedSignal() { Signal(); }
+
+  void Signal() noexcept {
+    if (promise_ == nullptr) {
+      return;
+    }
+    try {
+      promise_->set_value();
+    } catch (const std::future_error&) {
+    }
+    promise_ = nullptr;
+  }
+
+ private:
+  std::promise<void>* promise_ = nullptr;
+};
 
 TEST(BatchingEvaluatorTest, InvalidConstructorArgsThrow) {
   const BatchingEvaluator::ForwardFn valid_fn =
@@ -929,40 +979,239 @@ TEST(BatchingEvaluatorTest, CoalescesPartialBatchWhileForwardInFlight) {
       });
 
   Evaluator::Evaluation first_res({}, 0.0f);
-  std::thread first_worker(
-      [&eval, &first_res] { first_res = eval.Evaluate(MakeTaggedState(1)); });
-  first_entered.get_future().wait();
-
   std::vector<Evaluator::Evaluation> next_results(
       static_cast<std::size_t>(kNextArrivals), Evaluator::Evaluation({}, 0.0f));
-  std::array<std::thread, static_cast<std::size_t>(kNextArrivals)> next_workers;
+  ScopedThread first_worker;
+  std::array<ScopedThread, static_cast<std::size_t>(kNextArrivals)>
+      next_workers;
+  ScopedSignal release_guard(&allow_first_finish);
+
+  first_worker.Reset(std::thread(
+      [&eval, &first_res] { first_res = eval.Evaluate(MakeTaggedState(1)); }));
+  ASSERT_EQ(first_entered.get_future().wait_for(kWaitTimeout),
+            std::future_status::ready);
+
   for (int i = 0; i < kNextArrivals; ++i) {
-    next_workers[static_cast<std::size_t>(i)] =
+    next_workers[static_cast<std::size_t>(i)].Reset(
         std::thread([&eval, &next_results, i] {
           next_results[static_cast<std::size_t>(i)] =
               eval.Evaluate(MakeTaggedState(20 + i));
-        });
+        }));
   }
 
   // Wait until the leader (slot 0) and both followers (slots 1, 2) have joined
   // the single coalesced batch before releasing the in-flight forward pass.
+  bool coalesced = false;
   {
     std::unique_lock<std::mutex> lock(hook_mtx);
-    hook_cv.wait(lock, [&followers_in_next] {
+    coalesced = hook_cv.wait_for(lock, kWaitTimeout, [&followers_in_next] {
       return followers_in_next == kNextArrivals - 1;
     });
   }
-  allow_first_finish.set_value();
+  release_guard.Signal();
 
-  first_worker.join();
-  for (std::thread& worker : next_workers) {
-    worker.join();
+  first_worker.Join();
+  for (ScopedThread& worker : next_workers) {
+    worker.Join();
   }
+  ASSERT_TRUE(coalesced);
 
   EXPECT_EQ(call_count.load(), 2);
   const std::vector<int> expected_sizes = {1, kNextArrivals};
   EXPECT_EQ(observed_sizes, expected_sizes);
   EXPECT_TRUE(EvaluationMatchesTag(first_res, 1));
+  for (int i = 0; i < kNextArrivals; ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_TRUE(EvaluationMatchesTag(next_results[static_cast<std::size_t>(i)],
+                                     20 + i));
+  }
+}
+
+TEST(BatchingEvaluatorTest, PartialBatchRecoversAfterForwardException) {
+  constexpr int kMaxBatchSize = 4;
+  constexpr int kPartialThreads = 2;
+  std::atomic<int> call_count{0};
+  std::vector<int> observed_sizes;
+  std::mutex wait_mtx;
+  std::condition_variable wait_cv;
+  int followers = 0;
+  bool all_waits_ok = true;
+
+  BatchingEvaluator eval(
+      [&call_count, &observed_sizes](
+          float* input, int batch_size,
+          std::vector<Evaluator::Evaluation>* outputs) {
+        const int idx = call_count.fetch_add(1);
+        observed_sizes.push_back(batch_size);
+        if (idx == 0) {
+          throw std::runtime_error("partial forward failure");
+        }
+        FillTaggedOutputs(input, batch_size, outputs);
+      },
+      kMaxBatchSize, std::chrono::hours(1),
+      [&wait_mtx, &wait_cv, &followers, &all_waits_ok](
+          std::condition_variable& /*cv*/, std::unique_lock<std::mutex>& lock,
+          std::chrono::nanoseconds /*timeout*/,
+          const std::function<bool()>& pred) {
+        lock.unlock();
+        {
+          std::unique_lock<std::mutex> wait_lock(wait_mtx);
+          const bool ok = wait_cv.wait_for(
+              wait_lock, kWaitTimeout,
+              [&followers] { return followers == kPartialThreads - 1; });
+          all_waits_ok = all_waits_ok && ok;
+          followers = 0;
+        }
+        lock.lock();
+        return pred();
+      },
+      [&wait_mtx, &wait_cv, &followers](int /*slot*/) {
+        {
+          const std::lock_guard<std::mutex> wait_lock(wait_mtx);
+          ++followers;
+        }
+        wait_cv.notify_all();
+      });
+
+  std::atomic<int> caught_count{0};
+  std::array<ScopedThread, static_cast<std::size_t>(kPartialThreads)>
+      failing_workers;
+  for (int i = 0; i < kPartialThreads; ++i) {
+    failing_workers[static_cast<std::size_t>(i)].Reset(
+        std::thread([&eval, &caught_count, i] {
+          try {
+            (void)eval.Evaluate(MakeTaggedState(i));
+          } catch (const std::runtime_error& err) {
+            if (std::string(err.what()) == "partial forward failure") {
+              caught_count.fetch_add(1);
+            }
+          }
+        }));
+  }
+  for (ScopedThread& worker : failing_workers) {
+    worker.Join();
+  }
+  EXPECT_EQ(caught_count.load(), kPartialThreads);
+
+  // A later partial batch runs without a full batch after the failure clears.
+  std::vector<Evaluator::Evaluation> recovered(
+      static_cast<std::size_t>(kPartialThreads),
+      Evaluator::Evaluation({}, 0.0f));
+  std::array<ScopedThread, static_cast<std::size_t>(kPartialThreads)>
+      ok_workers;
+  for (int i = 0; i < kPartialThreads; ++i) {
+    ok_workers[static_cast<std::size_t>(i)].Reset(
+        std::thread([&eval, &recovered, i] {
+          recovered[static_cast<std::size_t>(i)] =
+              eval.Evaluate(MakeTaggedState(50 + i));
+        }));
+  }
+  for (ScopedThread& worker : ok_workers) {
+    worker.Join();
+  }
+
+  EXPECT_TRUE(all_waits_ok);
+  EXPECT_EQ(call_count.load(), 2);
+  const std::vector<int> expected_sizes = {kPartialThreads, kPartialThreads};
+  EXPECT_EQ(observed_sizes, expected_sizes);
+  for (int i = 0; i < kPartialThreads; ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_TRUE(
+        EvaluationMatchesTag(recovered[static_cast<std::size_t>(i)], 50 + i));
+  }
+}
+
+TEST(BatchingEvaluatorTest, CoalescesPartialBatchWhileFeaturesBatchInFlight) {
+  constexpr int kMaxBatchSize = 8;
+  constexpr int kBatchCount = 2;
+  constexpr int kNextArrivals = 3;
+  std::vector<float> flat_features(
+      static_cast<std::size_t>(kBatchCount) * kFeatureSize, 0.0f);
+  for (int i = 0; i < kBatchCount; ++i) {
+    EncodeFeatures(
+        MakeTaggedState(1 + i),
+        flat_features.data() + static_cast<std::size_t>(i) * kFeatureSize);
+  }
+
+  std::atomic<int> call_count{0};
+  std::vector<int> observed_sizes;
+  std::promise<void> first_entered;
+  std::promise<void> allow_first_finish;
+  const std::shared_future<void> release_first =
+      allow_first_finish.get_future().share();
+
+  std::mutex hook_mtx;
+  std::condition_variable hook_cv;
+  int followers_in_next = 0;
+
+  BatchingEvaluator eval(
+      [&call_count, &observed_sizes, &first_entered, &release_first](
+          float* input, int batch_size,
+          std::vector<Evaluator::Evaluation>* outputs) {
+        const int idx = call_count.fetch_add(1);
+        observed_sizes.push_back(batch_size);
+        if (idx == 0) {
+          first_entered.set_value();
+          release_first.wait();
+        }
+        FillTaggedOutputs(input, batch_size, outputs);
+      },
+      kMaxBatchSize, std::chrono::milliseconds(0), nullptr,
+      [&hook_mtx, &hook_cv, &followers_in_next](int slot) {
+        EXPECT_GT(slot, 0);
+        {
+          const std::lock_guard<std::mutex> lock(hook_mtx);
+          ++followers_in_next;
+        }
+        hook_cv.notify_all();
+      });
+
+  std::vector<Evaluator::Evaluation> batch_results;
+  std::vector<Evaluator::Evaluation> next_results(
+      static_cast<std::size_t>(kNextArrivals), Evaluator::Evaluation({}, 0.0f));
+  ScopedThread batch_worker;
+  std::array<ScopedThread, static_cast<std::size_t>(kNextArrivals)>
+      next_workers;
+  ScopedSignal release_guard(&allow_first_finish);
+
+  batch_worker.Reset(std::thread([&eval, &flat_features, &batch_results] {
+    batch_results = eval.EvaluateFeaturesBatch(flat_features, kBatchCount);
+  }));
+  ASSERT_EQ(first_entered.get_future().wait_for(kWaitTimeout),
+            std::future_status::ready);
+
+  for (int i = 0; i < kNextArrivals; ++i) {
+    next_workers[static_cast<std::size_t>(i)].Reset(
+        std::thread([&eval, &next_results, i] {
+          next_results[static_cast<std::size_t>(i)] =
+              eval.Evaluate(MakeTaggedState(20 + i));
+        }));
+  }
+
+  bool coalesced = false;
+  {
+    std::unique_lock<std::mutex> lock(hook_mtx);
+    coalesced = hook_cv.wait_for(lock, kWaitTimeout, [&followers_in_next] {
+      return followers_in_next == kNextArrivals - 1;
+    });
+  }
+  release_guard.Signal();
+
+  batch_worker.Join();
+  for (ScopedThread& worker : next_workers) {
+    worker.Join();
+  }
+  ASSERT_TRUE(coalesced);
+
+  EXPECT_EQ(call_count.load(), 2);
+  const std::vector<int> expected_sizes = {kBatchCount, kNextArrivals};
+  EXPECT_EQ(observed_sizes, expected_sizes);
+  ASSERT_EQ(batch_results.size(), static_cast<std::size_t>(kBatchCount));
+  for (int i = 0; i < kBatchCount; ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_TRUE(EvaluationMatchesTag(batch_results[static_cast<std::size_t>(i)],
+                                     1 + i));
+  }
   for (int i = 0; i < kNextArrivals; ++i) {
     SCOPED_TRACE(i);
     EXPECT_TRUE(EvaluationMatchesTag(next_results[static_cast<std::size_t>(i)],

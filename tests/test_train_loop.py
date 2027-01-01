@@ -1401,3 +1401,16 @@ def test_save_checkpoint_pair_cleans_temp_files_on_failure(
     assert out_pth.read_bytes() == b"old-pth"
     assert out_pt.read_bytes() == b"old-pt"
     assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_build_replay_window_sorts_shards_by_integer_generation(
+    tmp_path: pathlib.Path,
+) -> None:
+    cfg = _cfg(tmp_path / "run")
+    cfg.shards_dir.mkdir(parents=True)
+    for name in ("gen_9999.npy", "gen_09999.npy", "gen_10000.npy"):
+        (cfg.shards_dir / name).write_bytes(b"s")
+
+    count, _ = train_loop.build_replay_window(cfg, window_gens=1)
+    assert count == 1
+    assert [p.name for p in cfg.window_dir.iterdir()] == ["gen_10000.npy"]

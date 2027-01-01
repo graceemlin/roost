@@ -1142,3 +1142,16 @@ def test_reexport_pt_from_pth_cleans_temp_file_on_failure(
         kaggle_session._reexport_pt_from_pth(pth_path, pt_path)
     assert pt_path.read_bytes() == b"old-pt"
     assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_collect_kept_shards_sorts_by_integer_generation(
+    tmp_path: pathlib.Path,
+) -> None:
+    run_dir = tmp_path / "run"
+    shards_dir = run_dir / "shards"
+    shards_dir.mkdir(parents=True)
+    for name in ("gen_9999.npy", "gen_09999.npy", "gen_10000.npy"):
+        (shards_dir / name).write_bytes(b"s")
+
+    kept = kaggle_session._collect_kept_shards(run_dir, keep_shards=2)
+    assert [p.name for p in kept] == ["gen_9999.npy", "gen_10000.npy"]

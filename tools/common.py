@@ -28,6 +28,14 @@ def shard_gen(path: str | os.PathLike[str]) -> int | None:
     return int(match.group(1)) if match else None
 
 
+def shard_sort_key(path: pathlib.Path) -> tuple[int, int, str]:
+    """Returns a sort key ordering ``gen_N.npy`` shards by integer ``N``."""
+    gen = shard_gen(path)
+    if gen is None:
+        return (1, 0, path.name)
+    return (0, gen, path.name)
+
+
 def save_checkpoint_pair(
     torch_mod: Any,
     model: Any,

@@ -787,9 +787,12 @@ def build_replay_window(
     cfg.window_dir.mkdir(parents=True, exist_ok=True)
 
     shards = sorted(
-        p
-        for p in cfg.shards_dir.glob("gen_*.npy")
-        if not p.name.endswith(".own.npy")
+        (
+            p
+            for p in cfg.shards_dir.glob("gen_*.npy")
+            if not p.name.endswith(".own.npy")
+        ),
+        key=common.shard_sort_key,
     )
     if len(shards) > MAX_KEPT_SHARDS:
         for stale in shards[:-MAX_KEPT_SHARDS]:

@@ -560,9 +560,12 @@ def _collect_kept_shards(
 ) -> list[pathlib.Path]:
     """Returns the newest ``keep_shards`` primary shards and ``.own.npy``."""
     primary = sorted(
-        p
-        for p in (run_dir / "shards").glob("gen_*.npy")
-        if not p.name.endswith(".own.npy")
+        (
+            p
+            for p in (run_dir / "shards").glob("gen_*.npy")
+            if not p.name.endswith(".own.npy")
+        ),
+        key=common.shard_sort_key,
     )[-keep_shards:]
     collected: list[pathlib.Path] = []
     for shard in primary:

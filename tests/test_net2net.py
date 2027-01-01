@@ -1,21 +1,13 @@
 """Unit tests for Net2Net function-preserving ResNet expansion."""
 
-import importlib.util
 import pathlib
-import sys
 
 import pytest
 
 import macros
+from tests import helpers
 
-_SPEC = importlib.util.spec_from_file_location(
-    "train_loop",
-    pathlib.Path(__file__).resolve().parents[1] / "tools" / "train_loop.py",
-)
-assert _SPEC is not None and _SPEC.loader is not None
-train_loop = importlib.util.module_from_spec(_SPEC)
-sys.modules["train_loop"] = train_loop
-_SPEC.loader.exec_module(train_loop)
+train_loop = helpers.load_tool_module("train_loop")
 
 
 @pytest.mark.parametrize(
@@ -38,13 +30,7 @@ def test_net2net_expansion_preserves_step0_outputs_and_trains(
     old_model = net_mod.Net(macros.BOARD_SIZE, num_filters=48, num_blocks=4)
     # Randomize all BatchNorm parameters and running stats so missing copies
     # cannot hide behind default 1/0 values.
-    with torch.no_grad():
-        for mod in old_model.modules():
-            if isinstance(mod, torch.nn.BatchNorm2d):
-                mod.weight.uniform_(0.5, 1.5)
-                mod.bias.uniform_(-0.5, 0.5)
-                mod.running_mean.uniform_(-1.0, 1.0)
-                mod.running_var.uniform_(0.5, 2.0)
+    helpers.randomize_batch_norm(torch, old_model)
     old_model.eval()
 
     old_pth = tmp_path / "old_4x48.pth"

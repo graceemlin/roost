@@ -8,17 +8,8 @@ import pytest
 
 import generate_data
 import macros
+from tests import helpers
 import train_net
-
-
-def _randomize_bn(torch_mod: Any, model: Any) -> None:
-    with torch_mod.no_grad():
-        for mod in model.modules():
-            if isinstance(mod, torch_mod.nn.BatchNorm2d):
-                mod.weight.uniform_(0.5, 1.5)
-                mod.bias.uniform_(-0.5, 0.5)
-                mod.running_mean.uniform_(-1.0, 1.0)
-                mod.running_var.uniform_(0.5, 2.0)
 
 
 def _apply_d4_spatial(torch_mod: Any, tensor: Any, sym_idx: int) -> Any:
@@ -80,8 +71,8 @@ def test_out_block_v2_and_gpool_strict_d4_symmetry() -> None:
     torch_mod.manual_seed(11)
     out_block = net_mod.OutBlockV2(macros.BOARD_SIZE, num_filters=16)
     gpool = net_mod.GlobalPoolBiasBlock(num_filters=16, gpool_channels=8)
-    _randomize_bn(torch_mod, out_block)
-    _randomize_bn(torch_mod, gpool)
+    helpers.randomize_batch_norm(torch_mod, out_block)
+    helpers.randomize_batch_norm(torch_mod, gpool)
     out_block.eval()
     gpool.eval()
 
@@ -140,7 +131,7 @@ def test_net_v2_torchscript_save_trace_parity(
 
     torch_mod.manual_seed(29)
     model = net_mod.NetV2(macros.BOARD_SIZE, num_filters=16, num_blocks=3)
-    _randomize_bn(torch_mod, model)
+    helpers.randomize_batch_norm(torch_mod, model)
     model.eval()
 
     prefix = str(tmp_path / "net_v2_")
@@ -174,7 +165,7 @@ def test_net_v2_onnx_dynamic_batch_parity(
 
     torch_mod.manual_seed(29)
     model = net_mod.NetV2(macros.BOARD_SIZE, num_filters=16, num_blocks=3)
-    _randomize_bn(torch_mod, model)
+    helpers.randomize_batch_norm(torch_mod, model)
     model.eval()
 
     onnx_path = str(tmp_path / "net_v2.onnx")

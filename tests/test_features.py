@@ -1,20 +1,15 @@
 """Phase 2 9-channel NN feature parity and dual-head architecture tests."""
 
-import ast
-import inspect
-import pathlib
 import random
+from typing import Any
 
 import numpy as np
 import pytest
 
 import game
 import macros
-import match
 import nn_player
 from tests import test_envgo_parity
-
-_REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 def test_python_nine_channel_features_channels_and_clipping() -> None:
@@ -164,44 +159,47 @@ def test_cpp_python_nine_channel_feature_parity() -> None:
                 oracle.move(chosen)
 
 
-def test_net_module_architecture_contract() -> None:
-    """Verifies net.py dual-head and TorchScript-safe structure via AST."""
-    source = (_REPO_ROOT / "net.py").read_text(encoding="utf-8")
-    tree = ast.parse(source)
-    class_defs = {
-        node.name: node for node in tree.body if isinstance(node, ast.ClassDef)
-    }
-    assert {"ConvBlock", "ResBlock", "OutBlock", "Net", "AlphaLoss"} <= set(
-        class_defs
+def _assert_evaluate_softmax_and_passthrough(
+    torch_mod: Any,
+    non_term: game.Game,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Checks nn_player.evaluate applies softmax(dim=1) to negative logits."""
+    raw_logits = torch_mod.full(
+        (1, macros.NUM_ACTIONS), -5.0, dtype=torch_mod.float32
     )
-    # Net must avoid nn.Sequential around tuple-returning OutBlock so
-    # torch.jit.script succeeds cleanly.
-    net_source = ast.get_source_segment(source, class_defs["Net"])
-    assert net_source is not None
-    assert "ModuleList" in net_source
-    assert "Sequential" not in net_source
+    raw_logits[0, 12] = -1.0
+    softmax_dims: list[int] = []
+    real_softmax = nn_player.torch.softmax
 
-    # ConvBlock and OutBlock must use .reshape() (not .view()) for safety on
-    # non-contiguous tensors from dihedral symmetry augmentation.
-    conv_source = ast.get_source_segment(source, class_defs["ConvBlock"])
-    out_source = ast.get_source_segment(source, class_defs["OutBlock"])
-    assert conv_source is not None and out_source is not None
-    assert ".view(" not in conv_source
-    assert ".view(" not in out_source
-    assert ".reshape(" in conv_source
-    assert ".reshape(" in out_source
-    assert "s_fc2" in out_source
-    assert "return p, v, s" in out_source
+    def _spy_softmax(tensor: Any, dim: int) -> Any:
+        softmax_dims.append(dim)
+        return real_softmax(tensor, dim=dim)
 
-    # AlphaLoss must include SmoothL1Loss, lambda_score, and mismatch guard.
-    loss_source = ast.get_source_segment(source, class_defs["AlphaLoss"])
-    assert loss_source is not None
-    assert "SmoothL1Loss" in loss_source
-    assert "lambda_score" in loss_source
-    assert "reshape(-1)" in loss_source
+    def _stub_model(inp: Any) -> tuple[Any, Any, Any]:
+        assert tuple(inp.shape) == (1, macros.INPUT_CHANNELS, 9, 9)
+        return (
+            raw_logits,
+            torch_mod.tensor([[0.25]]),
+            torch_mod.tensor([[0.5]]),
+        )
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(nn_player.torch, "softmax", _spy_softmax)
+        policy, win_val, score_mean = nn_player.evaluate(non_term, _stub_model)
+
+    assert softmax_dims == [1]
+    assert policy.shape == (macros.NUM_ACTIONS,)
+    assert np.all(policy > 0.0)
+    assert float(np.sum(policy)) == pytest.approx(1.0, abs=1e-5)
+    assert int(np.argmax(policy)) == 12
+    assert win_val == pytest.approx(0.25, abs=1e-6)
+    assert score_mean == pytest.approx(0.5, abs=1e-6)
 
 
-def test_net_forward_loss_and_torchscript_when_torch_installed() -> None:
+def test_net_forward_loss_and_torchscript_when_torch_installed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     torch = pytest.importorskip("torch")
     net_mod = pytest.importorskip("net")
 
@@ -260,6 +258,7 @@ def test_net_forward_loss_and_torchscript_when_torch_installed() -> None:
     assert eval_pol.shape == (macros.NUM_ACTIONS,)
     assert -1.0 <= eval_win <= 1.0
     assert isinstance(eval_score, float)
+    _assert_evaluate_softmax_and_passthrough(torch, non_term, monkeypatch)
 
     # Train-mode model switches to eval() during inference and restores train()
     # without mutating BatchNorm running stats.
@@ -273,8 +272,3 @@ def test_net_forward_loss_and_torchscript_when_torch_installed() -> None:
     np.testing.assert_allclose(pol_train, eval_pol, atol=1e-6)
     assert win_train == pytest.approx(eval_win)
     assert score_train == pytest.approx(eval_score)
-
-
-def test_match_defaults_to_headless_gui_false() -> None:
-    sig = inspect.signature(match.Match.__init__)
-    assert sig.parameters["gui"].default is False

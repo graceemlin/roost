@@ -1,6 +1,5 @@
 """Unit tests for tools/kaggle_session.py restore safety and exit codes."""
 
-import importlib.util
 import io
 import json
 import pathlib
@@ -11,14 +10,9 @@ from typing import Any
 
 import pytest
 
-_SPEC = importlib.util.spec_from_file_location(
-    "kaggle_session",
-    pathlib.Path(__file__).resolve().parents[1] / "tools" / "kaggle_session.py",
-)
-assert _SPEC is not None and _SPEC.loader is not None
-kaggle_session = importlib.util.module_from_spec(_SPEC)
-sys.modules["kaggle_session"] = kaggle_session
-_SPEC.loader.exec_module(kaggle_session)
+from tests import helpers
+
+kaggle_session: Any = helpers.load_tool_module("kaggle_session")
 
 
 def _add_bytes(tar: tarfile.TarFile, name: str, data: bytes) -> None:
@@ -328,7 +322,7 @@ def test_warm_start_trainer_start_triggers_immediate_package(
     assert sig is None
     assert not (out_dir / kaggle_session.STATE_TARBALL).exists()
 
-    _write_live_state(repo, run_dir, "gpu", gen=135, suffix="_b6c64")
+    _write_live_state(repo, run_dir, "gpu", gen=135, suffix="_v2_b6c64")
     sig, _ = kaggle_session._maybe_checkpoint_line(
         line="[2026-12-25] Starting trainer at gen 135 (6x64)",
         run_dir=run_dir,
@@ -340,9 +334,14 @@ def test_warm_start_trainer_start_triggers_immediate_package(
         package_interval_mins=45.0,
     )
     assert sig is not None
-    assert sig[1].endswith("gpu_gen0135_b6c64.pth")
-    assert (out_dir / kaggle_session.STATE_TARBALL).exists()
-    assert (out_dir / "gpu_latest.pth").read_bytes() == b"pth-135_b6c64"
+    assert sig[1].endswith("gpu_gen0135_v2_b6c64.pth")
+    tarball = out_dir / kaggle_session.STATE_TARBALL
+    assert tarball.exists()
+    assert (out_dir / "gpu_latest.pth").read_bytes() == b"pth-135_v2_b6c64"
+    with tarfile.open(tarball, "r:gz") as tf:
+        names = set(tf.getnames())
+    assert "checkpoints/gpu_gen0135_v2_b6c64.pth" in names
+    assert "checkpoints/gpu_gen0135_v2_b6c64.pt" in names
 
 
 def test_main_subtracts_restore_time_and_skips_if_exhausted(
@@ -745,43 +744,6 @@ def test_reexport_pt_from_pth_supports_v1_and_v2(
         assert torch_mod.allclose(eager_t, jit_t, atol=1e-5)
 
 
-def test_v1_to_v2_warm_start_triggers_immediate_package(
-    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    repo = tmp_path / "repo"
-    run_dir = repo / "runs" / "gpu"
-    out_dir = tmp_path / "out"
-    monkeypatch.setattr(kaggle_session, "REPO_ROOT", repo)
-    monkeypatch.setattr(kaggle_session, "CKPT_DIR", repo / "checkpoints")
-
-    _write_live_state(repo, run_dir, "gpu", gen=135, suffix="_b6c64")
-    initial_sig = kaggle_session._state_signature(run_dir)
-    assert initial_sig is not None
-
-    _write_live_state(repo, run_dir, "gpu", gen=135, suffix="_v2_b6c64")
-    sig, _ = kaggle_session._maybe_checkpoint_line(
-        line=(
-            "[2026-12-26] Starting trainer at gen 135 (6x64, total_games=13500)"
-        ),
-        run_dir=run_dir,
-        prefix="gpu",
-        out_dir=out_dir,
-        initial_sig=initial_sig,
-        last_packaged_sig=None,
-        last_package_time=0.0,
-        package_interval_mins=45.0,
-    )
-    assert sig is not None
-    assert sig[1].endswith("gpu_gen0135_v2_b6c64.pth")
-    tarball = out_dir / kaggle_session.STATE_TARBALL
-    assert tarball.exists()
-    assert (out_dir / "gpu_latest.pth").read_bytes() == b"pth-135_v2_b6c64"
-    with tarfile.open(tarball, "r:gz") as tf:
-        names = set(tf.getnames())
-    assert "checkpoints/gpu_gen0135_v2_b6c64.pth" in names
-    assert "checkpoints/gpu_gen0135_v2_b6c64.pt" in names
-
-
 def test_package_skips_temporary_checkpoint_suffixes(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -978,8 +940,6 @@ def test_hard_stop_skips_when_done_event_set(
 ) -> None:
     # Fails without the done_event guard because _hard_stop still signals.
     import threading  # noqa: PLC0415
-    import types  # noqa: PLC0415
-    from typing import Any  # noqa: PLC0415
 
     callbacks: list[Any] = []
 
@@ -1022,7 +982,6 @@ def test_train_sets_done_event_immediately_after_wait(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import threading  # noqa: PLC0415
-    from typing import Any  # noqa: PLC0415
 
     repo = tmp_path / "repo"
     run_dir = repo / "runs" / "gpu"

@@ -87,6 +87,9 @@ def test_ownership_path_for_handles_npy_and_tmp() -> None:
     assert generate_data.ownership_path_for(
         pathlib.Path("/tmp/gen_0001.npy.tmp")
     ) == pathlib.Path("/tmp/gen_0001.own.npy.tmp")
+    assert generate_data.ownership_path_for("custom_shard") == pathlib.Path(
+        "custom_shard.own.npy"
+    )
 
 
 def test_read_from_sgf_with_ownership_alignment_and_resign(

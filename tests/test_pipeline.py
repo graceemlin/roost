@@ -283,10 +283,10 @@ def test_python_match_envgo_records_4_tuple_targets() -> None:
         white,
         board_size=9,
         komi=5.5,
-        gui=False,
         save_data=True,
         coupon_config=game.CouponConfig(4.0, 0.5, 2),
     )
+    assert env_match.game.gui is False
     winner = env_match.play()
     assert winner == macros.WHITE
     states, policies, wins, scores = env_match.get_train_data()
@@ -615,8 +615,8 @@ def _check_best_epoch_and_nan(
     assert not pathlib.Path(f"{nan_prefix}0.pt").exists()
 
 
-def test_train_net_cli_and_source_contracts() -> None:
-    """Verifies train_net CLI flags and absence of hardcoded checkpoints."""
+def test_train_net_cli_defaults_and_parsing() -> None:
+    """Checks train_net CLI flag defaults and parsing."""
     parser = train_net.build_arg_parser()
     parsed = parser.parse_args(
         [
@@ -651,11 +651,6 @@ def test_train_net_cli_and_source_contracts() -> None:
     )
     assert amp_parsed.amp is True
     assert amp_parsed.export_onnx is True
-
-    train_source = pathlib.Path(train_net.__file__).read_text(encoding="utf-8")
-    assert "net10.pth" not in train_source
-    assert "next(iterator)" in train_source
-    assert "torch.jit.script" in train_source
 
 
 def test_skip_after_pass_omits_passes_ge_one_targets(

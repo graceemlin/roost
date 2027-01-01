@@ -1,19 +1,12 @@
 """Unit tests for the exact 9x9 endgame thermograph eval script."""
 
-import importlib.util
 import pathlib
-import sys
 
 import pytest
 
-_SPEC = importlib.util.spec_from_file_location(
-    "eval_endgame",
-    pathlib.Path(__file__).resolve().parents[1] / "tools" / "eval_endgame.py",
-)
-assert _SPEC is not None and _SPEC.loader is not None
-eval_endgame = importlib.util.module_from_spec(_SPEC)
-sys.modules["eval_endgame"] = eval_endgame
-_SPEC.loader.exec_module(eval_endgame)
+from tests import helpers
+
+eval_endgame = helpers.load_tool_module("eval_endgame")
 
 
 def test_endgame_suite_builders_and_exact_probes() -> None:

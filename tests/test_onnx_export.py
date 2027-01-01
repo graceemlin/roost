@@ -1,44 +1,32 @@
 """Tests for ONNX model export and eager/TorchScript/ORT parity."""
 
-import importlib.util
 import pathlib
-import sys
 from typing import Any
 
 import numpy as np
 import pytest
 
 import macros
+from tests import helpers
 import train_net
 
-_EXPORT_SPEC = importlib.util.spec_from_file_location(
-    "export_onnx",
-    pathlib.Path(__file__).resolve().parents[1] / "tools" / "export_onnx.py",
-)
-assert _EXPORT_SPEC is not None and _EXPORT_SPEC.loader is not None
-export_onnx = importlib.util.module_from_spec(_EXPORT_SPEC)
-sys.modules["export_onnx"] = export_onnx
-_EXPORT_SPEC.loader.exec_module(export_onnx)
+export_onnx: Any = helpers.load_tool_module("export_onnx")
 
 
 def _make_randomized_net(
-    torch_mod: Any, net_mod: Any, num_filters: int, num_blocks: int
+    torch_mod: Any,
+    net_mod: Any,
+    num_filters: int,
+    num_blocks: int,
+    *,
+    arch: str = "v1",
+    seed: int = 23,
 ) -> Any:
-    torch_mod.manual_seed(23)
-    model = net_mod.Net(
-        board_size=macros.BOARD_SIZE,
-        num_filters=num_filters,
-        num_blocks=num_blocks,
-    )
+    torch_mod.manual_seed(seed)
+    model = net_mod.build_net(arch, macros.BOARD_SIZE, num_filters, num_blocks)
     # Randomize BatchNorm parameters and running stats so eval-mode parity
     # checks non-trivial scaling and shifting.
-    with torch_mod.no_grad():
-        for mod in model.modules():
-            if isinstance(mod, torch_mod.nn.BatchNorm2d):
-                mod.weight.uniform_(0.5, 1.5)
-                mod.bias.uniform_(-0.5, 0.5)
-                mod.running_mean.uniform_(-1.0, 1.0)
-                mod.running_var.uniform_(0.5, 2.0)
+    helpers.randomize_batch_norm(torch_mod, model)
     return model
 
 
@@ -196,8 +184,26 @@ def test_start_train_fails_fast_when_onnx_missing(
         train_net.start_train(config)
 
 
+@pytest.mark.parametrize(
+    ("arch", "seed", "rng_seed", "explicit_rel", "extra_flags"),
+    [
+        (
+            "v1",
+            23,
+            202,
+            "custom/explicit.onnx",
+            ["--channels", "12", "--num-blocks", "3", "--opset", "17"],
+        ),
+        ("v2", 31, 303, "explicit_v2.onnx", ["--arch", "v2"]),
+    ],
+)
 def test_export_onnx_cli_infers_arch_and_matches_ort(
     tmp_path: pathlib.Path,
+    arch: str,
+    seed: int,
+    rng_seed: int,
+    explicit_rel: str,
+    extra_flags: list[str],
 ) -> None:
     torch_mod = pytest.importorskip("torch")
     net_mod = pytest.importorskip("net")
@@ -210,22 +216,22 @@ def test_export_onnx_cli_infers_arch_and_matches_ort(
         export_onnx.export_checkpoint(tmp_path / "missing.pth")
 
     model = _make_randomized_net(
-        torch_mod, net_mod, num_filters=12, num_blocks=3
+        torch_mod, net_mod, num_filters=12, num_blocks=3, arch=arch, seed=seed
     )
     model.eval()
-    assert net_mod.infer_arch_spec(model.state_dict()) == ("v1", 12, 3)
-    pth_path = tmp_path / "ckpt_b3c12.pth"
+    assert net_mod.infer_arch_spec(model.state_dict()) == (arch, 12, 3)
+    pth_path = tmp_path / f"ckpt_{arch}_b3c12.pth"
     torch_mod.save(model.state_dict(), pth_path)
 
     export_onnx.main(["--pth", str(pth_path)])
-    default_out = tmp_path / "ckpt_b3c12.onnx"
+    default_out = tmp_path / f"ckpt_{arch}_b3c12.onnx"
     assert default_out.exists()
     onnx.checker.check_model(onnx.load(str(default_out)))
 
     session = ort.InferenceSession(
         str(default_out), providers=["CPUExecutionProvider"]
     )
-    rng = np.random.default_rng(202)
+    rng = np.random.default_rng(rng_seed)
     for batch_size in (1, 5):
         x_np = rng.standard_normal(
             (
@@ -242,67 +248,8 @@ def test_export_onnx_cli_infers_arch_and_matches_ort(
         for eager_arr, ort_arr in zip(eager_out, ort_out, strict=True):
             np.testing.assert_allclose(ort_arr, eager_arr, rtol=1e-4, atol=1e-4)
 
-    custom_out = tmp_path / "custom" / "explicit.onnx"
+    explicit_out = tmp_path / explicit_rel
     export_onnx.main(
-        [
-            "--pth",
-            str(pth_path),
-            "--out",
-            str(custom_out),
-            "--channels",
-            "12",
-            "--num-blocks",
-            "3",
-            "--opset",
-            "17",
-        ]
-    )
-    assert custom_out.exists()
-
-
-def test_export_onnx_cli_infers_and_exports_net_v2(
-    tmp_path: pathlib.Path,
-) -> None:
-    torch_mod = pytest.importorskip("torch")
-    net_mod = pytest.importorskip("net")
-    onnx = pytest.importorskip("onnx")
-    ort = pytest.importorskip("onnxruntime")
-
-    torch_mod.manual_seed(31)
-    model = net_mod.build_net("v2", macros.BOARD_SIZE, 12, 3)
-    with torch_mod.no_grad():
-        for mod in model.modules():
-            if isinstance(mod, torch_mod.nn.BatchNorm2d):
-                mod.weight.uniform_(0.5, 1.5)
-                mod.bias.uniform_(-0.5, 0.5)
-                mod.running_mean.uniform_(-1.0, 1.0)
-                mod.running_var.uniform_(0.5, 2.0)
-    model.eval()
-
-    pth_path = tmp_path / "ckpt_v2_b3c12.pth"
-    torch_mod.save(model.state_dict(), pth_path)
-
-    export_onnx.main(["--pth", str(pth_path)])
-    default_out = tmp_path / "ckpt_v2_b3c12.onnx"
-    assert default_out.exists()
-    onnx.checker.check_model(onnx.load(str(default_out)))
-
-    session = ort.InferenceSession(
-        str(default_out), providers=["CPUExecutionProvider"]
-    )
-    rng = np.random.default_rng(303)
-    x_np = rng.standard_normal(
-        (3, macros.INPUT_CHANNELS, macros.BOARD_SIZE, macros.BOARD_SIZE)
-    ).astype(np.float32)
-    with torch_mod.no_grad():
-        eager_out = [t.numpy() for t in model(torch_mod.from_numpy(x_np))]
-    ort_out = session.run(None, {"state": x_np})
-    assert len(ort_out) == 3
-    for eager_arr, ort_arr in zip(eager_out, ort_out, strict=True):
-        np.testing.assert_allclose(ort_arr, eager_arr, rtol=1e-4, atol=1e-4)
-
-    explicit_out = tmp_path / "explicit_v2.onnx"
-    export_onnx.main(
-        ["--pth", str(pth_path), "--out", str(explicit_out), "--arch", "v2"]
+        ["--pth", str(pth_path), "--out", str(explicit_out), *extra_flags]
     )
     assert explicit_out.exists()

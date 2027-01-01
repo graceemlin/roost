@@ -1,21 +1,14 @@
 """Unit tests for tools/eval_elo.py Elo and SGF scoring helpers."""
 
-import importlib.util
 import pathlib
 import subprocess
-import sys
 from typing import Any
 
 import pytest
 
-_SPEC = importlib.util.spec_from_file_location(
-    "eval_elo",
-    pathlib.Path(__file__).resolve().parents[1] / "tools" / "eval_elo.py",
-)
-assert _SPEC is not None and _SPEC.loader is not None
-eval_elo = importlib.util.module_from_spec(_SPEC)
-sys.modules["eval_elo"] = eval_elo
-_SPEC.loader.exec_module(eval_elo)
+from tests import helpers
+
+eval_elo = helpers.load_tool_module("eval_elo")
 
 
 def test_score_to_elo_and_wilson_interval() -> None:

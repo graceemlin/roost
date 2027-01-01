@@ -1,6 +1,5 @@
 """Phase 3 Python MCTS dual-utility and CGT mock-evaluator tests."""
 
-import contextlib
 from typing import Any
 
 import numpy as np
@@ -9,7 +8,6 @@ import pytest
 import game
 import macros
 import mcts_player
-import nn_player
 
 
 def _remaining_coupon_stack_value(state: game.Game) -> float:
@@ -284,81 +282,6 @@ def test_python_mcts_cgt_black_sente_threshold() -> None:
         9, macros.WHITE, sente_eval, playouts=350, c_score=1.0, eval_mode=True
     )
     assert wc_player.get_move(white_cool).to_index() == sente_idx
-
-
-def test_nn_player_evaluate_applies_softmax_to_logits(
-    monkeypatch: Any,
-) -> None:
-    """Verifies nn_player.evaluate applies softmax(dim=1) to raw logits."""
-
-    class _FakeTensor:
-        """Minimal tensor double supporting torch ops used by evaluate()."""
-
-        def __init__(self, arr: Any) -> None:
-            self._arr = np.asarray(arr, dtype=np.float32)
-
-        def unsqueeze(self, dim: int) -> "_FakeTensor":
-            return _FakeTensor(np.expand_dims(self._arr, axis=dim))
-
-        def detach(self) -> "_FakeTensor":
-            return self
-
-        def cpu(self) -> "_FakeTensor":
-            return self
-
-        def numpy(self) -> Any:
-            return self._arr
-
-        def item(self) -> float:
-            return float(self._arr.item())
-
-        def __getitem__(self, idx: Any) -> "_FakeTensor":
-            return _FakeTensor(self._arr[idx])
-
-    class _FakeTorch:
-        """Minimal torch namespace double for testing nn_player.evaluate."""
-
-        @staticmethod
-        def from_numpy(arr: Any) -> _FakeTensor:
-            return _FakeTensor(arr)
-
-        @staticmethod
-        def no_grad() -> Any:
-            return contextlib.nullcontext()
-
-        @staticmethod
-        def softmax(tensor: _FakeTensor, dim: int) -> _FakeTensor:
-            assert dim == 1
-            shifted = tensor.numpy() - np.max(
-                tensor.numpy(), axis=dim, keepdims=True
-            )
-            exps = np.exp(shifted)
-            return _FakeTensor(exps / np.sum(exps, axis=dim, keepdims=True))
-
-    # All logits negative (highest is index 12 at -1.0 vs others at -5.0).
-    raw_logits = np.full((1, macros.NUM_ACTIONS), -5.0, dtype=np.float32)
-    raw_logits[0, 12] = -1.0
-
-    def fake_model(
-        inp: _FakeTensor,
-    ) -> tuple[_FakeTensor, _FakeTensor, _FakeTensor]:
-        assert inp.numpy().shape == (1, macros.INPUT_CHANNELS, 9, 9)
-        return (
-            _FakeTensor(raw_logits),
-            _FakeTensor([[0.25]]),
-            _FakeTensor([[0.5]]),
-        )
-
-    monkeypatch.setattr(nn_player, "torch", _FakeTorch)
-    state = game.Game(board_size=9, komi=0.0, gui=False)
-    policy, win_val, score_mean = nn_player.evaluate(state, fake_model)
-
-    assert policy.shape == (macros.NUM_ACTIONS,)
-    assert np.all(policy > 0.0)
-    assert float(np.sum(policy)) == pytest.approx(1.0, abs=1e-5)
-    assert int(np.argmax(policy)) == 12
-    assert win_val == pytest.approx(0.25, abs=1e-6)
-    assert score_mean == pytest.approx(0.5, abs=1e-6)
 
 
 def test_python_mcts_non_finite_outputs_and_shape_validation() -> None:

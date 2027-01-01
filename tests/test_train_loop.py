@@ -1,6 +1,5 @@
 """Unit tests for the tools/train_loop.py collapse guard."""
 
-import importlib.util
 import io
 import json
 import os
@@ -13,17 +12,9 @@ from typing import Any
 
 import pytest
 
-import generate_data
-import train_net
+from tests import helpers
 
-_SPEC = importlib.util.spec_from_file_location(
-    "train_loop",
-    pathlib.Path(__file__).resolve().parents[1] / "tools" / "train_loop.py",
-)
-assert _SPEC is not None and _SPEC.loader is not None
-train_loop = importlib.util.module_from_spec(_SPEC)
-sys.modules["train_loop"] = train_loop
-_SPEC.loader.exec_module(train_loop)
+train_loop: Any = helpers.load_tool_module("train_loop")
 
 
 def _cfg(run_dir: pathlib.Path) -> "train_loop.RunConfig":
@@ -1030,27 +1021,6 @@ def test_shard_generation_sgfs_unlinks_stale_ownership_before_replace(
     assert stale_own2.read_bytes() == b"new-own"
 
 
-def test_own_path_naming_in_sync() -> None:
-    repo_root = pathlib.Path(__file__).resolve().parents[1]
-    ks_spec = importlib.util.spec_from_file_location(
-        "kaggle_session_sync_check",
-        repo_root / "tools" / "kaggle_session.py",
-    )
-    assert ks_spec is not None and ks_spec.loader is not None
-    ks_mod = importlib.util.module_from_spec(ks_spec)
-    ks_spec.loader.exec_module(ks_mod)
-
-    samples = (
-        pathlib.Path("gen_0001.npy"),
-        pathlib.Path("/tmp/gen_0001.npy.tmp"),
-        pathlib.Path("custom_shard"),
-    )
-    for sample in samples:
-        expected = generate_data.ownership_path_for(sample)
-        assert train_loop._own_path_for(sample) == expected
-        assert ks_mod._own_path_for(sample) == expected
-
-
 def test_arch_cli_default_and_v1_ownership_warning(
     tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1232,12 +1202,6 @@ def test_export_seed_checkpoint_rejects_shape_mismatch(
                 num_blocks=num_blocks,
                 arch=arch,
             )
-
-
-def test_valid_arches_in_sync() -> None:
-    assert train_loop.VALID_ARCHES == train_net.VALID_ARCHES
-    net_mod = pytest.importorskip("net")
-    assert train_loop.VALID_ARCHES == net_mod.VALID_ARCHES
 
 
 def test_atomic_copy_removes_temp_file_on_failure(

@@ -61,6 +61,7 @@ set(CORE_SOURCES
   src/play/Match.cpp
   src/player/MCTSPlayer.cpp
   src/player/RandomPlayer.cpp
+  src/player/SymmetryEvaluator.cpp
   src/utils/Zobrist.cpp
 )
 

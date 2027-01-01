@@ -3,10 +3,10 @@
 #include <exception>
 #include <iomanip>
 #include <iostream>
+#include <span>
 #include <sstream>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include "game/Action.h"
 #include "game/GameState.h"
@@ -37,14 +37,12 @@ void PrintStateJson(const game::GameState& state) {
     std::cout << static_cast<int>(board[i]);
   }
   std::cout << "],\"legal\":[";
-  const std::vector<int>* legal = state.get_legal_action_indexes();
-  if (legal != nullptr) {
-    for (std::size_t i = 0; i < legal->size(); ++i) {
-      if (i > 0) {
-        std::cout << ',';
-      }
-      std::cout << (*legal)[i];
+  const std::span<const int> legal = state.get_legal_action_indexes();
+  for (std::size_t i = 0; i < legal.size(); ++i) {
+    if (i > 0) {
+      std::cout << ',';
     }
+    std::cout << legal[i];
   }
   std::cout << "]}\n" << std::flush;
 }

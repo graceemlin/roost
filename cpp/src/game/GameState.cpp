@@ -9,10 +9,10 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include "game/Action.h"
 #include "game/game_defs.h"
@@ -128,15 +128,17 @@ GameState::GameState(float komi, CouponConfig coupon_config,
   }
   uf_parent_.fill(-1);
   chain_next_.fill(-1);
-  legal_action_idxes_.reserve(kNumActions);
+  legal_action_count_ = 0;
   for (int i = 0; i < kNumBoardPoints; ++i) {
-    legal_action_idxes_.push_back(i);
+    legal_action_idxes_[static_cast<std::size_t>(legal_action_count_++)] = i;
   }
   if (remaining_coupons_ <= 0 || top_coupon_ <= 0.0f) {
-    legal_action_idxes_.push_back(kPassActionIndex);
+    legal_action_idxes_[static_cast<std::size_t>(legal_action_count_++)] =
+        kPassActionIndex;
   }
   if (remaining_coupons_ > 0) {
-    legal_action_idxes_.push_back(kCouponActionIndex);
+    legal_action_idxes_[static_cast<std::size_t>(legal_action_count_++)] =
+        kCouponActionIndex;
   }
   // Black moves first; all stone features are initially off on an empty board.
   board_hash_ = ZobristTable().get_value(kTurnZobristIndex);
@@ -207,15 +209,16 @@ bool GameState::is_legal_action(Action action) const {
   if (action.get_type() == ActionType::kResign) {
     return true;
   }
-  return std::find(legal_action_idxes_.begin(), legal_action_idxes_.end(),
-                   action.get_index()) != legal_action_idxes_.end();
+  const auto end = legal_action_idxes_.begin() + legal_action_count_;
+  return std::find(legal_action_idxes_.begin(), end, action.get_index()) != end;
 }
 
-const std::vector<int>* GameState::get_legal_action_indexes() const {
+std::span<const int> GameState::get_legal_action_indexes() const {
   if (done_) {
-    return nullptr;
+    return {};
   }
-  return &legal_action_idxes_;
+  return {legal_action_idxes_.data(),
+          static_cast<std::size_t>(legal_action_count_)};
 }
 
 void GameState::move(Action action) {
@@ -232,7 +235,7 @@ void GameState::move(Action action) {
       done_ = true;
       winner_ = turn_;
       ko_point_ = {-1, -1};
-      legal_action_idxes_.clear();
+      legal_action_count_ = 0;
       return;
     case ActionType::kPass:
       ShiftBoardHistory();
@@ -241,7 +244,7 @@ void GameState::move(Action action) {
       if (passes_ >= 2) {
         done_ = true;
         SetWinnerFromScore();
-        legal_action_idxes_.clear();
+        legal_action_count_ = 0;
         return;
       }
       break;
@@ -366,12 +369,12 @@ void GameState::move(Action action) {
     done_ = true;
     SetWinnerFromScore();
     ko_point_ = {-1, -1};
-    legal_action_idxes_.clear();
+    legal_action_count_ = 0;
     return;
   }
 
   // Recompute all legal actions for the next player.
-  legal_action_idxes_.clear();
+  legal_action_count_ = 0;
   const int ko_idx = (ko_point_.first >= 0)
                          ? (ko_point_.first * kBoardSize + ko_point_.second)
                          : -1;
@@ -384,22 +387,26 @@ void GameState::move(Action action) {
       const int n = nbrs.idx[i];
       const Color c = boards_[0][n];
       if (c == Color::kEmpty) {
-        legal_action_idxes_.push_back(idx);
+        legal_action_idxes_[static_cast<std::size_t>(legal_action_count_++)] =
+            idx;
         break;
       }
       const int head = UfFind(n);
       if ((c == turn_ && liberties_[head] > 1) ||
           (c == mover && liberties_[head] == 1)) {
-        legal_action_idxes_.push_back(idx);
+        legal_action_idxes_[static_cast<std::size_t>(legal_action_count_++)] =
+            idx;
         break;
       }
     }
   }
   if (remaining_coupons_ <= 0 || top_coupon_ <= 0.0f) {
-    legal_action_idxes_.push_back(kPassActionIndex);
+    legal_action_idxes_[static_cast<std::size_t>(legal_action_count_++)] =
+        kPassActionIndex;
   }
   if (remaining_coupons_ > 0) {
-    legal_action_idxes_.push_back(kCouponActionIndex);
+    legal_action_idxes_[static_cast<std::size_t>(legal_action_count_++)] =
+        kCouponActionIndex;
   }
 }
 

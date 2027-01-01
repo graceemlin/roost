@@ -196,7 +196,7 @@ TEST(GameTest, CouponStackExecutionScoringAndExhaustion) {
   EXPECT_TRUE(state.done());
   EXPECT_FLOAT_EQ(state.score(), 3.0f);
   EXPECT_EQ(state.winner(), game::Color::kBlack);
-  EXPECT_EQ(state.get_legal_action_indexes(), nullptr);
+  EXPECT_TRUE(state.get_legal_action_indexes().empty());
 }
 
 TEST(GameTest, ZeroValueCouponAllowsPassAndNeverUnderflows) {
@@ -1013,7 +1013,7 @@ TEST(GameTest, MatchResignationTurnBugFixedAndExactDrawFormatting) {
       if (pass_immediately_) {
         return {state.get_turn(), game::ActionType::kPass};
       }
-      for (const int idx : *state.get_legal_action_indexes()) {
+      for (const int idx : state.get_legal_action_indexes()) {
         if (idx < game::kNumBoardPoints) {
           return {state.get_turn(), idx};
         }
@@ -2071,9 +2071,9 @@ TEST(GameTest, FlatGameStateBitForBitParityWithReference) {
       }
     }
     if (ref.done) {
-      if (state.get_legal_action_indexes() != nullptr) {
+      if (!state.get_legal_action_indexes().empty()) {
         return testing::AssertionFailure()
-               << "expected null legal_action_indexes when done";
+               << "expected empty legal_action_indexes when done";
       }
       return testing::AssertionSuccess();
     }
@@ -2082,15 +2082,13 @@ TEST(GameTest, FlatGameStateBitForBitParityWithReference) {
              << "turn mismatch: actual=" << static_cast<int>(state.get_turn())
              << " expected=" << static_cast<int>(ref.turn);
     }
-    const std::vector<int>* const legal = state.get_legal_action_indexes();
-    if (legal == nullptr) {
-      return testing::AssertionFailure()
-             << "expected non-null legal_action_indexes";
-    }
-    if (*legal != ref.legal) {
+    const std::span<const int> legal = state.get_legal_action_indexes();
+    if (!std::equal(legal.begin(), legal.end(), ref.legal.begin(),
+                    ref.legal.end())) {
+      const std::vector<int> actual(legal.begin(), legal.end());
       return testing::AssertionFailure()
              << "legal actions mismatch: actual="
-             << testing::PrintToString(*legal)
+             << testing::PrintToString(actual)
              << " expected=" << testing::PrintToString(ref.legal);
     }
     return testing::AssertionSuccess();
@@ -2166,7 +2164,7 @@ TEST(GameTest, FlatGameStateBitForBitParityWithReference) {
   EXPECT_EQ(max_state.get_num_turns(), game::kMaxGameLength);
   EXPECT_TRUE(max_state.done());
   EXPECT_EQ(max_state.get_ko_point(), std::pair(-1, -1));
-  EXPECT_EQ(max_state.get_legal_action_indexes(), nullptr);
+  EXPECT_TRUE(max_state.get_legal_action_indexes().empty());
 }
 
 TEST(GameTest, MctsStateKeyMatchesGameStateEqualityAndHash) {
@@ -2571,10 +2569,10 @@ TEST(GameTest, MctsGetSearchActionsZeroCopyFilterAndNullGuard) {
   const MCTSPlayer unguarded(eval, /*playouts=*/4, /*eval_mode=*/true);
   const std::span<const int> direct =
       unguarded.GetSearchActions(initial, &scratch);
-  const std::vector<int>* raw_legal = initial.get_legal_action_indexes();
-  ASSERT_NE(raw_legal, nullptr);
-  EXPECT_EQ(direct.data(), raw_legal->data());
-  EXPECT_EQ(direct.size(), raw_legal->size());
+  const std::span<const int> raw_legal = initial.get_legal_action_indexes();
+  ASSERT_FALSE(raw_legal.empty());
+  EXPECT_EQ(direct.data(), raw_legal.data());
+  EXPECT_EQ(direct.size(), raw_legal.size());
 
   // 2. PASS filtered below min_pass_stones: writes into caller scratch
   // buffer.
@@ -2584,15 +2582,15 @@ TEST(GameTest, MctsGetSearchActionsZeroCopyFilterAndNullGuard) {
   const std::span<const int> filtered =
       guarded.GetSearchActions(initial, &scratch);
   EXPECT_EQ(filtered.data(), scratch.data());
-  EXPECT_EQ(filtered.size(), raw_legal->size() - 1);
+  EXPECT_EQ(filtered.size(), raw_legal.size() - 1);
   EXPECT_EQ(std::find(filtered.begin(), filtered.end(), game::kPassActionIndex),
             filtered.end());
 
-  // 3. Finished state (get_legal_action_indexes() == nullptr): returns empty.
+  // 3. Finished state (empty legal_action_indexes): returns empty.
   game::GameState finished(0.0f);
   finished.move(game::Action(game::Color::kBlack, game::ActionType::kPass));
   finished.move(game::Action(game::Color::kWhite, game::ActionType::kPass));
-  ASSERT_EQ(finished.get_legal_action_indexes(), nullptr);
+  ASSERT_TRUE(finished.get_legal_action_indexes().empty());
   EXPECT_TRUE(guarded.GetSearchActions(finished, &scratch).empty());
 }
 

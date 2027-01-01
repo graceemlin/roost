@@ -6,9 +6,9 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
-#include <vector>
 
 #include "game/Action.h"
 #include "game/game_defs.h"
@@ -40,9 +40,9 @@ class GameState {
   [[nodiscard]] float score() const;
   // Always returns false if the game is done.
   [[nodiscard]] bool is_legal_action(Action action) const;
-  // Returns nullptr if done; otherwise lists all legal action indices
-  // excluding RESIGN.
-  [[nodiscard]] const std::vector<int>* get_legal_action_indexes() const;
+  // Returns an empty span when done; otherwise lists all legal action indexes
+  // without RESIGN. Non-terminal states keep PASS or COUPON legal.
+  [[nodiscard]] std::span<const int> get_legal_action_indexes() const;
   void move(Action action);
   [[nodiscard]] std::size_t hash() const;
   [[nodiscard]] bool operator==(const GameState& other) const;
@@ -78,8 +78,9 @@ class GameState {
   std::array<std::int8_t, kNumBoardPoints> chain_next_{};
   std::array<std::int8_t, kNumBoardPoints> chain_size_{};
   std::array<std::int8_t, kNumBoardPoints> liberties_{};
-  // Valid unless done_ is true.
-  std::vector<int> legal_action_idxes_;
+  // First legal_action_count_ entries are valid; 0 when done_ is true.
+  std::array<int, kNumActions> legal_action_idxes_{};
+  int legal_action_count_ = 0;
   std::shared_ptr<Zobrist> custom_zobrist_;
 };
 

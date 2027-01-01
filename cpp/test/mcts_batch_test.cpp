@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -325,11 +326,10 @@ TEST(MctsVirtualLossTest, DuplicateLeafExpansionFoldsAllEvaluations) {
           game::Action(game::Color::kWhite, game::ActionType::kPlay, row, col));
     }
   }
-  const std::vector<int>* const legal =
+  const std::span<const int> legal =
       single_move_state.get_legal_action_indexes();
-  ASSERT_NE(legal, nullptr);
-  ASSERT_EQ(legal->size(), 1U);
-  ASSERT_EQ((*legal)[0], game::kPassActionIndex);
+  ASSERT_EQ(legal.size(), 1U);
+  ASSERT_EQ(legal[0], game::kPassActionIndex);
 
   class ConcurrentLeafEvaluator : public Evaluator {
    public:

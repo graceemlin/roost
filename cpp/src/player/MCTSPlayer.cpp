@@ -171,23 +171,23 @@ std::span<const int> MCTSPlayer::GetSearchActions(
     const game::GameState& state,
     std::array<int, game::kNumActions>* scratch) const {
   assert(scratch != nullptr);
-  const std::vector<int>* legal = state.get_legal_action_indexes();
-  if (legal == nullptr) {
+  const std::span<const int> legal = state.get_legal_action_indexes();
+  if (legal.empty()) {
     return {};
   }
-  assert(legal->size() <= scratch->size());
-  if (min_pass_stones_ <= 0 || legal->size() <= 1 ||
+  assert(legal.size() <= scratch->size());
+  if (min_pass_stones_ <= 0 || legal.size() <= 1 ||
       CountBoardStones(state) >= min_pass_stones_) {
-    return *legal;
+    return legal;
   }
   std::size_t count = 0;
-  for (const int idx : *legal) {
+  for (const int idx : legal) {
     if (idx != game::kPassActionIndex) {
       (*scratch)[count++] = idx;
     }
   }
   if (count == 0) {
-    return *legal;
+    return legal;
   }
   return {scratch->data(), count};
 }

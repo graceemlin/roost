@@ -1,9 +1,20 @@
 .git
+.idea
 runs
 checkpoints
+archive
+Run*
+**/*.npy
+**/*.pt
+**/*.pth
+**/*.onnx
+# Keep small seed checkpoints used to bootstrap training.
+!seeds/*.pth
 cpp/build
 cpp/build-*
+cpp/.deps
 __pycache__
 **/__pycache__
 .pytest_cache
+.mypy_cache
 .ruff_cache

@@ -1223,31 +1223,12 @@ def test_build_optimizer_skips_weight_decay_on_1d_params() -> None:
         train_net.build_optimizer(model, lr=1e-3, weight_decay=-1e-4)
 
 
-def test_max_grad_norm_cli_validation_and_disable(
+def test_max_grad_norm_validation_and_disable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Checks max_grad_norm default, CLI parsing, validation, and 0 disable."""
+    """Checks max_grad_norm default, validation, and 0 disable."""
     default_clip = train_net.DEFAULT_MAX_GRAD_NORM
     assert default_clip == pytest.approx(50.0)
-
-    parser = train_net.build_arg_parser()
-    default_args = parser.parse_args(
-        ["--data-dir", "/tmp/d", "--save-name", "/tmp/m"]
-    )
-    assert default_args.max_grad_norm == pytest.approx(
-        train_net.DEFAULT_MAX_GRAD_NORM
-    )
-    custom_args = parser.parse_args(
-        [
-            "--data-dir",
-            "/tmp/d",
-            "--save-name",
-            "/tmp/m",
-            "--max-grad-norm",
-            "0",
-        ]
-    )
-    assert custom_args.max_grad_norm == pytest.approx(0.0)
 
     for bad in (-1.0, float("nan"), float("inf")):
         with pytest.raises(ValueError, match="max_grad_norm"):
@@ -1370,3 +1351,73 @@ def test_max_grad_norm_cli_validation_and_disable(
         ("scaler_step", None),
         ("scaler_update", None),
     ]
+
+
+def test_max_grad_norm_forwards_from_main_to_train_epoch(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Checks max_grad_norm flows from main through start_train to epoch."""
+
+    class _StubModel:
+        def to(self, unused_device: Any) -> "_StubModel":
+            del unused_device
+            return self
+
+        def state_dict(self) -> dict[str, Any]:
+            return {}
+
+    fake_torch = types.SimpleNamespace(
+        device=lambda name: types.SimpleNamespace(type=name),
+        cuda=types.SimpleNamespace(is_available=lambda: False),
+    )
+    fake_net = types.SimpleNamespace(
+        build_net=lambda *_args: _StubModel(),
+        AlphaLoss=lambda **_kwargs: object(),
+    )
+    real_start_train = train_net.start_train
+    seen_cfg: list[float] = []
+    seen_epoch: list[float] = []
+
+    def _spy_start_train(config: train_net.TrainConfig) -> None:
+        seen_cfg.append(config.max_grad_norm)
+        real_start_train(config)
+
+    def _spy_epoch(*unused_args: Any, **kwargs: Any) -> float:
+        del unused_args
+        seen_epoch.append(float(kwargs["max_grad_norm"]))
+        return 0.5
+
+    monkeypatch.setattr(train_net, "torch", fake_torch)
+    monkeypatch.setattr(train_net, "net", fake_net)
+    monkeypatch.setattr(train_net, "tensorboard", None)
+    monkeypatch.setattr(train_net, "start_train", _spy_start_train)
+    monkeypatch.setattr(train_net, "_run_train_epoch", _spy_epoch)
+    monkeypatch.setattr(
+        train_net, "load_numpy_shards", lambda **_kwargs: ([1], [1])
+    )
+    monkeypatch.setattr(
+        train_net, "TensorBatchLoader", lambda examples, **_kwargs: examples
+    )
+    monkeypatch.setattr(
+        train_net, "build_optimizer", lambda *_args, **_kwargs: object()
+    )
+    monkeypatch.setattr(train_net, "val", lambda *_args, **_kwargs: 0.5)
+    monkeypatch.setattr(
+        train_net, "save_trace", lambda *_args, **_kwargs: ("p.pth", "p.pt")
+    )
+
+    base_argv = [
+        "--data-dir",
+        str(tmp_path),
+        "--save-name",
+        str(tmp_path / "m_"),
+        "--epochs",
+        "1",
+    ]
+    train_net.main(base_argv)
+    train_net.main([*base_argv, "--max-grad-norm", "0"])
+    train_net.main([*base_argv, "--max-grad-norm", "12.5"])
+
+    expected = [train_net.DEFAULT_MAX_GRAD_NORM, 0.0, 12.5]
+    assert seen_cfg == pytest.approx(expected)
+    assert seen_epoch == pytest.approx(expected)

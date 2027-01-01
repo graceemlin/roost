@@ -1133,6 +1133,47 @@ def test_load_state_rejects_seed_arch_mismatch(
     ):
         train_loop.load_state(v2_cfg, init_pth=None, init_gen=0)
 
+    for extra_flag in (["--channels", "64"], ["--num-blocks", "6"]):
+        bad_cfg, _ = train_loop._build_run_config(
+            train_loop._parse_args(
+                ["--run-dir", str(run_dir), "--ckpt-prefix", "t", *extra_flag]
+            )
+        )
+        with pytest.raises(
+            ValueError,
+            match=r"--arch v1 --channels 48 --num-blocks 4",
+        ):
+            train_loop.load_state(bad_cfg, init_pth=None, init_gen=0)
+
+
+def test_export_seed_checkpoint_rejects_shape_mismatch(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_torch: Any = types.ModuleType("torch")
+    fake_torch.load = lambda *_a, **_kw: {"w": 1}
+    fake_net: Any = types.ModuleType("net")
+    fake_net.infer_arch_spec = lambda _sd: ("v1", 48, 4)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "net", fake_net)
+
+    for arch, channels, num_blocks in (
+        ("v2", 48, 4),
+        ("v1", 64, 4),
+        ("v1", 48, 6),
+    ):
+        with pytest.raises(
+            ValueError,
+            match=r"--arch v1 --channels 48 --num-blocks 4",
+        ):
+            train_loop.export_seed_checkpoint(
+                tmp_path / "init.pth",
+                tmp_path / "out.pth",
+                tmp_path / "out.pt",
+                channels=channels,
+                num_blocks=num_blocks,
+                arch=arch,
+            )
+
 
 def test_valid_arches_in_sync() -> None:
     assert train_loop.VALID_ARCHES == train_net.VALID_ARCHES

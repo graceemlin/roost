@@ -327,6 +327,25 @@ def _save_checkpoint_pair(
     os.replace(tmp_pt, out_pt)
 
 
+def _validate_seed_arch_spec(
+    init_pth: pathlib.Path,
+    seed_spec: tuple[str, int, int],
+    target_spec: tuple[str, int, int],
+) -> None:
+    """Checks that a seed checkpoint matches the requested arch tuple."""
+    if seed_spec == target_spec:
+        return
+    seed_arch, seed_channels, seed_blocks = seed_spec
+    req_arch, req_channels, req_blocks = target_spec
+    raise ValueError(
+        f"Seed checkpoint {init_pth} has architecture {seed_arch!r} "
+        f"({seed_blocks}x{seed_channels}), not requested --arch {req_arch!r} "
+        f"({req_blocks}x{req_channels}). Move the seed checkpoint or pass "
+        f"--arch {seed_arch} --channels {seed_channels} "
+        f"--num-blocks {seed_blocks}."
+    )
+
+
 def export_seed_checkpoint(
     init_pth: pathlib.Path,
     out_pth: pathlib.Path,
@@ -356,13 +375,8 @@ def export_seed_checkpoint(
     import net  # noqa: PLC0415
 
     state_dict = torch.load(init_pth, map_location="cpu", weights_only=True)
-    inferred_arch, _, _ = net.infer_arch_spec(state_dict)
-    if inferred_arch != arch:
-        raise ValueError(
-            f"Seed checkpoint {init_pth} has architecture {inferred_arch!r}, "
-            f"not requested --arch {arch!r}. Move the seed checkpoint or "
-            f"pass --arch {inferred_arch}."
-        )
+    seed_spec = net.infer_arch_spec(state_dict)
+    _validate_seed_arch_spec(init_pth, seed_spec, (arch, channels, num_blocks))
     model = net.build_net(arch, macros.BOARD_SIZE, channels, num_blocks)
     model.load_state_dict(state_dict)
     model.eval()
@@ -454,11 +468,9 @@ def load_state(
                 f"No {cfg.state_path} and no --init-pth; expected {default}."
             )
     seed_spec = checkpoint_arch_spec(init_pth)
-    if seed_spec is not None and seed_spec[0] != cfg.arch:
-        raise ValueError(
-            f"Seed checkpoint {init_pth} has architecture {seed_spec[0]!r}, "
-            f"not requested --arch {cfg.arch!r}. Move the seed checkpoint or "
-            f"pass --arch {seed_spec[0]}."
+    if seed_spec is not None:
+        _validate_seed_arch_spec(
+            init_pth, seed_spec, (cfg.arch, cfg.channels, cfg.num_blocks)
         )
     seed_pth = CKPT_DIR / f"{cfg.ckpt_prefix}_gen{init_gen:04d}.pth"
     seed_pt = CKPT_DIR / f"{cfg.ckpt_prefix}_gen{init_gen:04d}.pt"

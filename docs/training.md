@@ -113,7 +113,7 @@ Copy `checkpoints/gpu_latest.pth` back to continue training elsewhere.
 
 [`kaggle/roost_train.ipynb`](../kaggle/roost_train.ipynb) contains the full Kaggle import, accelerator, and commit instructions. It calls [`tools/kaggle_session.py`](../tools/kaggle_session.py), which:
 
-* Restores the newest `roost_state.tar.gz` under `/kaggle/input`. With no input attached, training starts fresh from random Gen 0 weights. To bootstrap a fresh `v2 6×64` run without an input tarball, add `--init-pth seeds/seed_gen0062.pth --init-gen 62` to `TRAIN_ARGS` (or use `seeds/seed_gen0135.pth` with `--init-gen 135` and omit the `v2` flags for `v1 4×48`).
+* Restores the newest `roost_state.tar.gz` under `/kaggle/input`. With no input attached, training starts fresh from random Gen 0 weights. To bootstrap a fresh `v2 6×64` run without an input tarball, add `--init-pth seeds/seed_gen0062.pth --init-gen 62` to `TRAIN_ARGS` (or use `seeds/seed_gen0135.pth` with `--init-gen 135` and omit `--channels 64 --num-blocks 6 --arch v2 --with-ownership` for `v1 4×48`).
 * Enforces a soft budget (`--hours`, default `10.5`) and a hard stop (`--hard-hours`, default `11.3`). The notebook sets `HARD_HOURS = 11.2` because clone and build run before the `kaggle_session.py` clock starts.
 * Mirrors `gpu_latest.pt/.pth` into `/kaggle/working` after every completed generation, and packages state, metrics, recent shards (`--keep-shards`, default `24`), and latest weights periodically (`--package-interval-mins`, default `45`), on `SIGTERM`, and on exit.
 

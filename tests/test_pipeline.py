@@ -1500,3 +1500,34 @@ def test_save_trace_and_save_onnx_clean_temp_files_on_failure(
     assert model.training is True
     assert onnx_path.read_text(encoding="utf-8") == "old-onnx"
     assert list(tmp_path.glob("*.tmp*")) == []
+
+
+def test_subsample_chunk_skips_rng_and_from_chunks_preallocates() -> None:
+    """Checks prob >= 1 skips RNG and from_chunks merges and consumes lists."""
+
+    class _ForbidRng(random.Random):
+        def random(self) -> float:
+            raise AssertionError("random() must not run when prob >= 1.0")
+
+    def _chunk(start: float, count: int) -> train_net.ShardChunk:
+        vals = np.arange(start, start + count, dtype=np.float32)
+        states = np.broadcast_to(vals[:, None, None, None], (count, 9, 9, 9))
+        policies = np.broadcast_to(vals[:, None], (count, 83))
+        return states.copy(), policies.copy(), vals.copy(), vals + 0.5
+
+    c0 = _chunk(0.0, 2)
+    c1 = _chunk(2.0, 3)
+    kept = train_net._subsample_chunk(c0, 1.0, _ForbidRng())
+    assert kept is not None and kept[0] is c0
+    assert train_net._subsample_chunk(_chunk(0.0, 0), 1.0, _ForbidRng()) is None
+
+    own1 = np.ones((3, 9, 9), dtype=np.int8)
+    chunks = [c0, c1]
+    owns: list[Any | None] = [None, own1]
+    merged = train_net.ShardExamples.from_chunks(chunks, owns, consume=True)
+    assert chunks == []
+    assert owns == []
+    assert [item[2] for item in merged] == [0.0, 1.0, 2.0, 3.0, 4.0]
+    assert merged.ownership is not None
+    assert np.all(merged.ownership[:2] == generate_data.OWNERSHIP_UNKNOWN)
+    assert np.all(merged.ownership[2:] == 1)

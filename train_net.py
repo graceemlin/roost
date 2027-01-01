@@ -202,6 +202,52 @@ def _get_device() -> Any:
     return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
+def _merge_shard_chunks(
+    chunks: Sequence[ShardChunk],
+    ownership_chunks: Sequence[Any | None] | None,
+    has_own: bool,
+    consume: bool,
+) -> tuple[Any, Any, Any, Any, Any | None]:
+    """Copies chunks into pre-allocated contiguous arrays."""
+    total = sum(int(chunk[0].shape[0]) for chunk in chunks)
+    first_s, first_p = chunks[0][0], chunks[0][1]
+    states = np.empty((total, *first_s.shape[1:]), dtype=np.float32)
+    policies = np.empty((total, *first_p.shape[1:]), dtype=np.float32)
+    wins = np.empty((total,), dtype=np.float32)
+    scores = np.empty((total,), dtype=np.float32)
+    own_shape = (total, macros.BOARD_SIZE, macros.BOARD_SIZE)
+    merged_own: Any | None = (
+        np.empty(own_shape, dtype=np.int8) if has_own else None
+    )
+    chunk_list = chunks if consume and isinstance(chunks, list) else None
+    own_list = (
+        ownership_chunks
+        if consume and isinstance(ownership_chunks, list)
+        else None
+    )
+    end = total
+    for idx in range(len(chunks) - 1, -1, -1):
+        chunk = chunk_list.pop() if chunk_list is not None else chunks[idx]
+        c_states, c_policies, c_wins, c_scores = chunk
+        del chunk
+        start = end - int(c_states.shape[0])
+        states[start:end] = c_states
+        policies[start:end] = c_policies
+        wins[start:end] = c_wins
+        scores[start:end] = c_scores
+        own: Any | None = None
+        if own_list is not None:
+            own = own_list.pop()
+        elif ownership_chunks is not None:
+            own = ownership_chunks[idx]
+        if merged_own is not None:
+            merged_own[start:end] = (
+                own if own is not None else generate_data.OWNERSHIP_UNKNOWN
+            )
+        end = start
+    return states, policies, wins, scores, merged_own
+
+
 class ShardExamples(Sequence[ExampleTuple]):
     """Compact contiguous float32 storage for 4-tuple training examples."""
 
@@ -246,6 +292,8 @@ class ShardExamples(Sequence[ExampleTuple]):
         cls,
         chunks: Sequence[ShardChunk],
         ownership_chunks: Sequence[Any | None] | None = None,
+        *,
+        consume: bool = False,
     ) -> Self:
         """Builds a compact ``ShardExamples`` from 4-array shard chunks."""
         if not chunks:
@@ -261,36 +309,32 @@ class ShardExamples(Sequence[ExampleTuple]):
                 np.zeros((0,), dtype=np.float32),
                 np.zeros((0,), dtype=np.float32),
             )
+        if ownership_chunks is not None and len(ownership_chunks) != len(
+            chunks
+        ):
+            raise ValueError(
+                f"Mismatched ownership chunk count: {len(ownership_chunks)} "
+                f"vs {len(chunks)}."
+            )
         has_own = ownership_chunks is not None and any(
             own is not None for own in ownership_chunks
         )
         if len(chunks) == 1:
+            single = chunks[0]
             own_single = (
                 ownership_chunks[0]
                 if has_own and ownership_chunks is not None
                 else None
             )
-            return cls(*chunks[0], ownership=own_single)
-        merged_own: Any | None = None
-        if has_own and ownership_chunks is not None:
-            own_parts = [
-                own
-                if own is not None
-                else np.full(
-                    (chunk[0].shape[0], macros.BOARD_SIZE, macros.BOARD_SIZE),
-                    generate_data.OWNERSHIP_UNKNOWN,
-                    dtype=np.int8,
-                )
-                for chunk, own in zip(chunks, ownership_chunks, strict=True)
-            ]
-            merged_own = np.concatenate(own_parts, axis=0)
-        return cls(
-            np.concatenate([chunk[0] for chunk in chunks], axis=0),
-            np.concatenate([chunk[1] for chunk in chunks], axis=0),
-            np.concatenate([chunk[2] for chunk in chunks], axis=0),
-            np.concatenate([chunk[3] for chunk in chunks], axis=0),
-            ownership=merged_own,
+            if consume and isinstance(chunks, list):
+                chunks.clear()
+            if consume and isinstance(ownership_chunks, list):
+                ownership_chunks.clear()
+            return cls(*single, ownership=own_single)
+        states, policies, wins, scores, merged_own = _merge_shard_chunks(
+            chunks, ownership_chunks, has_own=has_own, consume=consume
         )
+        return cls(states, policies, wins, scores, ownership=merged_own)
 
     def __len__(self) -> int:
         return int(self.states.shape[0])
@@ -329,12 +373,10 @@ def _subsample_chunk(
     rng: random.Random,
     ownership: Any | None = None,
 ) -> tuple[ShardChunk, Any | None] | None:
-    """Subsamples one shard block while preserving per-row RNG draw counts."""
+    """Subsamples one shard block with per-row Bernoulli draws."""
     states, policies, wins, scores = chunk
     num_items = states.shape[0]
     if sample_include_prob >= 1.0:
-        for _ in range(num_items):
-            rng.random()
         return (chunk, ownership) if num_items > 0 else None
     kept = [
         idx for idx in range(num_items) if rng.random() < sample_include_prob
@@ -536,10 +578,13 @@ def load_numpy_shards(
                 raise ValueError(
                     f"Extra trailing ownership records in {own_path}."
                 )
-    train_examples = ShardExamples.from_chunks(train_chunks, train_own_chunks)
-    train_chunks.clear()
-    train_own_chunks.clear()
-    return train_examples, ShardExamples.from_chunks(val_chunks, val_own_chunks)
+    train_examples = ShardExamples.from_chunks(
+        train_chunks, train_own_chunks, consume=True
+    )
+    val_examples = ShardExamples.from_chunks(
+        val_chunks, val_own_chunks, consume=True
+    )
+    return train_examples, val_examples
 
 
 class TensorBatchLoader:
@@ -1278,12 +1323,14 @@ def start_train(config: TrainConfig) -> None:
         shuffle=True,
         device=device,
     )
+    del train_examples
     valset = TensorBatchLoader(
         val_examples,
         batch_size=config.batch_size,
         shuffle=False,
         device=device,
     )
+    del val_examples
     model = net.build_net(
         config.arch, macros.BOARD_SIZE, config.channels, config.num_blocks
     )

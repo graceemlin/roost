@@ -1157,7 +1157,7 @@ def train(
         ImportError: If PyTorch is missing.
         ValueError: If ``max_grad_norm`` is negative or non-finite.
     """
-    _validate_max_grad_norm(max_grad_norm)
+    _validate_non_negative_finite("max_grad_norm", max_grad_norm)
     if torch is None:
         raise ImportError("PyTorch is required for training.")
     target_device = device if device is not None else _get_device()
@@ -1259,23 +1259,11 @@ def build_optimizer(
     return torch.optim.SGD(param_groups, lr=lr, momentum=momentum)
 
 
-def _validate_lambda_ownership(lambda_ownership: float) -> float:
-    """Checks that ``lambda_ownership`` is finite and non-negative."""
-    if not math.isfinite(lambda_ownership) or lambda_ownership < 0.0:
-        raise ValueError(
-            "lambda_ownership must be finite and >= 0.0, "
-            f"got {lambda_ownership}."
-        )
-    return lambda_ownership
-
-
-def _validate_max_grad_norm(max_grad_norm: float) -> float:
-    """Checks that ``max_grad_norm`` is finite and non-negative."""
-    if not math.isfinite(max_grad_norm) or max_grad_norm < 0.0:
-        raise ValueError(
-            f"max_grad_norm must be finite and >= 0.0, got {max_grad_norm}."
-        )
-    return max_grad_norm
+def _validate_non_negative_finite(name: str, value: float) -> float:
+    """Checks that ``value`` is finite and non-negative."""
+    if not math.isfinite(value) or value < 0.0:
+        raise ValueError(f"{name} must be finite and >= 0.0, got {value}.")
+    return value
 
 
 def start_train(config: TrainConfig) -> None:
@@ -1289,11 +1277,12 @@ def start_train(config: TrainConfig) -> None:
             ``config.export_onnx``.
         FileNotFoundError: If ``config.checkpoint`` is specified but missing.
         ValueError: If training or requested validation examples are empty, or
-            if ``config.lambda_ownership`` or ``config.max_grad_norm`` is
-            negative or non-finite.
+            if ``config.lambda_score``, ``config.lambda_ownership``, or
+            ``config.max_grad_norm`` is negative or non-finite.
     """
-    _validate_lambda_ownership(config.lambda_ownership)
-    _validate_max_grad_norm(config.max_grad_norm)
+    _validate_non_negative_finite("lambda_score", config.lambda_score)
+    _validate_non_negative_finite("lambda_ownership", config.lambda_ownership)
+    _validate_non_negative_finite("max_grad_norm", config.max_grad_norm)
     if torch is None or net is None:
         raise ImportError("PyTorch is required to run training.")
     if config.export_onnx and importlib.util.find_spec("onnx") is None:
@@ -1473,8 +1462,9 @@ def main(argv: list[str] | None = None) -> None:
     """Parses CLI flags and launches dual-head training."""
     args = build_arg_parser().parse_args(argv)
     try:
-        _validate_lambda_ownership(args.lambda_ownership)
-        _validate_max_grad_norm(args.max_grad_norm)
+        _validate_non_negative_finite("lambda_score", args.lambda_score)
+        _validate_non_negative_finite("lambda_ownership", args.lambda_ownership)
+        _validate_non_negative_finite("max_grad_norm", args.max_grad_norm)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
     config = TrainConfig(

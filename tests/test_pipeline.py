@@ -1531,3 +1531,27 @@ def test_subsample_chunk_skips_rng_and_from_chunks_preallocates() -> None:
     assert merged.ownership is not None
     assert np.all(merged.ownership[:2] == generate_data.OWNERSHIP_UNKNOWN)
     assert np.all(merged.ownership[2:] == 1)
+
+
+def test_lambda_score_validation_rejects_negative_and_non_finite(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Checks lambda_score rejects negative and non-finite values."""
+    for bad in (-0.1, float("nan"), float("inf")):
+        cfg = train_net.TrainConfig(
+            data_dir=str(tmp_path),
+            save_name=str(tmp_path / "m_"),
+            lambda_score=bad,
+        )
+        with pytest.raises(ValueError, match="lambda_score"):
+            train_net.start_train(cfg)
+        with pytest.raises(SystemExit, match="lambda_score"):
+            train_net.main(
+                [
+                    "--data-dir",
+                    str(tmp_path),
+                    "--save-name",
+                    str(tmp_path / "m_"),
+                    f"--lambda-score={bad}",
+                ]
+            )

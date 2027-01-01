@@ -1421,3 +1421,82 @@ def test_max_grad_norm_forwards_from_main_to_train_epoch(
     expected = [train_net.DEFAULT_MAX_GRAD_NORM, 0.0, 12.5]
     assert seen_cfg == pytest.approx(expected)
     assert seen_epoch == pytest.approx(expected)
+
+
+def test_save_trace_and_save_onnx_clean_temp_files_on_failure(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Checks save_trace and save_onnx write atomically and clean .tmp."""
+    devices: list[str] = []
+
+    class _Model:
+        def __init__(self) -> None:
+            self.training = True
+
+        def eval(self) -> None:
+            self.training = False
+
+        def train(self) -> None:
+            self.training = True
+
+        def to(self, dev: str) -> "_Model":
+            devices.append(dev)
+            return self
+
+        def state_dict(self) -> dict[str, int]:
+            return {"w": 1}
+
+    class _FailScripted:
+        def save(self, path: str) -> None:
+            pathlib.Path(path).write_text("partial-pt", encoding="utf-8")
+            raise RuntimeError("pt write failed")
+
+    def _fake_save(unused_sd: object, path: str) -> None:
+        del unused_sd
+        assert path.endswith(".pth.tmp")
+        pathlib.Path(path).write_text("new-pth", encoding="utf-8")
+
+    def _fake_onnx_export(
+        unused_model: object,
+        unused_args: object,
+        path: str,
+        **unused_kw: Any,
+    ) -> None:
+        del unused_model, unused_args, unused_kw
+        assert path.endswith(".onnx.tmp")
+        pathlib.Path(path).write_text("partial-onnx", encoding="utf-8")
+        raise RuntimeError("onnx write failed")
+
+    fake_torch = types.SimpleNamespace(
+        device=lambda name: name,
+        float32="f32",
+        zeros=lambda shape, dtype=None: (shape, dtype),
+        no_grad=contextlib.nullcontext,
+        save=_fake_save,
+        jit=types.SimpleNamespace(script=lambda _m: _FailScripted()),
+        onnx=types.SimpleNamespace(export=_fake_onnx_export),
+    )
+    monkeypatch.setattr(train_net, "torch", fake_torch)
+    monkeypatch.setattr(train_net.importlib.util, "find_spec", lambda _n: True)
+
+    prefix = str(tmp_path / "m_")
+    pth_path = tmp_path / "m_0.pth"
+    pt_path = tmp_path / "m_0.pt"
+    pth_path.write_text("old-pth", encoding="utf-8")
+    pt_path.write_text("old-pt", encoding="utf-8")
+    model = _Model()
+    with pytest.raises(RuntimeError, match="pt write failed"):
+        train_net.save_trace(model, prefix, 0, device="cuda")
+    assert model.training is True
+    assert devices == ["cpu", "cuda"]
+    assert pth_path.read_text(encoding="utf-8") == "old-pth"
+    assert pt_path.read_text(encoding="utf-8") == "old-pt"
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    onnx_path = tmp_path / "m_0.onnx"
+    onnx_path.write_text("old-onnx", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="onnx write failed"):
+        train_net.save_onnx(model, str(onnx_path), device="cuda")
+    assert model.training is True
+    assert onnx_path.read_text(encoding="utf-8") == "old-onnx"
+    assert list(tmp_path.glob("*.tmp*")) == []

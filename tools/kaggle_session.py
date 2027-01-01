@@ -146,9 +146,13 @@ def _reexport_pt_from_pth(
     model = net.build_net(arch, macros.BOARD_SIZE, channels, num_blocks)
     model.load_state_dict(state_dict)
     model.eval()
+    pt_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_pt = pt_path.with_name(pt_path.name + ".tmp")
-    torch.jit.script(model).save(str(tmp_pt))
-    os.replace(tmp_pt, pt_path)
+    try:
+        torch.jit.script(model).save(str(tmp_pt))
+        os.replace(tmp_pt, pt_path)
+    finally:
+        tmp_pt.unlink(missing_ok=True)
 
 
 def _select_safe_members(

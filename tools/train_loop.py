@@ -319,12 +319,17 @@ def _save_checkpoint_pair(
 ) -> None:
     """Saves a model state dict and TorchScript pair atomically."""
     out_pth.parent.mkdir(parents=True, exist_ok=True)
+    out_pt.parent.mkdir(parents=True, exist_ok=True)
     tmp_pth = out_pth.with_name(out_pth.name + ".tmp")
-    torch_mod.save(model.state_dict(), tmp_pth)
-    os.replace(tmp_pth, out_pth)
     tmp_pt = out_pt.with_name(out_pt.name + ".tmp")
-    torch_mod.jit.script(model).save(str(tmp_pt))
-    os.replace(tmp_pt, out_pt)
+    try:
+        torch_mod.save(model.state_dict(), tmp_pth)
+        torch_mod.jit.script(model).save(str(tmp_pt))
+        os.replace(tmp_pth, out_pth)
+        os.replace(tmp_pt, out_pt)
+    finally:
+        tmp_pth.unlink(missing_ok=True)
+        tmp_pt.unlink(missing_ok=True)
 
 
 def _validate_seed_arch_spec(

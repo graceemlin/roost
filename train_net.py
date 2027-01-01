@@ -861,17 +861,26 @@ def save_trace(
         os.makedirs(parent_dir, exist_ok=True)
     pth_path = f"{trace_file_name}{log_iter}.pth"
     pt_path = f"{trace_file_name}{log_iter}.pt"
+    tmp_pth = f"{pth_path}.tmp"
+    tmp_pt = f"{pt_path}.tmp"
 
     was_training = model.training
     model.eval()
-    model = model.to(torch.device("cpu"))
-    torch.save(model.state_dict(), pth_path)
-    scripted_model = torch.jit.script(model)
-    scripted_model.save(pt_path)
+    try:
+        model = model.to(torch.device("cpu"))
+        torch.save(model.state_dict(), tmp_pth)
+        scripted_model = torch.jit.script(model)
+        scripted_model.save(tmp_pt)
+        os.replace(tmp_pth, pth_path)
+        os.replace(tmp_pt, pt_path)
+    finally:
+        for tmp_path in (tmp_pth, tmp_pt):
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(tmp_path)
+        model.to(target_device)
+        if was_training:
+            model.train()
     print(f"saved {pt_path} and {pth_path}")
-    model.to(target_device)
-    if was_training:
-        model.train()
     return pth_path, pt_path
 
 
@@ -908,6 +917,7 @@ def save_onnx(
     if parent_dir:
         os.makedirs(parent_dir, exist_ok=True)
 
+    tmp_onnx = f"{onnx_path}.tmp"
     was_training = model.training
     model.eval()
     try:
@@ -930,8 +940,12 @@ def save_onnx(
         if "dynamo" in inspect.signature(torch.onnx.export).parameters:
             export_kwargs["dynamo"] = False
         with torch.no_grad():
-            torch.onnx.export(model, (dummy_input,), onnx_path, **export_kwargs)
+            torch.onnx.export(model, (dummy_input,), tmp_onnx, **export_kwargs)
+        os.replace(tmp_onnx, onnx_path)
     finally:
+        for tmp_path in (tmp_onnx, f"{tmp_onnx}.data"):
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(tmp_path)
         model.to(target_device)
         if was_training:
             model.train()

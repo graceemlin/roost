@@ -6,6 +6,8 @@ import json
 import pathlib
 import sys
 import tarfile
+import types
+from typing import Any
 
 import pytest
 
@@ -1064,8 +1066,6 @@ def test_package_reuses_state_and_survives_mirror_oserror(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Fails without passing state and catching OSError from mirror_latest.
-    from typing import Any  # noqa: PLC0415
-
     repo = tmp_path / "repo"
     run_dir = repo / "runs" / "gpu"
     out_dir = tmp_path / "out"
@@ -1113,3 +1113,38 @@ def test_parse_args_rejects_negative_package_interval() -> None:
     with pytest.raises(SystemExit) as exc_info:
         kaggle_session._parse_args(["--package-interval-mins", "-0.5"])
     assert exc_info.value.code == 2
+
+
+def test_reexport_pt_from_pth_cleans_temp_file_on_failure(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pth_path = tmp_path / "model.pth"
+    pt_path = tmp_path / "model.pt"
+    pth_path.write_bytes(b"weights")
+    pt_path.write_bytes(b"old-pt")
+
+    class _Model:
+        def load_state_dict(self, _sd: object) -> None:
+            pass
+
+        def eval(self) -> None:
+            pass
+
+    class _FailScripted:
+        def save(self, path: str) -> None:
+            pathlib.Path(path).write_bytes(b"partial-pt")
+            raise RuntimeError("save boom")
+
+    fake_torch: Any = types.ModuleType("torch")
+    fake_torch.load = lambda *_a, **_kw: {"w": 1}
+    fake_torch.jit = types.SimpleNamespace(script=lambda _m: _FailScripted())
+    fake_net: Any = types.ModuleType("net")
+    fake_net.infer_arch_spec = lambda _sd: ("v1", 8, 2)
+    fake_net.build_net = lambda *_a: _Model()
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "net", fake_net)
+
+    with pytest.raises(RuntimeError, match="save boom"):
+        kaggle_session._reexport_pt_from_pth(pth_path, pt_path)
+    assert pt_path.read_bytes() == b"old-pt"
+    assert list(tmp_path.glob("*.tmp")) == []

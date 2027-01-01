@@ -1311,3 +1311,34 @@ def test_export_seed_checkpoint_writes_pth_atomically(
     assert old_intact_during_save == [True]
     assert out_pth.read_bytes() == b"new-pth"
     assert out_pt.read_bytes() == b"new-pt"
+
+
+def test_save_checkpoint_pair_cleans_temp_files_on_failure(
+    tmp_path: pathlib.Path,
+) -> None:
+    out_pth = tmp_path / "ckpt.pth"
+    out_pt = tmp_path / "ckpt.pt"
+    out_pth.write_bytes(b"old-pth")
+    out_pt.write_bytes(b"old-pt")
+
+    class _Model:
+        def state_dict(self) -> dict[str, int]:
+            return {"w": 1}
+
+    class _FailScripted:
+        def save(self, path: str) -> None:
+            pathlib.Path(path).write_bytes(b"partial-pt")
+            raise RuntimeError("script save failed")
+
+    def _write_pth(_obj: object, target: pathlib.Path) -> None:
+        pathlib.Path(target).write_bytes(b"partial-pth")
+
+    fake_torch: Any = types.SimpleNamespace(
+        save=_write_pth,
+        jit=types.SimpleNamespace(script=lambda _m: _FailScripted()),
+    )
+    with pytest.raises(RuntimeError, match="script save failed"):
+        train_loop._save_checkpoint_pair(fake_torch, _Model(), out_pth, out_pt)
+    assert out_pth.read_bytes() == b"old-pth"
+    assert out_pt.read_bytes() == b"old-pt"
+    assert list(tmp_path.glob("*.tmp")) == []

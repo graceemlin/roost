@@ -46,14 +46,14 @@ convention = "google"
 force-single-line = true
 force-sort-within-sections = true
 order-by-type = false
-known-first-party = ["roost"]
+known-first-party = ["roost", "tools"]
 
 [tool.ruff.lint.flake8-tidy-imports]
 ban-relative-imports = "all"
 
 [tool.ruff.lint.per-file-ignores]
-"**/tests/**/*.py" = ["D100", "D103", "S101", "PLR2004"]
-"**/test_*.py" = ["D100", "D103", "S101", "PLR2004"]
+"**/tests/**/*.py" = ["D100", "D103"]
+"**/test_*.py" = ["D100", "D103"]
 
 [tool.mypy]
 python_version = "3.12"

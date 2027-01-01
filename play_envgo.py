@@ -829,7 +829,6 @@ def create_web_server(
 
         timeout = _REQUEST_TIMEOUT_SEC
 
-        # pylint: disable-next=arguments-differ
         def log_message(self, *args: Any) -> None:
             """Suppresses default per-request stderr access logs."""
             del args
@@ -885,7 +884,7 @@ def create_web_server(
                 raise ValueError("JSON body must be an object.")
             return parsed
 
-        def do_GET(self) -> None:  # pylint: disable=invalid-name
+        def do_GET(self) -> None:
             """Handles GET requests for the HTML page and current game state."""
             if not self._check_host_and_origin(check_origin=False):
                 return
@@ -901,7 +900,7 @@ def create_web_server(
                 return
             self._send_json(404, {"error": "Not found"})
 
-        def do_POST(self) -> None:  # pylint: disable=invalid-name
+        def do_POST(self) -> None:
             """Handles POST actions (move, eval, probe_temp, undo, new_game)."""
             if not self._check_host_and_origin(check_origin=True):
                 return

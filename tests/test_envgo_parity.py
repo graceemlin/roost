@@ -43,7 +43,6 @@ class CppOracle:
 
     def __enter__(self) -> "CppOracle":
         binary = _find_oracle_binary()
-        # pylint: disable=consider-using-with
         self._proc = subprocess.Popen(
             [str(binary)],
             stdin=subprocess.PIPE,
@@ -318,7 +317,7 @@ def test_game_from_other_complete_attributes_and_zero_aliasing() -> None:
 
     # Populate scratch buffers and simulate a GUI-backed source instance.
     orig.score()
-    orig._start_dfs(0, 0, macros.BLACK)  # pylint: disable=protected-access
+    orig._start_dfs(0, 0, macros.BLACK)
     orig.gui = True
     orig.viewer = object()  # type: ignore[assignment]
 
@@ -365,7 +364,7 @@ def test_game_from_other_complete_attributes_and_zero_aliasing() -> None:
         assert orig_act.x == orig_x
 
     # Scratch containers are fresh, empty/False, and unaliased per row.
-    assert clone._liberties == 0  # pylint: disable=protected-access
+    assert clone._liberties == 0
     for set_attr in ("_chain", "_visited"):
         clone_set = getattr(clone, set_attr)
         assert clone_set == set()
@@ -413,9 +412,7 @@ def test_simple_ko_multi_chain_capture_recapture_and_max_turns(
         multi_cap.move(action)
     probe = game.Game.from_other(multi_cap)
     probe.board[2][2] = macros.BLACK
-    captured_count, last_xy = probe._remove_neighbor_dead(  # pylint: disable=protected-access
-        2, 2, macros.BLACK
-    )
+    captured_count, last_xy = probe._remove_neighbor_dead(2, 2, macros.BLACK)
     assert captured_count == 2
     assert last_xy in {(1, 2), (2, 1)}
 
@@ -464,23 +461,15 @@ def test_simple_ko_multi_chain_capture_recapture_and_max_turns(
     recap.prev_board[1][2] = macros.EMPTY
     recap.turn = macros.WHITE
     before_board = [row[:] for row in recap.board]
-    assert recap._check_ko_point((1, 1)) == (  # pylint: disable=protected-access
-        -1,
-        -1,
-    )
+    assert recap._check_ko_point((1, 1)) == (-1, -1)
     assert recap.board == before_board
-    assert recap._is_legal_move(  # pylint: disable=protected-access
-        1, 1, macros.WHITE
-    )
+    assert recap._is_legal_move(1, 1, macros.WHITE)
 
     # Removing the extra chain turns the same candidate into an exact simple ko.
     for wx, wy in ((0, 1), (1, 0), (2, 1)):
         recap.board[wx][wy] = macros.WHITE
         recap.prev_board[wx][wy] = macros.WHITE
-    assert recap._check_ko_point((1, 1)) == (  # pylint: disable=protected-access
-        1,
-        1,
-    )
+    assert recap._check_ko_point((1, 1)) == (1, 1)
 
     # 4. Single-stone ko capture on final turn skips ko check and clears ko.
     final_ko = game.Game(board_size=9, komi=0.0, gui=False)
@@ -526,29 +515,23 @@ def test_is_legal_move_empty_neighbor_fast_path_and_ko_guard(
     monkeypatch.setattr(fast_probe, "_remove_neighbor_dead", _forbid_slow_path)
     monkeypatch.setattr(fast_probe, "_start_dfs", _forbid_slow_path)
 
-    assert not fast_probe._is_legal_move(-1, 0)  # pylint: disable=protected-access
-    assert not fast_probe._is_legal_move(0, 9)  # pylint: disable=protected-access
-    assert not fast_probe._is_legal_move(0, 0)  # pylint: disable=protected-access
-    assert not fast_probe._is_legal_move(0, 1)  # pylint: disable=protected-access
-    assert fast_probe._is_legal_move(4, 4)  # pylint: disable=protected-access
+    assert not fast_probe._is_legal_move(-1, 0)
+    assert not fast_probe._is_legal_move(0, 9)
+    assert not fast_probe._is_legal_move(0, 0)
+    assert not fast_probe._is_legal_move(0, 1)
+    assert fast_probe._is_legal_move(4, 4)
 
     # Ko guard must run strictly before the empty-neighbor fast path.
     fast_probe.ko_point = (4, 4)
-    assert not fast_probe._is_legal_move(  # pylint: disable=protected-access
-        4, 4, fast_probe.turn
-    )
-    assert fast_probe._is_legal_move(  # pylint: disable=protected-access
-        4, 4, -fast_probe.turn
-    )
+    assert not fast_probe._is_legal_move(4, 4, fast_probe.turn)
+    assert fast_probe._is_legal_move(4, 4, -fast_probe.turn)
 
     # Slow path rejects suicide and allows legal capture into a surrounded eye.
     eye_game = game.Game(board_size=9, komi=0.0, gui=False)
     eye_game.move(game.Action(macros.BLACK, macros.PLAY, 0, 1))
     eye_game.move(game.Action(macros.WHITE, macros.PLAY, 8, 8))
     eye_game.move(game.Action(macros.BLACK, macros.PLAY, 1, 0))
-    assert not eye_game._is_legal_move(  # pylint: disable=protected-access
-        0, 0, macros.WHITE
-    )
+    assert not eye_game._is_legal_move(0, 0, macros.WHITE)
 
     cap_eye = game.Game(board_size=9, komi=0.0, gui=False)
     for action in (
@@ -561,6 +544,4 @@ def test_is_legal_move_empty_neighbor_fast_path_and_ko_guard(
         game.Action(macros.BLACK, macros.PLAY, 8, 6),
     ):
         cap_eye.move(action)
-    assert cap_eye._is_legal_move(  # pylint: disable=protected-access
-        0, 0, macros.WHITE
-    )
+    assert cap_eye._is_legal_move(0, 0, macros.WHITE)

@@ -772,9 +772,7 @@ def test_terminal_pass_utility_zero_clone_and_exact_parity(
                 score_center=score_center,
             )
             for sign in (1.0, -1.0):
-                expected = sign * node._utility(  # pylint: disable=protected-access
-                    ref_win, ref_score
-                )
+                expected = sign * node._utility(ref_win, ref_score)
                 score_calls = 0
                 orig_score = state.score
 
@@ -797,9 +795,7 @@ def test_terminal_pass_utility_zero_clone_and_exact_parity(
                         classmethod(_forbid_clone),
                     )
                     patcher.setattr(state, "score", _counting_score)
-                    got = node._terminal_pass_utility(  # pylint: disable=protected-access
-                        sign
-                    )
+                    got = node._terminal_pass_utility(sign)
 
                 assert got == pytest.approx(expected, rel=0.0, abs=1e-12)
                 assert score_calls == 1

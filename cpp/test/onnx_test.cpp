@@ -2,12 +2,10 @@
 
 #include <array>
 #include <chrono>
-#include <cmath>
 #include <cstddef>
 #include <cstdlib>
 #include <latch>
 #include <memory>
-#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -23,42 +21,13 @@
 #include "player/MCTSPlayer.h"
 #include "player/OnnxEvaluator.h"
 #include "player/SymmetryEvaluator.h"
+#include "test_helpers.h"
 
 namespace {
 
 std::string GetOnnxFixtureModelPath() {
   const char* const env_path = std::getenv("ROOST_TEST_MODEL_ONNX");
   return (env_path != nullptr) ? std::string(env_path) : std::string();
-}
-
-testing::AssertionResult CheckValidEvaluation(
-    const Evaluator::Evaluation& eval) {
-  if (eval.policy.size() != static_cast<std::size_t>(game::kNumActions)) {
-    return testing::AssertionFailure()
-           << "Unexpected policy size: " << eval.policy.size();
-  }
-  for (std::size_t i = 0; i < eval.policy.size(); ++i) {
-    if (!std::isfinite(eval.policy[i]) || eval.policy[i] < 0.0f) {
-      return testing::AssertionFailure()
-             << "Invalid policy[" << i << "] = " << eval.policy[i];
-    }
-  }
-  const float sum =
-      std::accumulate(eval.policy.begin(), eval.policy.end(), 0.0f);
-  if (!std::isfinite(sum) || std::abs(sum - 1.0f) > 1e-3f) {
-    return testing::AssertionFailure()
-           << "Policy sum is not normalized: " << sum;
-  }
-  if (!std::isfinite(eval.value) || eval.value < -1.001f ||
-      eval.value > 1.001f) {
-    return testing::AssertionFailure()
-           << "Win value out of range: " << eval.value;
-  }
-  if (!std::isfinite(eval.score_mean)) {
-    return testing::AssertionFailure()
-           << "Score mean is not finite: " << eval.score_mean;
-  }
-  return testing::AssertionSuccess();
 }
 
 TEST(OnnxEvaluatorTest, InvalidArgsAndMissingModelThrow) {

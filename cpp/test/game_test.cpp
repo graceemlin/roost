@@ -28,6 +28,7 @@
 #include "player/Evaluator.h"
 #include "player/MCTSPlayer.h"
 #include "player/RandomPlayer.h"
+#include "test_helpers.h"
 #include "utils/Zobrist.h"
 
 namespace {
@@ -39,70 +40,6 @@ class UniformEvaluator : public Evaluator {
             0.0f};
   }
 };
-
-// Demonstrates ko logic and scoring.
-TEST(GameTest, GameStateLogicTest) {
-  game::GameState state(7.5f);
-  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 2));
-  state.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 0, 1));
-  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 0));
-  state.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 1, 0));
-  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 1, 1));
-  state.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 8, 8));
-  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 0));
-  EXPECT_FALSE(state.is_legal_action(
-      game::Action(game::Color::kWhite, game::ActionType::kPlay, 1, 0)));
-  state.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 5, 5));
-  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 8, 0));
-  state.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 0, 1));
-  state.move(game::Action(game::Color::kBlack, game::ActionType::kPass));
-  state.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 0, 0));
-  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 2, 0));
-  EXPECT_FLOAT_EQ(state.score(), -2.5f);
-}
-
-TEST(GameTest, GameStateLogicTest2) {
-  game::GameState state(7.5f);
-  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 0));
-  state.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 0, 1));
-  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 1, 1));
-  state.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 0, 2));
-  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 1, 2));
-  state.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 1, 0));
-  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 3));
-  state.move(game::Action(game::Color::kWhite, game::ActionType::kPass));
-  state.move(game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 0));
-  state.move(game::Action(game::Color::kWhite, game::ActionType::kPlay, 0, 1));
-  EXPECT_FLOAT_EQ(state.score(), -7.5f);
-}
-
-// Regression test for upstream Bug #1: Zobrist capture must XOR out captured
-// stone coordinates rather than the capturing stone's coordinates.
-TEST(GameTest, ZobristHashConsistentAfterCapture) {
-  auto zobrist =
-      std::make_shared<Zobrist>(game::kBoardSize * game::kBoardSize * 2 + 1);
-
-  // Path A: Black captures a White stone at (0, 0) via (0, 1) and (1, 0).
-  game::GameState state_capture(7.5f, zobrist);
-  state_capture.move(
-      game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 1));
-  state_capture.move(
-      game::Action(game::Color::kWhite, game::ActionType::kPlay, 0, 0));
-  state_capture.move(
-      game::Action(game::Color::kBlack, game::ActionType::kPlay, 1, 0));
-  // Board now has Black at (0, 1) and (1, 0), empty at (0, 0), White to move.
-
-  // Path B: Same final stones and turn without any capture.
-  game::GameState state_direct(7.5f, zobrist);
-  state_direct.move(
-      game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 1));
-  state_direct.move(game::Action(game::Color::kWhite, game::ActionType::kPass));
-  state_direct.move(
-      game::Action(game::Color::kBlack, game::ActionType::kPlay, 1, 0));
-
-  EXPECT_EQ(state_capture.hash(), state_direct.hash());
-  EXPECT_EQ(state_capture, state_direct);
-}
 
 // Regression test for upstream Bug #2: Draw terminal state must back up 0.0f
 // (winrate 0.5), never -1.0f (White win).
@@ -1681,6 +1618,7 @@ TEST(GameTest, MultiChainCaptureNoKo) {
   EXPECT_EQ(board[1], game::Color::kBlack);
   EXPECT_EQ(board[2], game::Color::kEmpty);
   EXPECT_EQ(state.get_ko_point(), std::pair(-1, -1));
+  EXPECT_FLOAT_EQ(state.score(), -2.5f);
 
   // Build the exact same board directly without captures to verify Zobrist XOR.
   game::GameState direct(7.5f, zobrist);
@@ -1721,6 +1659,7 @@ TEST(GameTest, MultiChainCaptureNoKo) {
   EXPECT_EQ(two_chains.get_ko_point(), std::pair(-1, -1));
   EXPECT_TRUE(two_chains.is_legal_action(
       game::Action(game::Color::kWhite, game::ActionType::kPlay, 0, 0)));
+  EXPECT_FLOAT_EQ(two_chains.score(), -0.5f);
 }
 
 TEST(GameTest, MultiChainRecaptureNoKo) {
@@ -1819,6 +1758,7 @@ TEST(GameTest, SnapbackNoKo) {
   EXPECT_EQ(state.get_ko_point(), std::pair(-1, -1));
   EXPECT_TRUE(state.is_legal_action(
       game::Action(game::Color::kBlack, game::ActionType::kPlay, 0, 0)));
+  EXPECT_FLOAT_EQ(state.score(), -12.5f);
 }
 
 TEST(GameTest, CustomZobristCopyAndMovePreserveHashing) {
@@ -2648,30 +2588,6 @@ TEST(GameTest, MatchReplaysOpeningMovesAndRejectsIllegalOpenings) {
 }
 
 TEST(GameTest, MctsPcrCountsAddedChildVisitsAndOmitsSmallPlayoutLog) {
-  auto sum_logged_visits = [](const std::string& log) -> int {
-    const std::size_t open = log.find("C[");
-    const std::size_t close = log.find(']', open);
-    if (open == std::string::npos || close == std::string::npos) {
-      return -1;
-    }
-    const std::string body = log.substr(open + 2, close - open - 2);
-    int total = 0;
-    std::istringstream ss(body);
-    std::string token;
-    while (std::getline(ss, token, ',')) {
-      if (token.empty()) {
-        continue;
-      }
-      int idx = -1;
-      int count = 0;
-      std::istringstream pair_ss(token);
-      if (pair_ss >> idx >> count) {
-        total += count;
-      }
-    }
-    return total;
-  };
-
   constexpr int kPcrSmall = 8;
   constexpr int kPcrBig = 24;
   auto eval = std::make_shared<UniformEvaluator>();
@@ -2691,7 +2607,7 @@ TEST(GameTest, MctsPcrCountsAddedChildVisitsAndOmitsSmallPlayoutLog) {
       saw_fresh_small = true;
     } else {
       saw_fresh_big = true;
-      EXPECT_EQ(sum_logged_visits(log), kPcrBig) << "log=" << log;
+      EXPECT_EQ(SumLoggedVisits(log), kPcrBig) << "log=" << log;
     }
   }
   EXPECT_TRUE(saw_fresh_small);
@@ -2733,7 +2649,7 @@ TEST(GameTest, MctsPcrCountsAddedChildVisitsAndOmitsSmallPlayoutLog) {
       saw_reused_small = true;
     } else {
       saw_reused_big = true;
-      EXPECT_GE(sum_logged_visits(child_log), kPcrBig) << "log=" << child_log;
+      EXPECT_GE(SumLoggedVisits(child_log), kPcrBig) << "log=" << child_log;
     }
   }
   EXPECT_TRUE(saw_reused_small);
@@ -3095,23 +3011,7 @@ TEST(GameTest, GtpUndoAndSetPlayoutsCommands) {
   EXPECT_EQ(responses[22], "=");
 
   // Confirm genmove ran 15 playouts after set_playouts 15.
-  const std::string err_text = err.str();
-  const std::size_t open = err_text.find("C[");
-  const std::size_t close = err_text.find(']', open);
-  ASSERT_NE(open, std::string::npos);
-  ASSERT_NE(close, std::string::npos);
-  int logged_visits = 0;
-  std::istringstream ss(err_text.substr(open + 2, close - open - 2));
-  std::string token;
-  while (std::getline(ss, token, ',')) {
-    int idx = -1;
-    int count = 0;
-    std::istringstream pair_ss(token);
-    if (pair_ss >> idx >> count) {
-      logged_visits += count;
-    }
-  }
-  EXPECT_EQ(logged_visits, 15);
+  EXPECT_EQ(SumLoggedVisits(err.str()), 15);
 
   // Engines that do not override set_playouts return a GTP error.
   auto random_engine = std::make_shared<RandomPlayer>();

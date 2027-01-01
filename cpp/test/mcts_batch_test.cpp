@@ -11,7 +11,6 @@
 #include <mutex>
 #include <optional>
 #include <span>
-#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -25,34 +24,11 @@
 #include "player/Evaluator.h"
 #include "player/MCTSPlayer.h"
 #include "player/MCTS_defs.h"
+#include "test_helpers.h"
 
 namespace {
 
 constexpr std::size_t kArea = static_cast<std::size_t>(game::kNumBoardPoints);
-
-int SumLoggedVisits(const std::string& log) {
-  const std::size_t open = log.find("C[");
-  const std::size_t close = log.find(']', open);
-  if (open == std::string::npos || close == std::string::npos) {
-    return -1;
-  }
-  const std::string body = log.substr(open + 2, close - open - 2);
-  int total = 0;
-  std::istringstream ss(body);
-  std::string token;
-  while (std::getline(ss, token, ',')) {
-    if (token.empty()) {
-      continue;
-    }
-    int idx = -1;
-    int count = 0;
-    std::istringstream pair_ss(token);
-    if (pair_ss >> idx >> count) {
-      total += count;
-    }
-  }
-  return total;
-}
 
 std::vector<float> MakeUniformBoardPolicy() {
   std::vector<float> policy(static_cast<std::size_t>(game::kNumActions), 0.0f);

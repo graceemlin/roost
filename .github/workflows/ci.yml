@@ -72,7 +72,7 @@ jobs:
       - name: Run C++ core unit tests (ctest)
         run: ctest --test-dir cpp/build-debug --output-on-failure
 
-      - name: Build roost and nn_unit_tests with CPU LibTorch (Release)
+      - name: Build roost, core_unit_tests, and nn_unit_tests with CPU LibTorch (Release)
         run: |
           TORCH_CMAKE="$(python -c 'import torch; print(torch.utils.cmake_prefix_path)')"
           cmake -S cpp -B cpp/build-release \
@@ -80,7 +80,7 @@ jobs:
             -DROOST_SANITIZER=none \
             -DCMAKE_PREFIX_PATH="${TORCH_CMAKE}" \
             -DCMAKE_CXX_FLAGS="-DUSE_CPU_ONLY"
-          cmake --build cpp/build-release --target roost --target nn_unit_tests -j"$(nproc)"
+          cmake --build cpp/build-release --target roost --target core_unit_tests --target nn_unit_tests -j"$(nproc)"
 
       - name: Run C++ NN unit tests with TorchScript fixture
         run: |

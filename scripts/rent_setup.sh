@@ -67,12 +67,26 @@ if [[ "$(id -u)" -ne 0 ]] && command -v sudo >/dev/null 2>&1; then
   SUDO=(sudo)
 fi
 
+has_system_deps() {
+  local tool
+  for tool in gcc g++ make cmake git tmux curl; do
+    if ! command -v "${tool}" >/dev/null 2>&1; then
+      return 1
+    fi
+  done
+  [[ -f /usr/include/gtest/gtest.h && -f /etc/ssl/certs/ca-certificates.crt ]]
+}
+
 # 1. System packages.
 if command -v apt-get >/dev/null 2>&1; then
-  log "Installing system packages (cmake, g++, gtest, tmux, curl)..."
-  "${SUDO[@]}" apt-get update -y -qq
-  "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    build-essential cmake git libgtest-dev tmux curl ca-certificates >/dev/null
+  if has_system_deps; then
+    log "System packages already exist; skipping apt-get."
+  else
+    log "Installing system packages (cmake, g++, gtest, tmux, curl)..."
+    "${SUDO[@]}" apt-get update -y -qq
+    "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
+      build-essential cmake git libgtest-dev tmux curl ca-certificates >/dev/null
+  fi
 fi
 
 # 2. Python packages. Keep an existing CUDA-enabled torch if present.
@@ -86,7 +100,10 @@ if ! "${PY}" -c "import torch" >/dev/null 2>&1; then
     "${PY}" -m pip install -q "torch<2.16" --index-url https://download.pytorch.org/whl/cpu
   fi
 fi
-PIP_PKGS=(numpy tensorboard)
+PIP_PKGS=(numpy)
+if [[ "${BUILD_ONLY}" -eq 0 ]]; then
+  PIP_PKGS+=(tensorboard)
+fi
 if [[ "${ROOST_ONNXRUNTIME}" -eq 1 ]]; then
   PIP_PKGS+=(onnx)
 fi

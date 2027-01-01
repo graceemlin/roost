@@ -345,12 +345,15 @@ class GtpProbeClient:
         command: list[str] | str | None = None,
         stdin_stream: Any = None,
         stdout_stream: Any = None,
-        threads: int | None = None,
     ) -> None:
         self._stack = contextlib.ExitStack()
         self._proc: subprocess.Popen[str] | None = None
         if command is not None:
-            argv = append_gtp_threads(command, threads)
+            argv = (
+                shlex.split(command)
+                if isinstance(command, str)
+                else list(command)
+            )
             self._proc = self._stack.enter_context(
                 subprocess.Popen(
                     argv,

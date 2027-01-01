@@ -783,3 +783,10 @@ def test_probe_temp_threads_cli_forwarding_and_bounds() -> None:
             probe_temp.main(
                 ["--engine-cmd", "./roost gtp m.pt 100", "--threads", str(bad)]
             )
+
+    with pytest.raises(TypeError):
+        probe_temp.GtpProbeClient(  # type: ignore[call-arg]
+            stdin_stream=io.StringIO(),
+            stdout_stream=io.StringIO(),
+            threads=2,
+        )

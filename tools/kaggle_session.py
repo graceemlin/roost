@@ -207,26 +207,13 @@ def _select_safe_members(
     return safe_members, reexport_pairs, orphan_pts
 
 
-def restore(
+def _find_restore_tarball(
     input_root: pathlib.Path,
     run_dir: pathlib.Path,
-    state_path: pathlib.Path | None = None,
-    reexport_pt: bool = True,
-    reexport_fn: Callable[[pathlib.Path, pathlib.Path], None] | None = None,
-) -> bool:
-    """Unpacks a validated prior state tarball into ``REPO_ROOT``.
-
-    Uses ``state_path`` when given, else scans ``input_root`` for the most
-    advanced ``roost_state.tar.gz``. Re-exports paired ``.pt`` checkpoints
-    from ``weights_only=True`` ``.pth`` weights when ``reexport_pt`` is True.
-
-    Returns:
-        True if prior state was restored.
-    """
-    state_file = run_dir / "state.json"
-    if state_file.exists():
-        log(f"State already present in {run_dir}; skipping restore.")
-        return True
+    state_path: pathlib.Path | None,
+    min_restore_gen: int,
+) -> tuple[pathlib.Path, int] | None:
+    """Finds the tarball to restore and enforces ``min_restore_gen``."""
     if state_path is not None:
         if not state_path.exists():
             raise FileNotFoundError(f"State tarball not found: {state_path}")
@@ -238,10 +225,68 @@ def restore(
             else []
         )
         if not candidates:
+            if min_restore_gen > 0:
+                raise RuntimeError(
+                    f"No {STATE_TARBALL} found under {input_root}, but "
+                    f"--min-restore-gen={min_restore_gen} requires prior "
+                    "state. Attach the previous notebook output under "
+                    "/kaggle/input or set --min-restore-gen 0 for Gen 0."
+                )
             log(f"No {STATE_TARBALL} under {input_root}; starting fresh Gen 0.")
-            return False
+            return None
         best = max(candidates, key=lambda p: _tarball_gen(p, run_dir))
-    log(f"Restoring gen {_tarball_gen(best, run_dir)} from {best}")
+    best_gen = _tarball_gen(best, run_dir)
+    if min_restore_gen > 0 and best_gen < min_restore_gen:
+        raise RuntimeError(
+            f"Newest {STATE_TARBALL} ({best}) is at gen {best_gen}, below "
+            f"--min-restore-gen={min_restore_gen}. Attach a newer notebook "
+            "version or lower --min-restore-gen."
+        )
+    return best, best_gen
+
+
+def restore(
+    input_root: pathlib.Path,
+    run_dir: pathlib.Path,
+    state_path: pathlib.Path | None = None,
+    reexport_pt: bool = True,
+    reexport_fn: Callable[[pathlib.Path, pathlib.Path], None] | None = None,
+    min_restore_gen: int = 0,
+) -> bool:
+    """Unpacks a validated prior state tarball into ``REPO_ROOT``.
+
+    Uses ``state_path`` when given, else scans ``input_root`` for the most
+    advanced ``roost_state.tar.gz``. Re-exports paired ``.pt`` checkpoints
+    from ``weights_only=True`` ``.pth`` weights when ``reexport_pt`` is True.
+    When ``min_restore_gen > 0``, raises ``RuntimeError`` instead of starting
+    fresh or restoring an older checkpoint.
+
+    Returns:
+        True if prior state was restored.
+    """
+    if min_restore_gen < 0:
+        raise ValueError(
+            f"min_restore_gen must be >= 0, got {min_restore_gen}."
+        )
+    state_file = run_dir / "state.json"
+    if state_file.exists():
+        if min_restore_gen > 0:
+            existing = _state_signature(run_dir)
+            existing_gen = existing[0] if existing is not None else -1
+            if existing_gen < min_restore_gen:
+                raise RuntimeError(
+                    f"Existing state in {run_dir} is at gen {existing_gen}, "
+                    f"below --min-restore-gen={min_restore_gen}."
+                )
+        log(f"State already present in {run_dir}; skipping restore.")
+        return True
+    found = _find_restore_tarball(
+        input_root, run_dir, state_path, min_restore_gen
+    )
+    if found is None:
+        return False
+    best, best_gen = found
+    log(f"Restoring gen {best_gen} from {best}")
     try:
         with tarfile.open(best, "r:gz") as tar:
             safe_members, reexport_pairs, orphan_pts = _select_safe_members(
@@ -709,12 +754,21 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=KEEP_SHARDS,
         help=f"Replay shards kept in tarball (default {KEEP_SHARDS}, >= 1).",
     )
+    parser.add_argument(
+        "--min-restore-gen",
+        type=int,
+        default=0,
+        help="Fail fast unless restored state has completed_gen >= N "
+        "(0 allows fresh Gen 0).",
+    )
     parser.add_argument("extra", nargs="*", help="Args for train_loop.py.")
     args = parser.parse_args(argv)
     if args.package_interval_mins < 0.0:
         parser.error("--package-interval-mins must be >= 0.")
     if args.keep_shards < 1:
         parser.error("--keep-shards must be >= 1.")
+    if args.min_restore_gen < 0:
+        parser.error("--min-restore-gen must be >= 0.")
     return args
 
 
@@ -724,6 +778,7 @@ def _run_session(
     out_dir: pathlib.Path,
     session_start: float,
     stop: _SessionStop,
+    restored_flag: list[bool] | None = None,
 ) -> tuple[int, bool]:
     """Restores prior state and runs the budgeted training phase."""
     state_path = pathlib.Path(args.state_path) if args.state_path else None
@@ -731,7 +786,10 @@ def _run_session(
         pathlib.Path(args.input_root),
         run_dir,
         state_path=state_path,
+        min_restore_gen=args.min_restore_gen,
     )
+    if restored_flag is not None:
+        restored_flag[0] = True
     if stop.signal_num:
         log(
             f"Received signal {stop.signal_num} during restore; "
@@ -780,27 +838,38 @@ def main(argv: list[str] | None = None) -> None:
     out_dir = pathlib.Path(args.output_dir)
     rc = 0
     hard_stopped = False
+    restored_flag = [args.package_only]
     stop = _SessionStop()
     prev_sigterm = signal.signal(signal.SIGTERM, stop.handle_signal)
     try:
         if not args.package_only:
             rc, hard_stopped = _run_session(
-                args, run_dir, out_dir, session_start, stop
+                args,
+                run_dir,
+                out_dir,
+                session_start,
+                stop,
+                restored_flag=restored_flag,
             )
     finally:
-        cur_sig = _state_signature(run_dir)
-        if (
-            stop.signal_num
-            and cur_sig is not None
-            and cur_sig == stop.last_packaged_sig
-            and (out_dir / STATE_TARBALL).exists()
-        ):
-            log(
-                f"Signal {stop.signal_num}: gen {cur_sig[0]} already packaged "
-                f"at {out_dir / STATE_TARBALL}; skipping re-tar."
-            )
+        if not restored_flag[0]:
+            log("Restore did not complete; skipping packaging.")
         else:
-            package(run_dir, args.prefix, out_dir, keep_shards=args.keep_shards)
+            cur_sig = _state_signature(run_dir)
+            if (
+                stop.signal_num
+                and cur_sig is not None
+                and cur_sig == stop.last_packaged_sig
+                and (out_dir / STATE_TARBALL).exists()
+            ):
+                log(
+                    f"Signal {stop.signal_num}: gen {cur_sig[0]} already "
+                    f"packaged at {out_dir / STATE_TARBALL}; skipping re-tar."
+                )
+            else:
+                package(
+                    run_dir, args.prefix, out_dir, keep_shards=args.keep_shards
+                )
         signal.signal(signal.SIGTERM, prev_sigterm)
     if not hard_stopped and not stop.signal_num and rc != 0:
         sys.exit(rc if rc > 0 else 1)

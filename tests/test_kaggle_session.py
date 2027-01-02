@@ -1114,3 +1114,76 @@ def test_collect_kept_shards_sorts_by_integer_generation(
 
     kept = kaggle_session._collect_kept_shards(run_dir, keep_shards=2)
     assert [p.name for p in kept] == ["gen_9999.npy", "gen_10000.npy"]
+
+
+def test_min_restore_gen_guard_and_skips_packaging_on_failure(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setattr(kaggle_session, "REPO_ROOT", repo)
+    monkeypatch.setattr(kaggle_session, "CKPT_DIR", repo / "checkpoints")
+
+    assert kaggle_session._parse_args([]).min_restore_gen == 0
+    assert (
+        kaggle_session._parse_args(["--min-restore-gen", "62"]).min_restore_gen
+        == 62
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        kaggle_session._parse_args(["--min-restore-gen", "-1"])
+    assert exc_info.value.code == 2
+
+    run_dir = repo / "runs" / "gpu"
+    empty_in = tmp_path / "empty_in"
+    empty_in.mkdir()
+    with pytest.raises(ValueError, match="min_restore_gen"):
+        kaggle_session.restore(empty_in, run_dir, min_restore_gen=-1)
+
+    # Missing tarball fails fast without creating state.json.
+    with pytest.raises(RuntimeError, match="requires prior state"):
+        kaggle_session.restore(empty_in, run_dir, min_restore_gen=62)
+    assert not (run_dir / "state.json").exists()
+
+    # Stale tarball fails before extraction.
+    old_in = tmp_path / "old_in"
+    (old_in / "prev").mkdir(parents=True)
+    _write_valid_tarball(old_in / "prev" / kaggle_session.STATE_TARBALL, gen=50)
+    with pytest.raises(RuntimeError, match="at gen 50, below"):
+        kaggle_session.restore(
+            old_in, run_dir, reexport_pt=False, min_restore_gen=62
+        )
+    assert not (run_dir / "state.json").exists()
+
+    # Tarball meeting min_restore_gen restores cleanly.
+    ok_in = tmp_path / "ok_in"
+    (ok_in / "prev").mkdir(parents=True)
+    _write_valid_tarball(ok_in / "prev" / kaggle_session.STATE_TARBALL, gen=62)
+    assert (
+        kaggle_session.restore(
+            ok_in, run_dir, reexport_pt=False, min_restore_gen=62
+        )
+        is True
+    )
+    assert (run_dir / "state.json").exists()
+
+    # Existing state below min_restore_gen raises in main() and skips package().
+    out_dir = tmp_path / "out"
+    packaged: list[pathlib.Path] = []
+    monkeypatch.setattr(
+        kaggle_session,
+        "package",
+        lambda _r, _p, out, **_kw: packaged.append(out),
+    )
+    with pytest.raises(RuntimeError, match="Existing state"):
+        kaggle_session.main(
+            [
+                "--input-root",
+                str(ok_in),
+                "--output-dir",
+                str(out_dir),
+                "--min-restore-gen",
+                "100",
+            ]
+        )
+    assert packaged == []
+    assert not out_dir.exists()
